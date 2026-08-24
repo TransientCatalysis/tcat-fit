@@ -127,6 +127,7 @@ class FitResult:
     n_points: int
     correlation: np.ndarray
     converged: bool
+    covariance: np.ndarray = None
     residual_sum_of_squares: float = 0.0
     constant_names: tuple = ()
     message: str = ""
@@ -144,6 +145,12 @@ class FitResult:
             "r_squared": float(self.r_squared),
             "n_points": int(self.n_points),
             "residual_sum_of_squares": float(self.residual_sum_of_squares),
+            # The covariance, not just its diagonal. Design criteria are functions
+            # of the whole matrix, and a fit that reported only standard errors
+            # would silently hand every downstream design an independent-parameter
+            # posterior that the data never supported.
+            "covariance": [[float(v) for v in row] for row in self.covariance]
+            if self.covariance is not None else None,
             "identifiable": [bool(v) for v in self.identifiable],
             "converged": bool(self.converged),
             "message": self.message,
@@ -296,6 +303,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         n_points=n,
         correlation=corr,
         converged=bool(best.success),
+        covariance=cov[:n_k, :n_k],
         residual_sum_of_squares=ss_res,
         constant_names=mech.constant_names,
         message=str(best.message),

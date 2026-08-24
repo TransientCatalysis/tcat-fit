@@ -392,6 +392,24 @@ def _fit(ctx: RunContext) -> None:
     _write_ensemble(ctx, mech, results, log10_scale)
 
 
+def _max_off_diagonal(cov):
+    """Largest absolute off-diagonal correlation, as a one-number summary.
+
+    Reported because it is the number that says whether treating the parameters
+    as independent would have been defensible. Near 1 means at least two
+    constants are determined only in combination.
+    """
+    if cov is None:
+        return None
+    cov = np.asarray(cov, dtype=float)
+    sd = np.sqrt(np.clip(np.diag(cov), 0.0, None))
+    denom = np.outer(sd, sd)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        corr = np.where(denom > 0, cov / denom, 0.0)
+    off = corr[~np.eye(len(corr), dtype=bool)]
+    return float(np.max(np.abs(off))) if off.size else 0.0
+
+
 def _read_spec(directory) -> dict:
     from pathlib import Path as _Path
 
@@ -453,6 +471,45 @@ def _to_run(mech, document, table, dt, observed_species="CO2"):
     )
 
 
+def _draw_laplace(rng, anchor, *, n_samples):
+    """Draw from the FULL Laplace covariance, not from its diagonal.
+
+    Drawing each parameter independently was the original mistake here, and it
+    is a quiet one: the samples look right, the marginal intervals are correct,
+    and everything downstream that uses only marginals agrees. What is lost is
+    the correlation structure -- and that is precisely what an uncertainty
+    ensemble exists to carry. `tcat-fit`'s own declaration says so: a covariance
+    summary is a derived artifact "because Gaussian summaries discard exactly the
+    correlation structure design needs". A diagonal draw discards it just as
+    thoroughly while looking like a sample.
+
+    It matters most where it is hardest to notice. In this fit the rate constants
+    are strongly correlated -- several are only determined as products -- so an
+    independent draw implies a posterior far tighter than the data supports, and
+    every D-optimal design computed from it would be optimising the wrong
+    information matrix.
+
+    The covariance is regularised onto the positive semi-definite cone before
+    sampling. `pinv(J^T J)` on a rank-deficient Jacobian -- which is what an
+    unidentifiable constant produces -- can come back with small negative
+    eigenvalues from rounding, and `multivariate_normal` would either warn or
+    quietly return nonsense.
+    """
+    cov = anchor.covariance
+    if cov is None:
+        sigma = np.where(np.isfinite(anchor.log10_k_stderr), anchor.log10_k_stderr, 0.0)
+        return anchor.log10_k[None, :] + rng.normal(
+            size=(n_samples, len(sigma))) * sigma[None, :]
+
+    cov = np.asarray(cov, dtype=float)
+    cov = 0.5 * (cov + cov.T)
+    values, vectors = np.linalg.eigh(cov)
+    values = np.clip(values, 0.0, None)
+    root = vectors @ np.diag(np.sqrt(values))
+    draws = rng.normal(size=(n_samples, cov.shape[0])) @ root.T
+    return anchor.log10_k[None, :] + draws
+
+
 def _write_ensemble(ctx, mech, results, log10_scale):
     """Emit the uncertainty ensemble, plus a per-run report beside it."""
     anchor = max(results, key=lambda r: r.temperature_K)
@@ -467,9 +524,7 @@ def _write_ensemble(ctx, mech, results, log10_scale):
     import zlib
 
     rng = np.random.default_rng(zlib.crc32(f"{mech.spec_id}:{anchor.label}".encode()))
-    sigma = np.where(np.isfinite(anchor.log10_k_stderr), anchor.log10_k_stderr, 0.0)
-    samples = (anchor.log10_k[None, :]
-               + rng.normal(size=(400, mech.n_constants)) * sigma[None, :])
+    samples = _draw_laplace(rng, anchor, n_samples=400)
 
     Ensemble(
         method=ctx.parameters.get("method", "laplace"),
@@ -485,12 +540,30 @@ def _write_ensemble(ctx, mech, results, log10_scale):
             ),
             "identifiable": [n for n, ok in zip(names, anchor.identifiable) if ok],
             "not_identifiable": [n for n, ok in zip(names, anchor.identifiable) if not ok],
+            "max_abs_correlation": _max_off_diagonal(anchor.covariance),
+            "criterion_caveat": (
+                "The identifiable flags above are MARGINAL: each is a 95% interval "
+                "half-width for one constant with the others free. That is not "
+                "sufficient on this fit. The largest off-diagonal correlation is "
+                f"{_max_off_diagonal(anchor.covariance):.3f}, meaning at least two "
+                "constants are determined essentially only as a product -- each has "
+                "a tight marginal interval while the pair is undetermined along the "
+                "ridge between them. A constant can therefore be flagged "
+                "identifiable here and still not be separately measurable. Milestone "
+                "M9 asks for identifiable constants, and answering it honestly needs "
+                "a criterion that looks at the covariance rather than its diagonal: "
+                "profile likelihood is the usual one."
+            ),
         },
         convergence={
             "converged": all(r.converged for r in results),
             "r_squared": {r.label: float(r.r_squared) for r in results},
         },
         notes=(
+            "Samples are drawn from the FULL Laplace covariance, not from its "
+            "diagonal: the correlation structure is the part an experiment-design "
+            "criterion actually uses, and several of these constants are only "
+            "determined as products.\n\n"
             f"Fitted by tcat-fit-coox against mechanism {mech.spec_id!r} "
             f"({mech.name}): {len(mech.steps)} steps, {mech.n_constants} free "
             "constants. The mechanism is input 0 of this artifact, so the "
