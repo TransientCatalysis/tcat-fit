@@ -27,11 +27,10 @@ import numpy as np
 from tcat_analysis.sdk.contract import RunContext, Tool, ToolError, entry_point
 from tcat_analysis.sdk.ensemble import Ensemble
 
-from . import data, fit as fitting
-from .mechanism import CONSTANT_NAMES
+from . import data, fit as fitting, mechanism as mech_mod
 
 CONVERTER = "ms-csv"
-MODEL_NAME = "co-ox-5step"
+MODEL_FAMILY = "microkinetic"
 
 
 def _short_name(text: str) -> str:
@@ -56,6 +55,74 @@ def _ingest_name(args, _inputs) -> str:
 
     document = _json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     return _short_name(document.get("dataset_id", "dataset"))
+
+
+# ----------------------------------------------------------------- spec
+
+
+def _spec_arguments(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--spec", required=True, metavar="PATH",
+                   help="model-spec document to register (the boundary exception: "
+                        "minting a specification's first id is what this does)")
+
+
+def _spec_hashed(args, params: dict) -> dict:
+    """Hash the specification body itself.
+
+    THE reason a mechanism can be an artifact at all. The id is a content hash of
+    what the mechanism actually says, so two mechanisms differing in a single
+    reversibility flag get different ids with nobody coordinating to make that
+    true -- which is exactly what a curated name registry was there to guarantee,
+    and could only guarantee by review.
+    """
+    out = dict(params)
+    document = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    out.setdefault("spec_id", document.get("spec_id", "unknown"))
+    body = {k: v for k, v in document.items()
+            if k in ("family", "mechanism", "architecture", "library",
+                     "free_parameters", "parameter_transform")}
+    out.setdefault("specification", body)
+    return out
+
+
+def _spec_name(args, _inputs) -> str:
+    document = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    return _short_name(document.get("spec_id", "spec"))
+
+
+def _spec(ctx: RunContext) -> None:
+    path = Path(ctx.args.spec).resolve()
+    document = json.loads(path.read_text(encoding="utf-8"))
+
+    from tcat_standard import validate_model_spec
+
+    report = validate_model_spec(document)
+    if not report.ok:
+        raise ToolError(
+            f"{path.name} is not a valid model specification:\n{report.render()}"
+        )
+    for warning in report.warnings:
+        ctx.log(f"warning {warning}")
+
+    # Parse it here as well as validate it. The schema says the document is
+    # well formed; this says the mechanism is one this spoke can actually build,
+    # and finding that out now beats finding out inside a fit.
+    if document.get("family") == "microkinetic":
+        parsed = mech_mod.from_document(document)
+        ctx.log(parsed.describe())
+        checked = mech_mod.validate_with_discopt(
+            parsed, [1.0] * parsed.n_constants, 500.0
+        )
+        if not checked["ok"]:
+            raise ToolError(
+                "discopt-mkm rejects this mechanism (element or site balance): "
+                + "; ".join(checked["errors"])
+            )
+        ctx.log(f"discopt-mkm validates it; {parsed.n_constants} free constants")
+
+    (ctx.workdir / "model-spec.json").write_text(
+        json.dumps(document, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 # --------------------------------------------------------------- ingest
@@ -215,8 +282,9 @@ def _calibrate(ctx: RunContext) -> None:
 
 
 def _fit_arguments(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--model", default=MODEL_NAME,
-                   help="model name from the hub's `models` registry")
+    p.add_argument("--model", default=MODEL_FAMILY,
+                   help="model FAMILY from the hub's `models` registry. Which "
+                        "mechanism is fitted comes from input 0, not from here")
     p.add_argument("--method", default="laplace",
                    help="uncertainty method from the hub's registry")
     p.add_argument("--solver", default="backward-euler",
@@ -283,72 +351,125 @@ def _fit_hashed(args, params: dict) -> dict:
 
 
 def _fit(ctx: RunContext) -> None:
-    model = ctx.parameters.get("model", MODEL_NAME)
-    if model != MODEL_NAME:
+    family = ctx.parameters.get("model", MODEL_FAMILY)
+    if family != MODEL_FAMILY:
         raise ToolError(
-            f"this spoke implements {MODEL_NAME!r}, not {model!r}. Capability names "
-            "are hashed into artifact ids, so quietly fitting a different mechanism "
-            "under this one would put two computations on a single id."
+            f"this spoke fits the {MODEL_FAMILY!r} family, not {family!r}. The family "
+            "is hashed into the artifact id, so fitting a different kind of model "
+            "under this name would put two computations on one id."
         )
+
+    # Input 0 is WHAT to fit. Everything after it is data.
+    spec_document = _read_spec(ctx.input_path(0))
+    mech = mech_mod.from_document(spec_document)
+    ctx.log(f"mechanism {mech.spec_id}: {len(mech.steps)} steps, "
+            f"{mech.n_constants} free constants")
 
     dt = float(ctx.parameters.get("dt", 0.05))
     runs = []
-    for index in range(len(ctx.inputs)):
+    for index in range(1, len(ctx.inputs)):
         directory = ctx.input_path(index)
         document = data.read_dataset_document(directory)
         table = data.read_table(directory)
-        runs.append(_to_run(document, table, dt))
+        runs.append(_to_run(mech, document, table, dt))
         ctx.log(f"loaded {runs[-1].label} at {runs[-1].temperature_K - 273.15:.0f} C, "
-                f"{len(runs[-1].y_co)} grid points")
+                f"{len(runs[-1].observed)} grid points")
+    if not runs:
+        raise ToolError(
+            "no concentration traces given. Input 0 is the model specification; "
+            "pass at least one --in after it."
+        )
 
     results, log10_scale = fitting.fit_campaign(
-        runs,
+        mech, runs,
         n_multistart=int(ctx.parameters.get("multistart", 8)),
         max_nfev=int(ctx.parameters.get("max_nfev", 600)),
     )
     for r in results:
         ctx.log(f"{r.label}: R2={r.r_squared:.4f}, "
-                f"{sum(r.identifiable)}/{len(CONSTANT_NAMES)} identifiable")
+                f"{sum(r.identifiable)}/{mech.n_constants} identifiable")
 
-    _write_ensemble(ctx, runs, results, log10_scale)
+    _write_ensemble(ctx, mech, results, log10_scale)
 
 
-def _to_run(document, table, dt):
-    """Resample one dataset's channels onto the integrator's uniform grid."""
+def _read_spec(directory) -> dict:
+    from pathlib import Path as _Path
+
+    directory = _Path(directory)
+    for candidate in sorted(directory.glob("*.json")):
+        if candidate.name == "provenance.json":
+            continue
+        document = json.loads(candidate.read_text(encoding="utf-8"))
+        if "spec_id" in document and "family" in document:
+            return document
+    raise ToolError(
+        f"input 0 ({directory.name}) is not a model specification. tcat-fit takes "
+        "the specification first and the traces after it -- register one with "
+        "tcat-spec-coox."
+    )
+
+
+def _to_run(mech, document, table, dt, observed_species="CO2"):
+    """Resample one dataset's channels onto the integrator's uniform grid.
+
+    The driving signal is assembled in the MECHANISM's gas order, so a mechanism
+    naming different species picks up the right columns without any change here.
+    A species the mechanism declares but the dataset does not measure is fed as
+    zero, which is correct for a product that starts absent and is the honest
+    failure mode for anything else -- it shows up immediately as a bad fit rather
+    than as a silently wrong column.
+    """
     temperature = data.temperature_K(document)
-    channels = {}
+    resampled = {}
     for species, (t_col, y_col) in data.SPECIES_CHANNELS.items():
-        if t_col not in table or y_col not in table:
-            if species == "Ar":
-                continue
-            raise ToolError(f"dataset is missing {t_col}/{y_col}")
-        _, values = fitting.resample(table[t_col], table[y_col], dt)
-        channels[species] = values
+        if t_col in table and y_col in table:
+            _, values = fitting.resample(table[t_col], table[y_col], dt)
+            resampled[species] = values
 
-    n = min(len(v) for v in channels.values())
+    if observed_species not in resampled:
+        raise ToolError(
+            f"dataset {document.get('dataset_id')} has no {observed_species} channel "
+            f"to fit against; it carries {sorted(resampled)}"
+        )
+    n = min(len(v) for v in resampled.values())
+
+    columns = []
+    for species in mech.gas:
+        if species in resampled:
+            floor = 1e-9 if species != observed_species else 0.0
+            columns.append(np.clip(resampled[species][:n], floor, None))
+        else:
+            columns.append(np.zeros(n))
+
     return fitting.Run(
         label=document.get("dataset_id", "run"),
         temperature_K=temperature,
         dt=dt,
+        y=np.stack(columns, axis=1),
         # Clipped at zero: the MS baseline dips slightly negative, and a negative
         # mole fraction is a measurement artefact, not a physical input.
-        y_co=np.clip(channels["CO"][:n], 0.0, None),
-        y_o2=np.clip(channels["O2"][:n], 1e-9, None),
-        y_co2=np.clip(channels["CO2"][:n], 0.0, None),
+        observed=np.clip(resampled[observed_species][:n], 0.0, None),
+        observed_species=observed_species,
     )
 
 
-def _write_ensemble(ctx, runs, results, log10_scale):
+def _write_ensemble(ctx, mech, results, log10_scale):
     """Emit the uncertainty ensemble, plus a per-run report beside it."""
     anchor = max(results, key=lambda r: r.temperature_K)
-    names = [f"log10_{n}" for n in CONSTANT_NAMES]
-    units = ["log10(1/(mol_frac s))" if n in ("k1", "k2")
-             else "log10(1/s)" for n in CONSTANT_NAMES]
+    declared_units = {p["name"]: p.get("units")
+                      for p in mech.document.get("free_parameters", [])}
+    names = [f"log10_{n}" for n in mech.constant_names]
+    units = [declared_units.get(n) or "log10(1/s)" for n in mech.constant_names]
 
-    rng = np.random.default_rng(abs(hash(anchor.label)) % (2**32))
+    # crc32 over the mechanism and run, not hash(): Python salts str hashes per
+    # process, so hash() would draw a different ensemble on every invocation and
+    # the artifact would not be reproducible from its own id.
+    import zlib
+
+    rng = np.random.default_rng(zlib.crc32(f"{mech.spec_id}:{anchor.label}".encode()))
     sigma = np.where(np.isfinite(anchor.log10_k_stderr), anchor.log10_k_stderr, 0.0)
     samples = (anchor.log10_k[None, :]
-               + rng.normal(size=(400, len(CONSTANT_NAMES))) * sigma[None, :])
+               + rng.normal(size=(400, mech.n_constants)) * sigma[None, :])
 
     Ensemble(
         method=ctx.parameters.get("method", "laplace"),
@@ -362,23 +483,22 @@ def _write_ensemble(ctx, runs, results, log10_scale):
                 f"95% interval half-width below "
                 f"{fitting.IDENTIFIABLE_HALF_WIDTH_DECADES} decades in log10 space"
             ),
-            "identifiable": [
-                n for n, ok in zip(names, anchor.identifiable) if ok
-            ],
-            "not_identifiable": [
-                n for n, ok in zip(names, anchor.identifiable) if not ok
-            ],
+            "identifiable": [n for n, ok in zip(names, anchor.identifiable) if ok],
+            "not_identifiable": [n for n, ok in zip(names, anchor.identifiable) if not ok],
         },
         convergence={
             "converged": all(r.converged for r in results),
             "r_squared": {r.label: float(r.r_squared) for r in results},
         },
         notes=(
-            "Fitted by tcat-fit-coox against the five-step LH CO oxidation mechanism, "
-            "with steps 4 and 5 irreversible (eight free constants). The point "
-            f"estimate is the {anchor.temperature_K - 273.15:.0f} C anchor run, whose "
-            "site-count scale factor was fitted and then held for the other "
-            "temperatures.\n\n"
+            f"Fitted by tcat-fit-coox against mechanism {mech.spec_id!r} "
+            f"({mech.name}): {len(mech.steps)} steps, {mech.n_constants} free "
+            "constants. The mechanism is input 0 of this artifact, so the "
+            "provenance chain records exactly which one produced these numbers and "
+            "a different mechanism is a different artifact rather than an edit. "
+            f"The point estimate is the {anchor.temperature_K - 273.15:.0f} C anchor "
+            "run, whose site-count scale factor was fitted and then held for the "
+            "other temperatures.\n\n"
             "Two honest caveats. The samples are a Laplace (delta-method) draw about "
             "the optimum in log10 space, so they describe local curvature and not the "
             "full posterior. And the non-anchor runs were fitted with the scale factor "
@@ -390,13 +510,17 @@ def _write_ensemble(ctx, runs, results, log10_scale):
     ).write(ctx.workdir)
 
     report = {
-        "model": MODEL_NAME,
-        "mechanism": "5-step LH, steps 4 and 5 irreversible",
+        "family": MODEL_FAMILY,
+        "spec_id": mech.spec_id,
+        "mechanism_name": mech.name,
+        "n_steps": len(mech.steps),
+        "n_free_constants": mech.n_constants,
+        "constants": list(mech.constant_names),
         "shared_log10_scale": float(log10_scale),
         "runs": [r.as_dict() for r in results],
         "arrhenius": [
             a for a in (fitting.arrhenius(results, i)
-                        for i in range(len(CONSTANT_NAMES))) if a
+                        for i in range(mech.n_constants)) if a
         ],
         "arrhenius_caveat": (
             "NOT PHYSICALLY RECONCILED. These are regressions of the fitted "
@@ -462,6 +586,23 @@ def _write_table(path: Path, table: dict) -> None:
 
 # ------------------------------------------------------------------ tools
 
+SPEC = Tool(
+    name="tcat-spec",
+    prefix="spec",
+    help="Register a model specification -- a mechanism -- as an artifact.",
+    epilog=("The id is a content hash of the specification body, so two mechanisms\n"
+            "cannot collide and neither needs anyone's approval to exist."),
+    run=_spec,
+    min_inputs=0,
+    max_inputs=0,
+    add_arguments=_spec_arguments,
+    hashed_parameters=_spec_hashed,
+    artifact_name=_spec_name,
+    default_durability="durable",
+    notes="tcat-analysis-coox. Validates against the standard and checks discopt "
+          "can build the mechanism before committing it.",
+)
+
 INGEST = Tool(
     name="tcat-ingest",
     prefix="canon",
@@ -503,6 +644,7 @@ FIT = Tool(
     notes="tcat-analysis-coox. Eight-constant variant; see mechanism.py.",
 )
 
+spec_main = entry_point(SPEC)
 ingest_main = entry_point(INGEST)
 calibrate_main = entry_point(CALIBRATE)
 fit_main = entry_point(FIT)
