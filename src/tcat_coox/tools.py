@@ -809,9 +809,11 @@ def _report_censoring(ctx, document: dict, treatment: str) -> None:
     """Say out loud what this fit does with points that are bounds.
 
     Under `ignore` this is a warning, and a real limitation rather than a
-    rounding one: a clamped point asserts "the truth is at most this", least
-    squares hears "the truth is exactly this", and because a clamped point can
-    be missed from above but never from below, the pull does not average out.
+    rounding one. A clamped point says the calibrated estimate fell at or below
+    the floor; least squares hears "the estimate WAS the floor". Since clamping
+    can only move a value up, the resulting pull is one-directional and does not
+    average out -- and it bites hardest where the concentration is smallest,
+    which on this channel is the troughs between pulses.
 
     Warning rather than refusing, because refusing to fit censored data would
     block the only real dataset the project has. Logged per run with the

@@ -261,9 +261,14 @@ def _make_residual(mech, run, censoring="ignore"):
     the previous fits did, and changing a default silently would change every
     artifact id that depends on it.
 
-    `one_sided` says what the datum actually asserts: the truth is AT MOST the
-    bound. A model prediction below the bound is therefore consistent with the
-    observation and contributes nothing; only a prediction above it is a
+    `one_sided` says what the datum actually asserts, and the statement is about
+    the ESTIMATOR rather than about the concentration. The recorded value sits on
+    a floor; what that tells you is that the calibrated estimate fell at or below
+    the floor. The concentration itself is non-negative -- zero is its LOWER
+    bound, not an upper one -- and the estimate can dip beneath it because the
+    estimate is sensitivity x (counts - background) plus noise, not a
+    concentration. So a model prediction at or below the floor is consistent with
+    the observation and contributes nothing; only a prediction above it is a
     misfit. That is the censored-least-squares residual, and it removes the
     one-directional pull without inventing a value for the point.
 
@@ -313,8 +318,11 @@ def _make_residual(mech, run, censoring="ignore"):
         plain = predict(log10_params) - observed
         if not use_mask:
             return plain
-        # Above the bound the miss is real; at or below it the model agrees with
-        # "the truth is at most the bound", so there is nothing to penalise.
+        # A clamped datum says the calibrated ESTIMATE fell at or below the
+        # floor. A prediction at or below the floor is consistent with that, so
+        # there is nothing to penalise; only a prediction above it is a miss.
+        # (This is the sign of d/dmu of -log P(estimate <= floor), which
+        # increases with mu.)
         one_sided = jnp.maximum(predict(log10_params) - bound, 0.0)
         return jnp.where(mask, one_sided, plain)
 
