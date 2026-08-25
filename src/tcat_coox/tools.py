@@ -790,6 +790,41 @@ def _fit_hashed(args, params: dict) -> dict:
     return out
 
 
+#: Which channel the objective is computed against. Censoring on this one
+#: biases the fit; censoring elsewhere does not (yet) reach it.
+FITTED_CHANNEL = "co2_frac"
+
+
+def _warn_about_censoring(ctx, document: dict) -> None:
+    """Say out loud that this fit treats bounds as measurements.
+
+    The fit minimises squared residuals against the CO2 channel and does not
+    read the censoring block. That is a real limitation, not a rounding one: a
+    clamped point asserts "the truth is at most this", least squares hears
+    "the truth is exactly this", and the pull is one-directional, so every
+    constant the channel informs is biased toward the bound.
+
+    Warning rather than refusing, because the alternative -- refusing to fit
+    censored data -- would block the only real dataset the project has. But it
+    is logged per run, with the fraction, so the number appears in the fit's own
+    stderr rather than only in a schema field nobody re-reads.
+    """
+    channel = (document.get("channels") or {}).get(FITTED_CHANNEL) or {}
+    censoring = channel.get("censoring") or {}
+    if censoring.get("kind") in (None, "none"):
+        return
+    fraction = censoring.get("fraction_censored")
+    share = f"{fraction:.1%}" if isinstance(fraction, (int, float)) else "an unstated share"
+    ctx.log(
+        f"WARNING {document.get('dataset_id')}: {share} of {FITTED_CHANNEL} is "
+        f"{censoring.get('kind')} at {censoring.get('lower_bound')}, and this fit "
+        "treats those points as exact observations. Parameters this channel "
+        "informs are biased toward the bound. A censored likelihood is the fix; "
+        "re-deriving with floor_policy=preserve removes the bias at the cost of "
+        "physically impossible negative points."
+    )
+
+
 def _fit(ctx: RunContext) -> None:
     family = ctx.parameters.get("model", MODEL_FAMILY)
     if family != MODEL_FAMILY:
@@ -816,6 +851,7 @@ def _fit(ctx: RunContext) -> None:
         runs.append(_to_run(mech, document, table, dt))
         ctx.log(f"loaded {runs[-1].label} at {runs[-1].temperature_K - 273.15:.0f} C, "
                 f"{len(runs[-1].observed)} grid points")
+        _warn_about_censoring(ctx, document)
     if not runs:
         raise ToolError(
             "no concentration traces given. Input 0 is the model specification; "
