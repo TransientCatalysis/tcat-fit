@@ -496,6 +496,7 @@ def _draw_laplace(rng, anchor, *, n_samples):
     quietly return nonsense.
     """
     cov = anchor.covariance
+    mean = anchor.free_point_estimate
     if cov is None:
         sigma = np.where(np.isfinite(anchor.log10_k_stderr), anchor.log10_k_stderr, 0.0)
         return anchor.log10_k[None, :] + rng.normal(
@@ -507,7 +508,7 @@ def _draw_laplace(rng, anchor, *, n_samples):
     values = np.clip(values, 0.0, None)
     root = vectors @ np.diag(np.sqrt(values))
     draws = rng.normal(size=(n_samples, cov.shape[0])) @ root.T
-    return anchor.log10_k[None, :] + draws
+    return mean[None, :] + draws
 
 
 def _write_ensemble(ctx, mech, results, log10_scale):
@@ -515,8 +516,15 @@ def _write_ensemble(ctx, mech, results, log10_scale):
     anchor = max(results, key=lambda r: r.temperature_K)
     declared_units = {p["name"]: p.get("units")
                       for p in mech.document.get("free_parameters", [])}
-    names = [f"log10_{n}" for n in mech.constant_names]
-    units = [declared_units.get(n) or "log10(1/s)" for n in mech.constant_names]
+    # The scale factor is a fitted parameter and belongs in the ensemble with the
+    # rest. Leaving it in a sibling report file meant the ensemble -- the document
+    # experiment design consumes -- could not reconstruct the prediction it
+    # describes, because `predict` takes the constants AND the scale.
+    names = list(anchor.free_parameter_names)
+    units = [declared_units.get(n.removeprefix("log10_")) or "log10(1/s)"
+             for n in anchor.free_parameter_names]
+    if anchor.scale_was_free:
+        units[-1] = "log10(mol_sites/(mol/s))"
 
     # crc32 over the mechanism and run, not hash(): Python salts str hashes per
     # process, so hash() would draw a different ensemble on every invocation and
@@ -531,7 +539,7 @@ def _write_ensemble(ctx, mech, results, log10_scale):
         parameter_names=names,
         parameter_units=units,
         parameter_transform="log10",
-        point_estimate=[float(v) for v in anchor.log10_k],
+        point_estimate=[float(v) for v in anchor.free_point_estimate],
         samples=[[float(v) for v in row] for row in samples],
         identifiability={
             "criterion": (
@@ -540,6 +548,7 @@ def _write_ensemble(ctx, mech, results, log10_scale):
             ),
             "identifiable": [n for n, ok in zip(names, anchor.identifiable) if ok],
             "not_identifiable": [n for n, ok in zip(names, anchor.identifiable) if not ok],
+            "scale_was_fitted": bool(anchor.scale_was_free),
             "max_abs_correlation": _max_off_diagonal(anchor.covariance),
             "criterion_caveat": (
                 "The identifiable flags above are MARGINAL: each is a 95% interval "

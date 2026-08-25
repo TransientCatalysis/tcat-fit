@@ -127,11 +127,32 @@ class FitResult:
     n_points: int
     correlation: np.ndarray
     converged: bool
+    #: Covariance over the parameters ACTUALLY FITTED, in the order
+    #: `free_parameter_names` gives -- which includes the scale factor when it
+    #: was free. Truncating it to the rate constants would drop the scale's
+    #: correlation with them, and the scale is a fitted parameter like any other:
+    #: a design computed without it would treat a jointly-determined quantity as
+    #: known.
     covariance: np.ndarray = None
+    log10_scale_stderr: float = float("nan")
+    scale_was_free: bool = False
     residual_sum_of_squares: float = 0.0
     constant_names: tuple = ()
     message: str = ""
     identifiable: list[bool] = field(default_factory=list)
+
+    @property
+    def free_parameter_names(self) -> tuple:
+        """Fitted-parameter names in covariance order."""
+        names = tuple(f"log10_{n}" for n in self.constant_names)
+        return names + ("log10_scale",) if self.scale_was_free else names
+
+    @property
+    def free_point_estimate(self) -> np.ndarray:
+        values = list(self.log10_k)
+        if self.scale_was_free:
+            values.append(self.log10_scale)
+        return np.asarray(values)
 
     def as_dict(self) -> dict:
         return {
@@ -142,6 +163,9 @@ class FitResult:
             "log10_k": [float(v) for v in self.log10_k],
             "log10_k_stderr": [float(v) for v in self.log10_k_stderr],
             "log10_scale": float(self.log10_scale),
+            "log10_scale_stderr": float(self.log10_scale_stderr),
+            "scale_was_free": bool(self.scale_was_free),
+            "free_parameters": list(self.free_parameter_names),
             "r_squared": float(self.r_squared),
             "n_points": int(self.n_points),
             "residual_sum_of_squares": float(self.residual_sum_of_squares),
@@ -303,7 +327,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         n_points=n,
         correlation=corr,
         converged=bool(best.success),
-        covariance=cov[:n_k, :n_k],
+        covariance=cov,
+        log10_scale_stderr=float(stderr[n_k]) if free_scale else float("nan"),
+        scale_was_free=bool(free_scale),
         residual_sum_of_squares=ss_res,
         constant_names=mech.constant_names,
         message=str(best.message),
