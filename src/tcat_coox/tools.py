@@ -812,8 +812,10 @@ def _report_censoring(ctx, document: dict, treatment: str) -> None:
     rounding one. A clamped point says the calibrated estimate fell at or below
     the floor; least squares hears "the estimate WAS the floor". Since clamping
     can only move a value up, the resulting pull is one-directional and does not
-    average out -- and it bites hardest where the concentration is smallest,
-    which on this channel is the troughs between pulses.
+    average out -- and it bites hardest where the concentration is smallest. On
+    this corpus that is almost entirely the O2-only lead-in and the post-run
+    tail rather than the troughs inside the modulated window, which is why the
+    measured cost is small; on a lower-conversion run it would not be.
 
     Warning rather than refusing, because refusing to fit censored data would
     block the only real dataset the project has. Logged per run with the
