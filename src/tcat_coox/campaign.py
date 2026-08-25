@@ -326,6 +326,11 @@ class JointFitResult:
     message: str
     n_starts_tried: int = 0
     start_costs: list = field(default_factory=list)
+    #: False when the Jacobian at the optimum had non-finite columns that were
+    #: zeroed (their curvature is unknown, not zero). A caller choosing among
+    #: attempts should prefer one where this is True over a marginally lower
+    #: RSS -- a zeroed TARGET direction cannot be designed for.
+    jacobian_was_finite: bool = True
 
     def stderr(self, tau: float = 1.0) -> np.ndarray:
         """Marginal errors, inflated by the residual autocorrelation time.
@@ -391,7 +396,8 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     n = len(resid)
     s2 = float(resid @ resid) / max(n - model.n_params, 1)
     jac = np.asarray(best.jac)
-    if not np.isfinite(jac).all():
+    jac_finite = bool(np.isfinite(jac).all())
+    if not jac_finite:
         # A solution can sit where the integrator's derivative overflows for
         # some direction (typically a constant at a bound driving a stiff
         # mode) while the residual itself is finite. A NaN row would poison
@@ -422,6 +428,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         per_run_r2=per_run_r2, rss=float(resid @ resid), n_points=n,
         converged=bool(best.success), message=str(best.message),
         n_starts_tried=len(starts), start_costs=costs,
+        jacobian_was_finite=jac_finite,
     )
 
 
@@ -467,6 +474,8 @@ def score_candidates(model, result, candidates, *, targets, tau, dt=0.1):
     sigma2_eff = (result.rss / max(result.n_points - model.n_params, 1)) * tau
     f_prior = np.linalg.pinv(result.covariance * tau)
     v_prior = np.linalg.pinv(f_prior)
+
+    targets = _designable_targets(v_prior, targets, model.names)
     ds_prior = _logdet(v_prior[np.ix_(targets, targets)])
 
     theta_star = jnp.asarray(result.theta)
@@ -521,7 +530,9 @@ def greedy_campaign(result, scored, *, targets, tau, n_runs=3):
     temperature IS the classic design for a slope.
     """
     f_run = np.linalg.pinv(result.covariance * tau)
-    ds0 = _logdet(np.linalg.pinv(f_run)[np.ix_(targets, targets)])
+    v0 = np.linalg.pinv(f_run)
+    targets = _designable_targets(v0, targets, result.names)
+    ds0 = _logdet(v0[np.ix_(targets, targets)])
     chosen = []
     for _ in range(n_runs):
         best, best_ds = None, np.inf
@@ -545,6 +556,36 @@ def greedy_campaign(result, scored, *, targets, tau, n_runs=3):
                            float(np.exp((ds0 - best_ds) / len(targets)))})
     final_sd = np.sqrt(np.clip(np.diag(np.linalg.pinv(f_run)), 0, np.inf))
     return chosen, final_sd
+
+
+def _designable_targets(v_prior, targets, names):
+    """Targets a LOCAL design can actually act on.
+
+    A target whose prior variance is exactly zero is not "perfectly known" --
+    it is a direction the fit's Jacobian had no curvature for (typically a
+    parameter pinned at a bound whose non-finite column was zeroed, with a
+    warning, by fit_joint). Its row makes the target block singular, which
+    turns EVERY candidate's Ds into +inf and reads as "no candidate works" --
+    a failure two steps removed from its cause. A local design cannot help
+    such a direction, so it is dropped, visibly, and designing continues on
+    the rest.
+    """
+    kept = [t for t in targets if np.isfinite(v_prior[t, t])
+            and v_prior[t, t] > 1e-30]
+    dropped = [t for t in targets if t not in kept]
+    if dropped:
+        import warnings
+
+        warnings.warn(
+            "dropped design targets with zero local curvature (cannot be "
+            f"designed for from this estimate): {[names[t] for t in dropped]}",
+            stacklevel=3)
+    if not kept:
+        raise ValueError(
+            "every requested target has zero prior curvature at this "
+            "estimate; there is nothing a local design can improve"
+        )
+    return kept
 
 
 def _effective_gas(model):
