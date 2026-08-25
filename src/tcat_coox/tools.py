@@ -27,7 +27,7 @@ import numpy as np
 from tcat_analysis.sdk.contract import RunContext, Tool, ToolError, entry_point
 from tcat_analysis.sdk.ensemble import Ensemble
 
-from . import data, fit as fitting, mechanism as mech_mod
+from . import data, fit as fitting, mechanism as mech_mod, product
 
 CONVERTER = "ms-csv"
 MODEL_FAMILY = "microkinetic"
@@ -120,8 +120,15 @@ def _spec(ctx: RunContext) -> None:
             )
         ctx.log(f"discopt-mkm validates it; {parsed.n_constants} free constants")
 
+    # Stamp the artifact id into the committed copy, under extensions -- the
+    # designated escape hatch, ignored by validation and NOT part of the hashed
+    # body. Downstream documents (the model product) cite the mechanism by this
+    # id; without the stamp they would have to reconstruct it from provenance,
+    # which a document reader may not have access to.
+    committed = dict(document)
+    committed.setdefault("extensions", {})["artifact_id"] = ctx.artifact_id
     (ctx.workdir / "model-spec.json").write_text(
-        json.dumps(document, indent=2) + "\n", encoding="utf-8"
+        json.dumps(committed, indent=2) + "\n", encoding="utf-8"
     )
 
 
@@ -367,10 +374,12 @@ def _fit(ctx: RunContext) -> None:
 
     dt = float(ctx.parameters.get("dt", 0.05))
     runs = []
+    dataset_documents = []
     for index in range(1, len(ctx.inputs)):
         directory = ctx.input_path(index)
         document = data.read_dataset_document(directory)
         table = data.read_table(directory)
+        dataset_documents.append(document)
         runs.append(_to_run(mech, document, table, dt))
         ctx.log(f"loaded {runs[-1].label} at {runs[-1].temperature_K - 273.15:.0f} C, "
                 f"{len(runs[-1].observed)} grid points")
@@ -390,6 +399,49 @@ def _fit(ctx: RunContext) -> None:
                 f"{sum(r.identifiable)}/{mech.n_constants} identifiable")
 
     _write_ensemble(ctx, mech, results, log10_scale)
+    _write_model(ctx, mech, results, log10_scale, dataset_documents)
+
+
+def _write_model(ctx, mech, results, log10_scale, dataset_documents):
+    """Emit the fitted model as a `model` document beside the ensemble.
+
+    A conscious contract decision, recorded in the fit declaration's notes: the
+    artifact's declared output kind stays `uncertainty-ensemble`, and the model
+    document rides in the same directory the way report.json already does. The
+    ensemble is the parameters; this is the product wrapper a registry lists and
+    a publication cites -- and it is validated before writing, because an
+    invalid model document in a valid artifact would surface at registration
+    time with the artifact already immutable.
+    """
+    import zlib
+
+    from tcat_standard import validate_model
+
+    anchor = max(results, key=lambda r: r.temperature_K)
+    seed = zlib.crc32(f"{mech.spec_id}:{anchor.label}".encode())
+
+    document = product.build_model_document(
+        mech=mech,
+        results=results,
+        log10_scale=log10_scale,
+        dataset_documents=dataset_documents,
+        fit_artifact_id=ctx.artifact_id,
+        parameters=ctx.parameters,
+        seed=seed,
+    )
+    report = validate_model(document)
+    if not report.ok:
+        raise ToolError(
+            f"the model document does not validate; refusing to commit it inside "
+            f"a valid artifact:\n{report.render()}"
+        )
+    for warning in report.warnings:
+        ctx.log(f"model document warning: {warning}")
+
+    (ctx.workdir / "model.json").write_text(
+        json.dumps(document, indent=2) + "\n", encoding="utf-8"
+    )
+    ctx.log(f"wrote model document {document['model_id']}")
 
 
 def _max_off_diagonal(cov):
