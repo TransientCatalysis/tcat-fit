@@ -390,7 +390,25 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     resid = best.fun
     n = len(resid)
     s2 = float(resid @ resid) / max(n - model.n_params, 1)
-    cov = s2 * np.linalg.pinv(best.jac.T @ best.jac)
+    jac = np.asarray(best.jac)
+    if not np.isfinite(jac).all():
+        # A solution can sit where the integrator's derivative overflows for
+        # some direction (typically a constant at a bound driving a stiff
+        # mode) while the residual itself is finite. A NaN row would poison
+        # every covariance consumer SILENTLY -- pinv propagates NaN into every
+        # entry -- so the bad columns are zeroed and REPORTED: those directions
+        # get zero curvature, i.e. infinite marginal variance under pinv,
+        # which is the honest reading of "the derivative does not exist here".
+        bad = [model.names[j] for j in range(jac.shape[1])
+               if not np.isfinite(jac[:, j]).all()]
+        jac = np.where(np.isfinite(jac), jac, 0.0)
+        import warnings
+
+        warnings.warn(
+            f"non-finite Jacobian columns at the optimum for {bad}; their "
+            "curvature is treated as zero (unbounded marginal variance)",
+            stacklevel=2)
+    cov = s2 * np.linalg.pinv(jac.T @ jac)
 
     per_run_r2, pos = [], 0
     for run in model.runs:
@@ -467,6 +485,17 @@ def score_candidates(model, result, candidates, *, targets, tau, dt=0.1):
 
         pred = np.asarray(predict(theta_star))
         jac = np.asarray(jax.jacfwd(predict)(theta_star))
+        if not (np.isfinite(pred).all() and np.isfinite(jac).all()):
+            # A candidate the model cannot integrate at (an extrapolated
+            # temperature blowing up a stiff mode) carries no usable
+            # information -- score it as such rather than letting one NaN
+            # poison the greedy accumulation for every candidate after it.
+            scored.append({"candidate": cand, "ds_gain_per_target": 0.0,
+                           "posterior_sd": np.sqrt(np.clip(np.diag(v_prior), 0, np.inf)),
+                           "information": np.zeros_like(f_prior),
+                           "dir_ratio": float("nan"),
+                           "note": "model not integrable at this candidate"})
+            continue
         f_cand = jac.T @ jac / sigma2_eff
         v_post = np.linalg.pinv(f_prior + f_cand)
         scored.append({
@@ -499,8 +528,17 @@ def greedy_campaign(result, scored, *, targets, tau, n_runs=3):
         for s in scored:
             ds = _logdet(np.linalg.pinv(f_run + s["information"])
                          [np.ix_(targets, targets)])
-            if ds < best_ds:
+            # Strict comparison against inf never admits a NaN, so a candidate
+            # whose information is poisoned cannot be chosen -- but if EVERY
+            # candidate is, say so instead of crashing on best[None].
+            if np.isfinite(ds) and ds < best_ds:
                 best_ds, best = ds, s
+        if best is None:
+            raise RuntimeError(
+                "no candidate yields a finite posterior on the target block -- "
+                "the prior covariance or every candidate's information is "
+                "non-finite; inspect result.covariance and the scored notes"
+            )
         f_run = f_run + best["information"]
         chosen.append({**best,
                        "cumulative_gain_per_target":
