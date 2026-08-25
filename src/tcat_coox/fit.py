@@ -173,7 +173,17 @@ class FitResult:
     #: value with zero uncertainty, which is what it is: an assumption, not a
     #: measurement.
     pinned_indices: list = field(default_factory=list)
+    #: Sum of squares of the PLAIN residual (predicted - observed). Comparable
+    #: across censoring treatments, and what R^2 is computed from.
     residual_sum_of_squares: float = 0.0
+    #: Sum of squares of the residual the optimiser actually minimised. Equal to
+    #: the above under `censoring=ignore` and smaller under `one_sided`, where a
+    #: prediction below the bound contributes nothing. Kept separate because a
+    #: BIC formed from it is comparable across MECHANISMS at one treatment and
+    #: NOT across treatments -- two different objectives are not two values of
+    #: one objective.
+    objective_sum_of_squares: float = 0.0
+    censoring: str = "ignore"
     constant_names: tuple = ()
     message: str = ""
     identifiable: list[bool] = field(default_factory=list)
@@ -210,6 +220,8 @@ class FitResult:
             "r_squared": float(self.r_squared),
             "n_points": int(self.n_points),
             "residual_sum_of_squares": float(self.residual_sum_of_squares),
+            "objective_sum_of_squares": float(self.objective_sum_of_squares),
+            "censoring": self.censoring,
             # The covariance, not just its diagonal. Design criteria are functions
             # of the whole matrix, and a fit that reported only standard errors
             # would silently hand every downstream design an independent-parameter
@@ -259,6 +271,22 @@ def _make_residual(mech, run, censoring="ignore"):
     trust-region least squares needs a subgradient, and the kink is measure-zero
     in the parameters. Using a smooth surrogate would trade a real property for
     a cosmetic one.
+
+    WHEN THIS IS A NO-OP, which is worth knowing before reaching for it. The
+    one-sided residual differs from the plain one only where the model predicts
+    BELOW the bound. For the PSU CO-oxidation data the bound is exactly zero and
+    the irreversible mechanism's CO2 production is a rate constant times a
+    non-negative coverage, so the prediction is never below it and the two
+    treatments coincide exactly. The consequence is not a limitation of this code
+    but a fact about the data: **a clamp at zero cannot be repaired by a better
+    likelihood when the model cannot predict below zero.** Undoing it requires
+    the pre-clamp value, which means the raw counts.
+
+    It does bite in two cases that will arrive. A bound above zero -- an
+    instrument detection limit rather than a background subtraction -- leaves room
+    for the model to sit under it. And a mechanism whose net production can go
+    negative, such as the reversible-closure variant where CO2 readsorption is
+    free, can predict below zero at a bound of zero.
     """
     if censoring not in CENSORING_TREATMENTS:
         raise ValueError(
@@ -399,9 +427,19 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         corr = np.where(denom > 0, cov / denom, 0.0)
 
     observed = np.asarray(run.observed)
-    ss_res = float(resid @ resid)
+    # R^2 is computed from the PLAIN residual, never from the objective the
+    # optimiser happened to minimise. Under `censoring=one_sided` the objective
+    # is zero wherever the model already sits below the bound, so an R^2 taken
+    # from it is inflated by construction -- and, worse, it would not mean the
+    # same thing as the R^2 of a fit run with a different treatment, which is
+    # exactly the comparison anyone reading two fits wants to make. Goodness of
+    # fit has to be one quantity; which residual was OPTIMISED is recorded
+    # separately, in `objective_sum_of_squares`.
+    plain = np.asarray(_predict(pack(best.x))) - observed
+    ss_res = float(plain @ plain)
     ss_tot = float(((observed - observed.mean()) ** 2).sum())
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+    objective_ss = float(resid @ resid)
 
     # Scatter the fitted free values and their errors back into full-length
     # vectors, so a pinned fit reports the same shape as an unpinned one and a
@@ -433,6 +471,8 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         scale_was_free=bool(n_k not in pins),
         pinned_indices=sorted(pins),
         residual_sum_of_squares=ss_res,
+        objective_sum_of_squares=objective_ss,
+        censoring=censoring,
         constant_names=mech.constant_names,
         message=str(best.message),
         identifiable=[bool(h < IDENTIFIABLE_HALF_WIDTH_DECADES) for h in half_width],
