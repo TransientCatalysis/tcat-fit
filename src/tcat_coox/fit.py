@@ -32,6 +32,7 @@ import numpy as np
 from scipy import optimize, stats
 
 from . import integrate as _int
+from . import thermo as _thermo
 
 #: Fallback log10 bounds for a rate constant whose specification declares none.
 #: Wide enough not to shape the answer, narrow enough to keep the optimiser out
@@ -187,6 +188,11 @@ class FitResult:
     constant_names: tuple = ()
     message: str = ""
     identifiable: list[bool] = field(default_factory=list)
+    #: Closure-derived constants, one dict per derived slot (see
+    #: thermo.derived_constants_report). Computed, not fitted -- and reported
+    #: with BOTH uncertainty contributions, the fit's and the tables', because
+    #: only one of them shrinks with more kinetic data.
+    derived_constants: list = field(default_factory=list)
 
     @property
     def free_parameter_names(self) -> tuple:
@@ -229,6 +235,7 @@ class FitResult:
             "covariance": [[float(v) for v in row] for row in self.covariance]
             if self.covariance is not None else None,
             "identifiable": [bool(v) for v in self.identifiable],
+            "derived_constants": list(self.derived_constants),
             "converged": bool(self.converged),
             "message": self.message,
         }
@@ -303,6 +310,14 @@ def _make_residual(mech, run, censoring="ignore"):
     y = jnp.asarray(run.y)
     observed = jnp.asarray(run.observed)
 
+    # A closed reverse constant is computed at THIS RUN's temperature from the
+    # gas tables and the other constants, inside the traced function -- so its
+    # dependence on the fitted parameters flows through the Jacobian and the
+    # covariance sees the coupling. Built once per run: the closure map is an
+    # affine function of the log-constants whose coefficients depend only on
+    # (mechanism, temperature).
+    cmap = _thermo.closure_map(mech, run.temperature_K) if mech.derived_names else None
+
     use_mask = (censoring == "one_sided" and run.censored is not None
                 and run.censored.any())
     if use_mask:
@@ -310,7 +325,10 @@ def _make_residual(mech, run, censoring="ignore"):
         bound = float(run.censoring_bound)
 
     def predict(log10_params):
-        k = 10.0 ** log10_params[:n_k]
+        if cmap is not None:
+            k = cmap.extend_log10(log10_params[:n_k])
+        else:
+            k = 10.0 ** log10_params[:n_k]
         scale = 10.0 ** log10_params[n_k]
         return scale * production(k, y, run.dt, theta0, run.observed_species)
 
@@ -463,7 +481,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     half_width = 1.96 * k_stderr
     log10_scale = float(full_values[n_k])
 
-    return FitResult(
+    result = FitResult(
         spec_id=mech.spec_id,
         label=run.label,
         temperature_K=run.temperature_K,
@@ -485,6 +503,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         message=str(best.message),
         identifiable=[bool(h < IDENTIFIABLE_HALF_WIDTH_DECADES) for h in half_width],
     )
+    if mech.derived_names:
+        result.derived_constants = _thermo.derived_constants_report(mech, result)
+    return result
 
 
 def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
