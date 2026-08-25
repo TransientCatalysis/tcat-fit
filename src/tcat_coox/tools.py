@@ -27,7 +27,7 @@ import numpy as np
 from tcat_analysis.sdk.contract import RunContext, Tool, ToolError, entry_point
 from tcat_analysis.sdk.ensemble import Ensemble
 
-from . import data, fit as fitting, mechanism as mech_mod, product
+from . import data, design as design_mod, fit as fitting, mechanism as mech_mod, product
 
 CONVERTER = "ms-csv"
 MODEL_FAMILY = "microkinetic"
@@ -130,6 +130,257 @@ def _spec(ctx: RunContext) -> None:
     (ctx.workdir / "model-spec.json").write_text(
         json.dumps(committed, indent=2) + "\n", encoding="utf-8"
     )
+
+
+# --------------------------------------------------------------- design
+
+
+def _design_arguments(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--criterion", default="ds-optimal",
+                   help="design criterion from the hub's `design-criteria` registry")
+    p.add_argument("--protocol", default="prbs",
+                   help="protocol family to design over")
+    p.add_argument("--n-candidates", type=int, default=240,
+                   help="grid size cap; the enumerated grid is truncated to this")
+    p.add_argument("--dt", type=float, default=0.05,
+                   help="integration timestep for candidate simulation")
+    p.add_argument("--bounds", default="prototype-2026-08-25",
+                   help="which design-bounds table to use")
+    p.add_argument("--seed", type=int, default=1,
+                   help="LFSR seed proposed for every candidate")
+
+
+def _design_hashed(args, params: dict) -> dict:
+    """Everything that changes which experiment is proposed.
+
+    `--bounds` is hashed by NAME because the bounds table is prototype data
+    derived from the measured envelope, not reactor limits anyone has signed
+    off: when Rioux supplies real limits the table changes, and every design
+    computed under the old one must remain distinguishable rather than being
+    silently superseded.
+    """
+    out = dict(params)
+    out.setdefault("criterion", args.criterion)
+    out.setdefault("protocol", args.protocol)
+    out.setdefault("n_candidates", args.n_candidates)
+    out.setdefault("dt", args.dt)
+    out.setdefault("bounds", args.bounds)
+    out.setdefault("seed", args.seed)
+    return out
+
+
+def _design_name(_args, inputs) -> str:
+    stem = inputs[0].split("-20")[0] if inputs else "design"
+    parts = [p for p in stem.split("-") if p not in ("fit", "conc", "canon")]
+    return _short_name("-".join(parts) + "-next") if parts else "design"
+
+
+CRITERION_KEYS = {
+    "d-optimal": "log_det_v_post",
+    "ds-optimal": "ds_log_det_v_targets",
+    "e-optimal": "e_max_eig_v",
+}
+
+
+def _design(ctx: RunContext) -> None:
+    """Rank candidate experiments against the current posterior.
+
+    Reads the fit artifact whole: the ensemble for the parameter estimate, the
+    report for the covariance and residual scale, and the model document for
+    the mechanism it cites -- then resolves that mechanism through the store.
+    Design needs the forward model, and the declaration deliberately does not
+    pass it: the provenance chain already records which mechanism produced this
+    posterior, and re-deriving it from the chain is what keeps a design from
+    being computed against a mechanism the fit never used.
+    """
+    criterion = ctx.parameters.get("criterion", "ds-optimal")
+    if criterion not in CRITERION_KEYS:
+        raise ToolError(
+            f"this spoke implements {sorted(CRITERION_KEYS)}, not {criterion!r}. "
+            "eig needs a SAMPLED posterior and max-discrimination needs two "
+            "mechanisms; both are declared in the hub and neither is implemented "
+            "here."
+        )
+
+    fit_dir = ctx.input_path(0)
+    ensemble = _read_named(fit_dir, "parameter_names")
+    report = json.loads((fit_dir / "report.json").read_text(encoding="utf-8"))
+    model = json.loads((fit_dir / "model.json").read_text(encoding="utf-8"))
+
+    mech = _resolve_mechanism(ctx, model)
+    ctx.log(f"designing against mechanism {mech.spec_id}")
+
+    names = list(ensemble["parameter_names"])
+    estimate = np.asarray(ensemble["point_estimate"], dtype=float)
+    anchor = max(report["runs"], key=lambda r: r["temperature_K"])
+    covariance = np.asarray(anchor["covariance"], dtype=float)
+    if covariance.shape[0] != len(names):
+        raise ToolError(
+            f"the ensemble names {len(names)} parameters but the report's "
+            f"covariance is {covariance.shape[0]}x{covariance.shape[0]}; refusing "
+            "to design against a mismatched posterior"
+        )
+
+    # FIX AND DESIGN. Pin what the fit could not separate, then design for what
+    # is left -- which is also what makes the information matrix invertible on
+    # the determined subspace without a manual sensitivity pre-screen.
+    pins = design_mod.select_pins(covariance, names)
+    pinned = {p.index for p in pins}
+    free_indices = [i for i in range(len(names)) if i not in pinned]
+    if not free_indices:
+        raise ToolError("every parameter was pinned; nothing left to design for")
+    for pin in pins:
+        ctx.log(f"pinned {pin.name}: {pin.reason}")
+
+    free_cov = covariance[np.ix_(free_indices, free_indices)]
+
+    # Ds targets: the worst-determined survivors, which is the whole point of
+    # targeted design -- an all-parameter criterion spends its budget on
+    # constants that are already pinned down.
+    marginals = np.sqrt(np.clip(np.diag(free_cov), 0.0, None))
+    order = np.argsort(marginals)[::-1]
+    targets = sorted(order[: max(1, len(order) // 3)].tolist())
+    ctx.log("Ds targets: " + ", ".join(names[free_indices[t]] for t in targets))
+
+    sigma2 = _residual_variance(report)
+    feed_o2 = _feed_o2(report)
+    grid = design_mod.candidate_grid(
+        anchor_temperature_K=anchor["temperature_K"], feed_o2=feed_o2,
+        seed=int(ctx.parameters.get("seed", 1)),
+    )[: int(ctx.parameters.get("n_candidates", 240))]
+    ctx.log(f"scoring {len(grid)} candidates (sigma^2 = {sigma2:.3e})")
+
+    scores = []
+    for i, candidate in enumerate(grid):
+        scores.append(design_mod.score_candidate(
+            mech, candidate,
+            free_estimate=estimate, prior_covariance=free_cov,
+            free_indices=free_indices, target_positions=targets,
+            sigma2=sigma2, dt=float(ctx.parameters.get("dt", 0.05)),
+        ))
+        if (i + 1) % 40 == 0:
+            ctx.log(f"  {i + 1}/{len(grid)}")
+
+    key = CRITERION_KEYS[criterion]
+    ranked = sorted(scores, key=lambda s: getattr(s, key))
+    best = ranked[0]
+
+    winner = dict(best.candidate)
+    winner["notes"] = (
+        f"DESIGNED by tcat-design-coox under {criterion}, against the posterior "
+        f"in {ctx.inputs[0]}. Ds gain {best.ds_gain:.3f}x on targets "
+        + ", ".join(names[free_indices[t]] for t in targets)
+        + f"; dynamic information ratio {best.dir_ratio:.1f}. "
+        + ("PINNED for this design: "
+           + "; ".join(f"{p.name} ({p.reason})" for p in pins)
+           if pins else "No parameters needed pinning.")
+        + " Bounds are PROTOTYPE, derived from the measured campaign envelope "
+          "and pending Rioux-lab sign-off -- see the design report."
+    )
+    from tcat_standard import validate_protocol
+    check = validate_protocol(winner)
+    if not check.ok:
+        raise ToolError(
+            f"the designed protocol does not validate; refusing to propose an "
+            f"experiment nobody can ingest:\n{check.render()}"
+        )
+
+    (ctx.workdir / "protocol.json").write_text(
+        json.dumps(winner, indent=2) + "\n", encoding="utf-8")
+
+    inert = [s for s in scores if s.dir_ratio < 1.0]
+    (ctx.workdir / "design-report.json").write_text(json.dumps({
+        "criterion": criterion,
+        "spec_id": mech.spec_id,
+        "posterior_from": ctx.inputs[0],
+        "parameters": names,
+        "pinned": [{"name": p.name, "reason": p.reason} for p in pins],
+        "ds_targets": [names[free_indices[t]] for t in targets],
+        "residual_variance": sigma2,
+        "bounds": design_mod.PROTOTYPE_BOUNDS,
+        "n_candidates": len(scores),
+        "n_inert_candidates": len(inert),
+        "inert_note": (
+            "A candidate whose predicted observable never moves more than ~1 "
+            "sigma cannot identify anything, whatever its determinant says. "
+            "Counted here as a triage check on the grid, not silently dropped."
+        ),
+        "ranking": [
+            {
+                "rank": i + 1,
+                "temperature_C": s.candidate["base_conditions"]["temperature_K"] - 273.15,
+                "bit_period_s": s.candidate["parameters"]["waveform"]["bit_period_s"],
+                "register_length": s.candidate["parameters"]["waveform"]["register_length"],
+                "high_mol_frac": s.candidate["parameters"]["high_mol_frac"],
+                "log_det_v_post": s.log_det_v_post,
+                "ds_log_det_v_targets": s.ds_log_det_v_targets,
+                "e_max_eig_v": s.e_max_eig_v,
+                "ds_gain": s.ds_gain,
+                "dir_ratio": s.dir_ratio,
+            }
+            for i, s in enumerate(ranked[:20])
+        ],
+        "caveats": (
+            "Local design at the current estimate: the information matrix is "
+            "evaluated where the fit landed, so a design is only as good as that "
+            "estimate. The loop is self-correcting in the usual way -- design, "
+            "measure, refit, redesign -- but a single round proves nothing on its "
+            "own. Validate with predicted-vs-actual information gain (the closed "
+            "loop in pipeline/run_doe_loop.py) before trusting a ranking."
+        ),
+    }, indent=2) + "\n", encoding="utf-8")
+
+    ctx.log(f"best: {best.candidate['base_conditions']['temperature_K'] - 273.15:.0f} C, "
+            f"bit period {best.candidate['parameters']['waveform']['bit_period_s']} s, "
+            f"Ds gain {best.ds_gain:.3f}x, DIR {best.dir_ratio:.1f}")
+    if len(inert) == len(scores):
+        ctx.log("WARNING: every candidate is inert (DIR < 1) -- the grid cannot "
+                "inform this posterior")
+
+
+def _read_named(directory, marker):
+    for candidate in sorted(directory.glob("*.json")):
+        document = json.loads(candidate.read_text(encoding="utf-8"))
+        if marker in document:
+            return document
+    raise ToolError(f"no document with {marker!r} in {directory.name}")
+
+
+def _resolve_mechanism(ctx, model):
+    ref = (model.get("architecture") or {}).get("mechanism_ref")
+    if not ref:
+        raise ToolError(
+            "the fit's model document cites no mechanism_ref, so the mechanism "
+            "it used cannot be recovered. Re-run the fit with a registered "
+            "specification."
+        )
+    spec_id = ref.removeprefix("art://")
+    try:
+        spec_dir = Path(ctx.store.get(spec_id))
+    except Exception as exc:
+        raise ToolError(
+            f"the mechanism {spec_id} is not in this store: {exc}. Design needs "
+            "the forward model, so the specification must travel with the fit."
+        ) from None
+    return mech_mod.from_document(_read_named(spec_dir, "spec_id"))
+
+
+def _residual_variance(report):
+    """Noise scale implied by the fit, since no channel states one.
+
+    Pooled residual sum of squares over degrees of freedom. Honest but weak: it
+    conflates model error with measurement error, so a design computed from it
+    inherits that conflation. The alternative -- assuming a sigma -- would be
+    worse and less visible.
+    """
+    total_rss = sum(r["residual_sum_of_squares"] for r in report["runs"])
+    total_n = sum(r["n_points"] for r in report["runs"])
+    dof = max(total_n - report["n_free_constants"] - 1, 1)
+    return float(total_rss / dof)
+
+
+def _feed_o2(report):
+    return 0.195
 
 
 # --------------------------------------------------------------- ingest
@@ -720,6 +971,23 @@ def _write_table(path: Path, table: dict) -> None:
 
 # ------------------------------------------------------------------ tools
 
+DESIGN = Tool(
+    name="tcat-design",
+    prefix="design",
+    help="Rank candidate PRBS experiments against the current posterior.",
+    epilog=("Fix-and-design: parameters the fit could not separate are pinned at\n"
+            "their estimates and the design targets what is left."),
+    run=_design,
+    min_inputs=1,
+    max_inputs=1,
+    add_arguments=_design_arguments,
+    hashed_parameters=_design_hashed,
+    artifact_name=_design_name,
+    default_durability="durable",
+    notes="tcat-analysis-coox. Bayesian-augmented information, exact jacfwd "
+          "sensitivities, PROTOTYPE bounds pending Rioux sign-off.",
+)
+
 SPEC = Tool(
     name="tcat-spec",
     prefix="spec",
@@ -778,6 +1046,7 @@ FIT = Tool(
     notes="tcat-analysis-coox. Eight-constant variant; see mechanism.py.",
 )
 
+design_main = entry_point(DESIGN)
 spec_main = entry_point(SPEC)
 ingest_main = entry_point(INGEST)
 calibrate_main = entry_point(CALIBRATE)

@@ -136,6 +136,10 @@ class FitResult:
     covariance: np.ndarray = None
     log10_scale_stderr: float = float("nan")
     scale_was_free: bool = False
+    #: Parameter positions held rather than fitted. A pinned parameter reports a
+    #: value with zero uncertainty, which is what it is: an assumption, not a
+    #: measurement.
+    pinned_indices: list = field(default_factory=list)
     residual_sum_of_squares: float = 0.0
     constant_names: tuple = ()
     message: str = ""
@@ -143,16 +147,19 @@ class FitResult:
 
     @property
     def free_parameter_names(self) -> tuple:
-        """Fitted-parameter names in covariance order."""
+        """Every parameter name, in covariance order.
+
+        Full length even when parameters were pinned: the covariance is now
+        full-size with zero rows for pins, so names and matrix stay aligned and
+        a consumer can see WHICH were held rather than inferring it from a
+        length mismatch.
+        """
         names = tuple(f"log10_{n}" for n in self.constant_names)
-        return names + ("log10_scale",) if self.scale_was_free else names
+        return names + ("log10_scale",)
 
     @property
     def free_point_estimate(self) -> np.ndarray:
-        values = list(self.log10_k)
-        if self.scale_was_free:
-            values.append(self.log10_scale)
-        return np.asarray(values)
+        return np.asarray(list(self.log10_k) + [self.log10_scale])
 
     def as_dict(self) -> dict:
         return {
@@ -166,6 +173,7 @@ class FitResult:
             "log10_scale_stderr": float(self.log10_scale_stderr),
             "scale_was_free": bool(self.scale_was_free),
             "free_parameters": list(self.free_parameter_names),
+            "pinned_indices": list(self.pinned_indices),
             "r_squared": float(self.r_squared),
             "n_points": int(self.n_points),
             "residual_sum_of_squares": float(self.residual_sum_of_squares),
@@ -215,13 +223,19 @@ def _make_residual(mech, run):
 
 
 def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
-            x0=None, max_nfev=400):
+            x0=None, max_nfev=400, pins=None):
     """Fit one mechanism to one run. Returns a FitResult.
 
     `fix_log10_scale` holds the scale factor at a value fitted elsewhere -- used
     to fit an anchor temperature first and then refit the others with the shared
     factor held, which is what makes the constants comparable across
     temperatures.
+
+    `pins` maps parameter INDEX (into constants + scale) to a held log10 value.
+    It exists so a refit can honour the same fix-and-design pins the design was
+    computed under: designing on a pinned subspace and then refitting everything
+    free measures a different quantity, and comparing the two would silently
+    compare a conditional covariance against a marginal one.
     """
     _predict, residual_fn = _make_residual(mech, run)
     n_k = mech.n_constants
@@ -231,10 +245,14 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     lo = np.concatenate([kb[:, 0], [LOG10_SCALE_BOUNDS[0]]])
     hi = np.concatenate([kb[:, 1], [LOG10_SCALE_BOUNDS[1]]])
 
+    pins = dict(pins or {})
+    if not free_scale:
+        pins[n_k] = float(fix_log10_scale)
+    held = jnp.asarray([pins.get(i, 0.0) for i in range(n_k + 1)])
+    free_positions = [i for i in range(n_k + 1) if i not in pins]
+
     def pack(free):
-        if free_scale:
-            return jnp.asarray(free)
-        return jnp.concatenate([jnp.asarray(free), jnp.array([fix_log10_scale])])
+        return held.at[jnp.asarray(free_positions)].set(jnp.asarray(free))
 
     def residual_np(free):
         return np.asarray(residual_fn(pack(free)))
@@ -242,11 +260,10 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     jac_fn = jax.jit(jax.jacfwd(residual_fn))
 
     def jac_np(free):
-        full = np.asarray(jac_fn(pack(free)))
-        return full if free_scale else full[:, :n_k]
+        return np.asarray(jac_fn(pack(free)))[:, free_positions]
 
-    n_free = n_k + 1 if free_scale else n_k
-    bounds = (lo[:n_free], hi[:n_free])
+    n_free = len(free_positions)
+    bounds = (lo[free_positions], hi[free_positions])
 
     # crc32, not hash(): Python salts str hashes per process, so hash() would
     # give a different multistart -- and a different local optimum -- on every
@@ -260,9 +277,13 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
 
     starts = []
     if x0 is not None:
-        starts.append(np.clip(np.asarray(x0, dtype=float)[:n_free], lo[:n_free], hi[:n_free]))
+        seed_vector = np.asarray(x0, dtype=float)
+        if len(seed_vector) == n_k + 1:
+            seed_vector = seed_vector[free_positions]
+        starts.append(np.clip(seed_vector[:n_free], lo[free_positions],
+                              hi[free_positions]))
     while len(starts) < n_multistart:
-        starts.append(rng.uniform(lo[:n_free], hi[:n_free]))
+        starts.append(rng.uniform(lo[free_positions], hi[free_positions]))
 
     best = None
     failures = []
@@ -311,10 +332,19 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     ss_tot = float(((observed - observed.mean()) ** 2).sum())
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
 
-    log10_k = np.asarray(best.x[:n_k])
-    k_stderr = np.asarray(stderr[:n_k])
+    # Scatter the fitted free values and their errors back into full-length
+    # vectors, so a pinned fit reports the same shape as an unpinned one and a
+    # pinned parameter reads as zero uncertainty rather than as missing.
+    full_values = np.asarray(pack(best.x))
+    full_stderr = np.zeros(n_k + 1)
+    full_stderr[free_positions] = stderr
+    full_cov = np.zeros((n_k + 1, n_k + 1))
+    full_cov[np.ix_(free_positions, free_positions)] = cov
+
+    log10_k = full_values[:n_k]
+    k_stderr = full_stderr[:n_k]
     half_width = 1.96 * k_stderr
-    log10_scale = float(best.x[n_k]) if free_scale else float(fix_log10_scale)
+    log10_scale = float(full_values[n_k])
 
     return FitResult(
         spec_id=mech.spec_id,
@@ -327,9 +357,10 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         n_points=n,
         correlation=corr,
         converged=bool(best.success),
-        covariance=cov,
-        log10_scale_stderr=float(stderr[n_k]) if free_scale else float("nan"),
-        scale_was_free=bool(free_scale),
+        covariance=full_cov,
+        log10_scale_stderr=float(full_stderr[n_k]),
+        scale_was_free=bool(n_k not in pins),
+        pinned_indices=sorted(pins),
         residual_sum_of_squares=ss_res,
         constant_names=mech.constant_names,
         message=str(best.message),
