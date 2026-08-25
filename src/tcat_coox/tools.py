@@ -740,6 +740,13 @@ def _fit_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--seed", type=int, default=None,
                    help="unused; multistart seeds derive from the run label so a "
                         "fit is reproducible without one")
+    p.add_argument("--censoring", default="ignore",
+                   choices=fitting.CENSORING_TREATMENTS,
+                   help="how to score a point whose observation is a bound. "
+                        "ignore treats the bound as an exact measurement, which "
+                        "is what least squares does and what biases the fit "
+                        "toward it. one_sided penalises only predictions ABOVE "
+                        "the bound, which is what the datum actually asserts")
     p.add_argument("--resume-from", default=None, metavar="ARTIFACT_ID",
                    help="resume from an ephemeral checkpoint")
 
@@ -785,6 +792,9 @@ def _fit_hashed(args, params: dict) -> dict:
     out.setdefault("dt", args.dt)
     out.setdefault("multistart", args.multistart)
     out.setdefault("max_nfev", args.max_nfev)
+    # Hashed: on this corpus the two treatments differ on 18.4% of the fitted
+    # channel's points, so they are different computations and must not collide.
+    out.setdefault("censoring", args.censoring)
     if args.seed is not None:
         out.setdefault("seed", args.seed)
     return out
@@ -795,34 +805,46 @@ def _fit_hashed(args, params: dict) -> dict:
 FITTED_CHANNEL = "co2_frac"
 
 
-def _warn_about_censoring(ctx, document: dict) -> None:
-    """Say out loud that this fit treats bounds as measurements.
+def _report_censoring(ctx, document: dict, treatment: str) -> None:
+    """Say out loud what this fit does with points that are bounds.
 
-    The fit minimises squared residuals against the CO2 channel and does not
-    read the censoring block. That is a real limitation, not a rounding one: a
-    clamped point asserts "the truth is at most this", least squares hears
-    "the truth is exactly this", and the pull is one-directional, so every
-    constant the channel informs is biased toward the bound.
+    Under `ignore` this is a warning, and a real limitation rather than a
+    rounding one: a clamped point asserts "the truth is at most this", least
+    squares hears "the truth is exactly this", and because a clamped point can
+    be missed from above but never from below, the pull does not average out.
 
-    Warning rather than refusing, because the alternative -- refusing to fit
-    censored data -- would block the only real dataset the project has. But it
-    is logged per run, with the fraction, so the number appears in the fit's own
-    stderr rather than only in a schema field nobody re-reads.
+    Warning rather than refusing, because refusing to fit censored data would
+    block the only real dataset the project has. Logged per run with the
+    fraction, so the number lands in the fit's own stderr rather than only in a
+    schema field nobody re-reads.
+
+    Under `one_sided` it is a confirmation, which matters just as much: a reader
+    comparing two fits needs to see which treatment produced which, and the
+    parameter is hashed precisely so the two cannot be confused later.
     """
     channel = (document.get("channels") or {}).get(FITTED_CHANNEL) or {}
     censoring = channel.get("censoring") or {}
     if censoring.get("kind") in (None, "none"):
+        if treatment != "ignore":
+            ctx.log(f"censoring={treatment} requested but {FITTED_CHANNEL} in "
+                    f"{document.get('dataset_id')} declares none; nothing to do")
         return
     fraction = censoring.get("fraction_censored")
     share = f"{fraction:.1%}" if isinstance(fraction, (int, float)) else "an unstated share"
-    ctx.log(
-        f"WARNING {document.get('dataset_id')}: {share} of {FITTED_CHANNEL} is "
-        f"{censoring.get('kind')} at {censoring.get('lower_bound')}, and this fit "
-        "treats those points as exact observations. Parameters this channel "
-        "informs are biased toward the bound. A censored likelihood is the fix; "
-        "re-deriving with floor_policy=preserve removes the bias at the cost of "
-        "physically impossible negative points."
-    )
+    where = (f"{share} of {FITTED_CHANNEL} is {censoring.get('kind')} at "
+             f"{censoring.get('lower_bound')}")
+    if treatment == "ignore":
+        ctx.log(
+            f"WARNING {document.get('dataset_id')}: {where}, and censoring=ignore "
+            "treats those points as exact observations. Parameters this channel "
+            "informs are biased toward the bound. Pass censoring=one_sided to "
+            "score them as the inequality they are."
+        )
+    else:
+        ctx.log(
+            f"{document.get('dataset_id')}: {where}; censoring={treatment}, so "
+            "those points penalise only predictions ABOVE the bound."
+        )
 
 
 def _fit(ctx: RunContext) -> None:
@@ -841,6 +863,7 @@ def _fit(ctx: RunContext) -> None:
             f"{mech.n_constants} free constants")
 
     dt = float(ctx.parameters.get("dt", 0.05))
+    censoring = ctx.parameters.get("censoring", "ignore")
     runs = []
     dataset_documents = []
     for index in range(1, len(ctx.inputs)):
@@ -851,7 +874,7 @@ def _fit(ctx: RunContext) -> None:
         runs.append(_to_run(mech, document, table, dt))
         ctx.log(f"loaded {runs[-1].label} at {runs[-1].temperature_K - 273.15:.0f} C, "
                 f"{len(runs[-1].observed)} grid points")
-        _warn_about_censoring(ctx, document)
+        _report_censoring(ctx, document, censoring)
     if not runs:
         raise ToolError(
             "no concentration traces given. Input 0 is the model specification; "
@@ -862,6 +885,7 @@ def _fit(ctx: RunContext) -> None:
         mech, runs,
         n_multistart=int(ctx.parameters.get("multistart", 8)),
         max_nfev=int(ctx.parameters.get("max_nfev", 600)),
+        censoring=censoring,
     )
     for r in results:
         ctx.log(f"{r.label}: R2={r.r_squared:.4f}, "
@@ -949,47 +973,16 @@ def _read_spec(directory) -> dict:
 
 
 def _to_run(mech, document, table, dt, observed_species="CO2"):
-    """Resample one dataset's channels onto the integrator's uniform grid.
+    """`data.run_from`, with its errors re-raised as tool errors.
 
-    The driving signal is assembled in the MECHANISM's gas order, so a mechanism
-    naming different species picks up the right columns without any change here.
-    A species the mechanism declares but the dataset does not measure is fed as
-    zero, which is correct for a product that starts absent and is the honest
-    failure mode for anything else -- it shows up immediately as a bad fit rather
-    than as a silently wrong column.
+    The shaping logic lives in data.py because that module owns "reading an
+    artifact into the shape the science needs", and because an example notebook
+    needs to call it without importing a private name out of the CLI layer.
     """
-    temperature = data.temperature_K(document)
-    resampled = {}
-    for species, (t_col, y_col) in data.SPECIES_CHANNELS.items():
-        if t_col in table and y_col in table:
-            _, values = fitting.resample(table[t_col], table[y_col], dt)
-            resampled[species] = values
-
-    if observed_species not in resampled:
-        raise ToolError(
-            f"dataset {document.get('dataset_id')} has no {observed_species} channel "
-            f"to fit against; it carries {sorted(resampled)}"
-        )
-    n = min(len(v) for v in resampled.values())
-
-    columns = []
-    for species in mech.gas:
-        if species in resampled:
-            floor = 1e-9 if species != observed_species else 0.0
-            columns.append(np.clip(resampled[species][:n], floor, None))
-        else:
-            columns.append(np.zeros(n))
-
-    return fitting.Run(
-        label=document.get("dataset_id", "run"),
-        temperature_K=temperature,
-        dt=dt,
-        y=np.stack(columns, axis=1),
-        # Clipped at zero: the MS baseline dips slightly negative, and a negative
-        # mole fraction is a measurement artefact, not a physical input.
-        observed=np.clip(resampled[observed_species][:n], 0.0, None),
-        observed_species=observed_species,
-    )
+    try:
+        return data.run_from(mech, document, table, dt, observed_species)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def _draw_laplace(rng, anchor, *, n_samples):

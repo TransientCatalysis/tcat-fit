@@ -88,6 +88,12 @@ def physical_log10_scale(catalyst_mass_g, site_density_umol_per_g, total_flow_sc
 IDENTIFIABLE_HALF_WIDTH_DECADES = 0.5
 
 
+#: How to score a residual at a point whose observation is a BOUND rather than a
+#: measurement. Not a style choice: on this corpus 18.4% of the fitted channel is
+#: censored, and the two treatments give materially different uncertainties.
+CENSORING_TREATMENTS = ("ignore", "one_sided")
+
+
 @dataclass
 class Run:
     """One measured transient, resampled onto a uniform grid.
@@ -95,6 +101,11 @@ class Run:
     `y` is (n_grid, n_gas) in the mechanism's own gas order, so a mechanism with
     different species needs no change here. `observed` is the measured trace of
     `observed_species` that the fit is scored against.
+
+    `censored` marks points where `observed` is a bound rather than a
+    measurement -- the source pipeline clamped them -- and `censoring_bound` is
+    the value it clamped to. Carried on the run rather than looked up later
+    because a residual function cannot ask a dataset document anything.
     """
 
     label: str
@@ -103,6 +114,8 @@ class Run:
     y: np.ndarray
     observed: np.ndarray
     observed_species: str = "CO2"
+    censored: np.ndarray = None
+    censoring_bound: float = None
 
     def __post_init__(self):
         n = len(self.observed)
@@ -113,6 +126,26 @@ class Run:
             )
         if n < 16:
             raise ValueError(f"{self.label}: only {n} samples; too few to fit")
+        if self.censored is not None:
+            self.censored = np.asarray(self.censored, dtype=bool)
+            if len(self.censored) != n:
+                raise ValueError(
+                    f"{self.label}: censoring mask has {len(self.censored)} entries "
+                    f"but the observed trace has {n}"
+                )
+            if self.censored.any() and self.censoring_bound is None:
+                raise ValueError(
+                    f"{self.label}: {int(self.censored.sum())} points are marked "
+                    "censored but no censoring_bound was given. A one-sided "
+                    "residual needs the bound; without it the mask cannot be used "
+                    "and silently ignoring it would be the bug this guards."
+                )
+
+    @property
+    def censored_fraction(self) -> float:
+        if self.censored is None:
+            return 0.0
+        return float(self.censored.mean())
 
 
 @dataclass
@@ -203,13 +236,45 @@ def resample(t, values, dt):
     return grid, np.interp(grid, t, values)
 
 
-def _make_residual(mech, run):
-    """Residual function for one mechanism and one run, differentiable in JAX."""
+def _make_residual(mech, run, censoring="ignore"):
+    """Residual function for one mechanism and one run, differentiable in JAX.
+
+    Two treatments of a censored point, and the difference is not cosmetic.
+
+    `ignore` is what ordinary least squares does: the clamp value is treated as
+    an exact observation. Every censored point then pulls the model toward the
+    bound from one side only -- a clamped point can be "missed" from above but
+    never from below -- so the pull does not average out, and the parameters the
+    channel informs are biased toward it. This is the default because it is what
+    the previous fits did, and changing a default silently would change every
+    artifact id that depends on it.
+
+    `one_sided` says what the datum actually asserts: the truth is AT MOST the
+    bound. A model prediction below the bound is therefore consistent with the
+    observation and contributes nothing; only a prediction above it is a
+    misfit. That is the censored-least-squares residual, and it removes the
+    one-directional pull without inventing a value for the point.
+
+    The `max(., 0)` is not differentiable at the bound, which is fine here:
+    trust-region least squares needs a subgradient, and the kink is measure-zero
+    in the parameters. Using a smooth surrogate would trade a real property for
+    a cosmetic one.
+    """
+    if censoring not in CENSORING_TREATMENTS:
+        raise ValueError(
+            f"censoring must be one of {CENSORING_TREATMENTS}, got {censoring!r}"
+        )
     _integrate, production = _int.compile_integrator(mech)
     n_k = mech.n_constants
     theta0 = _int.clean_surface(mech)
     y = jnp.asarray(run.y)
     observed = jnp.asarray(run.observed)
+
+    use_mask = (censoring == "one_sided" and run.censored is not None
+                and run.censored.any())
+    if use_mask:
+        mask = jnp.asarray(run.censored)
+        bound = float(run.censoring_bound)
 
     def predict(log10_params):
         k = 10.0 ** log10_params[:n_k]
@@ -217,13 +282,19 @@ def _make_residual(mech, run):
         return scale * production(k, y, run.dt, theta0, run.observed_species)
 
     def residual(log10_params):
-        return predict(log10_params) - observed
+        plain = predict(log10_params) - observed
+        if not use_mask:
+            return plain
+        # Above the bound the miss is real; at or below it the model agrees with
+        # "the truth is at most the bound", so there is nothing to penalise.
+        one_sided = jnp.maximum(predict(log10_params) - bound, 0.0)
+        return jnp.where(mask, one_sided, plain)
 
     return predict, residual
 
 
 def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
-            x0=None, max_nfev=400, pins=None):
+            x0=None, max_nfev=400, pins=None, censoring="ignore"):
     """Fit one mechanism to one run. Returns a FitResult.
 
     `fix_log10_scale` holds the scale factor at a value fitted elsewhere -- used
@@ -237,7 +308,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     free measures a different quantity, and comparing the two would silently
     compare a conditional covariance against a marginal one.
     """
-    _predict, residual_fn = _make_residual(mech, run)
+    _predict, residual_fn = _make_residual(mech, run, censoring)
     n_k = mech.n_constants
 
     free_scale = fix_log10_scale is None
@@ -368,7 +439,8 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     )
 
 
-def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400):
+def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
+                 censoring="ignore"):
     """Fit one mechanism to every run, sharing one site-count scale factor.
 
     The anchor run is fitted with the scale free; the others are then refitted
@@ -385,7 +457,7 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400)
         anchor_index = int(np.argmax([r.temperature_K for r in runs]))
 
     anchor = fit_run(mech, runs[anchor_index], n_multistart=n_multistart,
-                     max_nfev=max_nfev)
+                     max_nfev=max_nfev, censoring=censoring)
     results = {anchor_index: anchor}
 
     order = sorted(range(len(runs)),
@@ -399,6 +471,7 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400)
         results[i] = fit_run(
             mech, runs[i], x0=warm, fix_log10_scale=anchor.log10_scale,
             n_multistart=max(2, n_multistart // 2), max_nfev=max_nfev,
+            censoring=censoring,
         )
 
     return [results[i] for i in range(len(runs))], anchor.log10_scale
