@@ -196,12 +196,15 @@ def _design(ctx: RunContext) -> None:
     being computed against a mechanism the fit never used.
     """
     criterion = ctx.parameters.get("criterion", "ds-optimal")
+    if criterion == "max-discrimination":
+        _design_discriminate(ctx)
+        return
     if criterion not in CRITERION_KEYS:
         raise ToolError(
-            f"this spoke implements {sorted(CRITERION_KEYS)}, not {criterion!r}. "
-            "eig needs a SAMPLED posterior and max-discrimination needs two "
-            "mechanisms; both are declared in the hub and neither is implemented "
-            "here."
+            f"this spoke implements {sorted(CRITERION_KEYS)} plus "
+            f"max-discrimination (two fit inputs), not {criterion!r}. "
+            "eig needs a SAMPLED posterior and is declared in the hub but "
+            "not implemented here."
         )
 
     fit_dir = ctx.input_path(0)
@@ -865,11 +868,13 @@ def _fit(ctx: RunContext) -> None:
             "under this name would put two computations on one id."
         )
 
-    # Input 0 is WHAT to fit. Everything after it is data -- except, for a
-    # thermodynamically consistent specification, an optional per-temperature
-    # fit artifact whose optimum anchors the warm start (routed by document
+    # Input 0 is WHAT to fit. Everything after it is data -- except an optional
+    # prior fit artifact whose optimum seeds the warm start (routed by document
     # kind, like calibrate's inputs: an artifact carrying report.json instead
-    # of dataset.json is the anchor).
+    # of dataset.json is the anchor). For a thermodynamically consistent
+    # specification the anchor seeds the joint start; for a per-temperature fit
+    # it seeds each run's start by constant NAME, which is what lets a nested
+    # mechanism start at the optimum of the mechanism it contains.
     spec_document = _read_spec(ctx.input_path(0))
     mech = mech_mod.from_document(spec_document)
     thermo_block = campaign_mod.spec_thermodynamics(mech)
@@ -885,7 +890,7 @@ def _fit(ctx: RunContext) -> None:
     anchor_report = None
     for index in range(1, len(ctx.inputs)):
         directory = ctx.input_path(index)
-        if thermo_block and not (directory / "dataset.json").exists() \
+        if not (directory / "dataset.json").exists() \
                 and (directory / "report.json").exists():
             anchor_report = json.loads(
                 (directory / "report.json").read_text(encoding="utf-8"))
@@ -908,11 +913,17 @@ def _fit(ctx: RunContext) -> None:
         _fit_joint(ctx, mech, runs, dataset_documents, anchor_report)
         return
 
+    seeds = None
+    if anchor_report is not None:
+        seeds = _embedded_seeds(ctx, mech, runs, anchor_report)
+        ctx.log("seeding every run from the anchor's optimum by constant name; "
+                "constants the anchor lacks start at their lower bound")
     results, log10_scale = fitting.fit_campaign(
         mech, runs,
         n_multistart=int(ctx.parameters.get("multistart", 8)),
         max_nfev=int(ctx.parameters.get("max_nfev", 600)),
         censoring=censoring,
+        seeds=seeds,
     )
     for r in results:
         ctx.log(f"{r.label}: R2={r.r_squared:.4f}, "
@@ -920,6 +931,193 @@ def _fit(ctx: RunContext) -> None:
 
     _write_ensemble(ctx, mech, results, log10_scale)
     _write_model(ctx, mech, results, log10_scale, dataset_documents)
+
+
+def _embedded_seeds(ctx, mech, runs, anchor_report):
+    """One deterministic start per run, at the anchor fit's optimum.
+
+    Constants are mapped by NAME, so a mechanism that nests the anchor's
+    (extra reverses, a different network sharing steps) starts exactly where
+    the anchor finished, with the constants the anchor lacks at their lower
+    bound -- the embedding point, where a nesting mechanism reproduces the
+    anchor's residual before taking a single optimiser step. That is what
+    makes 'the richer mechanism can never fit worse' hold in the artifacts
+    and not only in the algebra.
+    """
+    kb = fitting.constant_bounds(mech)
+    by_T = {round(entry["temperature_K"], 3): entry
+            for entry in anchor_report.get("runs", [])}
+    if not by_T:
+        raise ToolError(
+            "the anchor fit's report has no per-run entries; a joint "
+            "(arrhenius-detailed-balance) fit cannot anchor a per-temperature "
+            "one. Anchor on a per-temperature fit of a nested mechanism."
+        )
+    seeds = []
+    for run in runs:
+        entry = by_T.get(round(run.temperature_K, 3))
+        if entry is None:
+            raise ToolError(
+                f"the anchor fit has no run at {run.temperature_K - 273.15:.0f} C, "
+                f"so {run.label} has nothing to embed. Anchor and data must "
+                "cover the same temperatures."
+            )
+        anchor_k = dict(zip(entry["constants"], entry["log10_k"]))
+        unmatched = [n for n in anchor_k if n not in mech.constant_names]
+        if unmatched:
+            ctx.log(f"anchor constants not in this mechanism, ignored: "
+                    + ", ".join(unmatched))
+        vector = [anchor_k.get(name, kb[i, 0])
+                  for i, name in enumerate(mech.constant_names)]
+        seeds.append(np.concatenate([vector, [entry["log10_scale"]]]))
+    return seeds
+
+
+class _TemperatureStub:
+    """A run knowing only its temperature -- what build_from_spec needs when
+    reconstructing a fitted model from a report rather than from data."""
+
+    def __init__(self, temperature_K):
+        self.temperature_K = temperature_K
+
+
+def _posterior_from_report(mech, report):
+    """Rebuild the (model, result) pair a joint fit's report describes."""
+    stubs = [_TemperatureStub(t) for t in report["run_temperatures_K"]]
+    model = campaign_mod.build_from_spec(mech, stubs)
+    result = campaign_mod.JointFitResult(
+        theta=np.asarray(report["theta"], dtype=float),
+        covariance=np.asarray(report["covariance"], dtype=float),
+        names=tuple(report["parameters"]),
+        per_run_r2=list(report["per_run_r_squared"]),
+        rss=float(report["rss"]), n_points=int(report["n_points"]),
+        converged=True, message="")
+    return model, result
+
+
+def _design_discriminate(ctx: RunContext) -> None:
+    """Design the experiment two fitted posteriors DISAGREE about most.
+
+    Why this exists, concretely: the joint fit has two basins -- textbook
+    thermochemistry, and a better-fitting bound-pinned corner -- and no
+    parameter-precision criterion can choose between them, because each sees
+    one posterior at a time. Worse, the experiment that would settle the CO
+    adsorption thermochemistry (dose CO in binary pulses with NO oxygen and
+    watch the uptake) is invisible to every CO2-scored criterion: with no O2
+    both hypotheses predict an identically zero CO2 trace, so the candidate
+    scores zero information. The discriminating signal lives in the CO
+    OUTLET, which only a criterion comparing two hypotheses' predicted
+    outlets can see. This is the in-situ version of 'get an independent CO
+    adsorption measurement'.
+    """
+    if len(ctx.inputs) != 2:
+        raise ToolError(
+            "criterion=max-discrimination takes exactly two fit artifacts "
+            f"(the competing hypotheses); got {len(ctx.inputs)} inputs. "
+            "Pass the two fits as --in <fit A> --in <fit B>."
+        )
+    competitors, feed_o2, anchor_T = [], None, None
+    for index in range(2):
+        directory = ctx.input_path(index)
+        report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+        if report.get("parameterisation") != "arrhenius-detailed-balance":
+            raise ToolError(
+                f"{ctx.inputs[index]} is not an arrhenius-detailed-balance "
+                "fit. Discrimination candidates sweep temperature, so both "
+                "competitors must be posteriors that can PREDICT any "
+                "candidate temperature; a per-temperature fit cannot."
+            )
+        model_doc = json.loads((directory / "model.json").read_text(encoding="utf-8"))
+        mech = _resolve_mechanism(ctx, model_doc)
+        model, result = _posterior_from_report(mech, report)
+        sigma2_eff = (report["rss"]
+                      / max(report["n_points"] - len(report["theta"]), 1))
+        competitors.append((model, result, sigma2_eff,
+                            float(report["tau_samples"])))
+        feed_o2 = float(report["feed_o2_mol_frac"])
+        anchor_T = max(report["run_temperatures_K"])
+        ctx.log(f"competitor {index}: {mech.spec_id}, "
+                f"start {report.get('start_label', '?')}, "
+                f"rss {report['rss']:.3e}")
+
+    n_cap = int(ctx.parameters.get("n_candidates", 240))
+    dt = float(ctx.parameters.get("dt", 0.05))
+    seed = int(ctx.parameters.get("seed", 1))
+    # The measured feed AND zero oxygen. The zero-O2 half is the point: it is
+    # the candidate family every CO2-information criterion scores at zero.
+    grid = []
+    for o2 in (feed_o2, 0.0):
+        grid.extend(design_mod.candidate_grid(
+            anchor_temperature_K=anchor_T, feed_o2=o2, seed=seed)[:n_cap])
+    ctx.log(f"scoring {len(grid)} candidates ({n_cap} at feed O2, "
+            f"{len(grid) - n_cap} at zero O2) on CO2 + CO outlets")
+
+    scored = campaign_mod.predicted_divergence(competitors, grid, dt=dt)
+    best = scored[0]
+    if best["z2_total"] <= 0:
+        raise ToolError(
+            "no candidate separates the two posteriors: every predicted "
+            "divergence is zero. The competitors may be the same optimum."
+        )
+
+    winner = dict(best["candidate"])
+    winner["notes"] = (
+        "DESIGNED by tcat-design-coox (max-discrimination) between "
+        f"{ctx.inputs[0]} and {ctx.inputs[1]}. Predicted separation "
+        f"z2={best['z2_total']:.0f} ("
+        + ", ".join(f"{k}: {v:.0f}" for k, v in best["z2_by_channel"].items())
+        + "). The run whose outcome the two hypotheses disagree about most."
+    )
+    from tcat_standard import validate_protocol
+    check = validate_protocol(winner)
+    if not check.ok:
+        raise ToolError(
+            "the designed protocol does not validate; refusing to propose an "
+            f"experiment nobody can ingest:\n{check.render()}")
+    (ctx.workdir / "protocol.json").write_text(
+        json.dumps(winner, indent=2) + "\n", encoding="utf-8")
+
+    def _row(rank, s):
+        cand = s["candidate"]
+        return {
+            "rank": rank,
+            "temperature_C": cand["base_conditions"]["temperature_K"] - 273.15,
+            "o2_mol_frac": cand["base_conditions"]["feed_mol_frac"].get("O2", 0.0),
+            "bit_period_s": cand["parameters"]["waveform"]["bit_period_s"],
+            "register_length": cand["parameters"]["waveform"]["register_length"],
+            "high_mol_frac": cand["parameters"]["high_mol_frac"],
+            "z2_total": s["z2_total"],
+            "z2_by_channel": s["z2_by_channel"],
+        }
+
+    (ctx.workdir / "design-report.json").write_text(json.dumps({
+        "criterion": "max-discrimination",
+        "competitors": list(ctx.inputs),
+        "observables": ["CO2", "CO"],
+        "n_candidates": len(scored),
+        "ranking": [_row(i + 1, s) for i, s in enumerate(scored[:20])],
+        "best_at_feed_o2": next(
+            (_row(i + 1, s) for i, s in enumerate(scored)
+             if s["candidate"]["base_conditions"]["feed_mol_frac"].get("O2")),
+            None),
+        "best_at_zero_o2": next(
+            (_row(i + 1, s) for i, s in enumerate(scored)
+             if not s["candidate"]["base_conditions"]["feed_mol_frac"].get("O2")),
+            None),
+        "caveats": (
+            "Predictions are at each posterior's point estimate -- local, like "
+            "every design here. The CO outlet is modelled as feed + scale * "
+            "net production, the same convention the CO2 fit uses; using it as "
+            "a fitted observable requires the designed run to log its valve "
+            "schedule, which a designed protocol does by construction. The O2 "
+            "contrast is binary {feed, 0}; intermediate levels were not swept."
+        ),
+    }, indent=2) + "\n", encoding="utf-8")
+
+    top = _row(1, best)
+    ctx.log(f"best: {top['temperature_C']:.0f} C, O2={top['o2_mol_frac']:.2f}, "
+            f"{top['bit_period_s']} s bits, z2={top['z2_total']:.0f} "
+            + str({k: round(v) for k, v in top['z2_by_channel'].items()}))
 
 
 def _design_thermo(ctx: RunContext, mech, report, criterion) -> None:
@@ -940,19 +1138,7 @@ def _design_thermo(ctx: RunContext, mech, report, criterion) -> None:
             "spend the budget on pre-exponentials nobody asked about."
         )
 
-    class _RunStub:
-        def __init__(self, temperature_K):
-            self.temperature_K = temperature_K
-
-    stubs = [_RunStub(t) for t in report["run_temperatures_K"]]
-    model = campaign_mod.build_from_spec(mech, stubs)
-    result = campaign_mod.JointFitResult(
-        theta=np.asarray(report["theta"], dtype=float),
-        covariance=np.asarray(report["covariance"], dtype=float),
-        names=tuple(report["parameters"]),
-        per_run_r2=list(report["per_run_r_squared"]),
-        rss=float(report["rss"]), n_points=int(report["n_points"]),
-        converged=True, message="")
+    model, result = _posterior_from_report(mech, report)
     tau = float(report["tau_samples"])
 
     grid = design_mod.candidate_grid(
@@ -1069,18 +1255,34 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     x0_physical = x0.copy()
     x0_physical[-1] = -3.75          # bracket the widest degeneracy: the scale
 
+    # `start` is hashed (when passed) because it selects the BASIN. On this
+    # landscape the two deterministic start families converge to different
+    # local optima -- anchored to interior/textbook thermochemistry, the
+    # physical-scale bracket to a better-fitting bound-pinned corner -- and
+    # which basin an artifact reports must be readable from its id. Each
+    # family always gets multistart // 2 jittered starts, so a single-family
+    # artifact reproduces the corresponding attempt of a `best` run exactly.
+    start_choice = str(ctx.parameters.get("start", "best"))
+    families = (("anchored", x0), ("physical-scale", x0_physical))
+    if start_choice != "best":
+        families = tuple(f for f in families if f[0] == start_choice)
+        if not families:
+            raise ToolError(
+                "start must be 'best', 'anchored' or 'physical-scale', "
+                f"got {start_choice!r}")
+
     attempts = [campaign_mod.fit_joint(
                     model, start, n_multistart=max(1, multistart // 2),
                     max_nfev=max_nfev,
                     seed_label=f"{mech.spec_id}:{label}")
-                for label, start in (("anchored", x0),
-                                     ("physical-scale", x0_physical))]
+                for label, start in families]
     result = min(attempts,
                  key=lambda r: (not r.jacobian_was_finite, r.rss))
+    start_label = families[attempts.index(result)][0]
     tau, taus = campaign_mod.measure_tau(model, result)
     stderr = result.stderr(tau=1.0)
     stderr_tau = result.stderr(tau=tau)
-    for label, attempt in zip(("anchored", "physical-scale"), attempts):
+    for (label, _), attempt in zip(families, attempts):
         ctx.log(f"start {label}: rss={attempt.rss:.4e} "
                 f"jacobian_finite={attempt.jacobian_was_finite}")
     ctx.log(f"kept rss={result.rss:.4e}; tau={tau:.1f} samples -> intervals "
@@ -1107,8 +1309,10 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         "per_run_r_squared": [float(v) for v in result.per_run_r2],
         "run_temperatures_K": [float(r.temperature_K) for r in runs],
         "feed_o2_mol_frac": feed_o2,
-        "start_costs": [float(c) for c in
-                        [a.rss for a in attempts]],
+        "start": start_choice,
+        "start_label": start_label,
+        "start_costs": {label: float(a.rss)
+                        for (label, _), a in zip(families, attempts)},
         "jacobian_was_finite": bool(result.jacobian_was_finite),
         "converged": bool(result.converged),
         "message": result.message,
@@ -1504,7 +1708,9 @@ DESIGN = Tool(
             "their estimates and the design targets what is left."),
     run=_design,
     min_inputs=1,
-    max_inputs=1,
+    # 2 only for criterion=max-discrimination (the competing hypothesis);
+    # every single-posterior criterion still takes exactly one fit.
+    max_inputs=2,
     add_arguments=_design_arguments,
     hashed_parameters=_design_hashed,
     artifact_name=_design_name,

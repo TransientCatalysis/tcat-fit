@@ -634,6 +634,80 @@ def score_candidates(model, result, candidates, *, targets, tau, dt=0.1):
     return scored, np.sqrt(np.clip(np.diag(v_prior), 0, np.inf)), ds_prior
 
 
+def predicted_divergence(competitors, candidates, *, dt=0.1,
+                         species=("CO2", "CO")):
+    """Predicted separation between two fitted posteriors, per candidate.
+
+    `competitors` is two (model, result, sigma2_eff, tau) tuples. For each
+    candidate, each competitor predicts each listed gas channel as
+    outlet = feed + scale * net production -- exactly how the CO2 channel is
+    fitted, extended to the dosed species. The score per channel is
+    sum((y_A - y_B)^2) / (sigma2 * tau), an expected total z^2 at the
+    effective sample count: how loudly the run's OUTCOME would contradict one
+    of the two hypotheses. Parameter-precision criteria cannot ask this --
+    they see one posterior at a time -- and no CO2-only criterion can see a
+    zero-O2 candidate at all, because with no oxygen both hypotheses predict
+    an identically zero CO2 trace. The discriminating signal of a CO-only
+    dose lives in the CO outlet.
+
+    Predicting the outlet of the DOSED species is legitimate for a designed
+    run in a way it is not for the archive: a designed run logs its valve
+    schedule, so the feed is known and the outlet is a real observable,
+    where B29's unlogged schedule forced the measured CO to serve as forcing.
+    """
+    if len(competitors) != 2:
+        raise ValueError(f"discrimination compares exactly 2 posteriors, "
+                         f"got {len(competitors)}")
+    import jax.numpy as jnp
+
+    sigma2 = max(c[2] for c in competitors)
+    tau = max(c[3] for c in competitors)
+    compiled = []
+    for model, result, _s2, _tau in competitors:
+        _integrate, production = _int.compile_integrator(model.mech)
+        compiled.append((model, result, production,
+                         _int.clean_surface(model.mech)))
+
+    scored = []
+    for cand in candidates:
+        t_K = cand["base_conditions"]["temperature_K"]
+        predictions = {sp: [] for sp in species}
+        feasible = True
+        for model, result, production, clean in compiled:
+            gas = np.array([thermo.gas_gibbs(name, t_K)
+                            for name in model.mech.gas])
+            gas_term = _effective_gas(model) @ gas
+            y = jnp.asarray(waveform.synthesize(
+                model.mech, cand["parameters"], cand["base_conditions"], dt))
+            theta = jnp.asarray(result.theta)
+            _, _, _, _, iscale = model.slices()
+            k = 10.0 ** model.log10_constants(theta, t_K, gas_term)
+            scale = 10.0 ** float(result.theta[iscale])
+            gas_index = {n: i for i, n in enumerate(model.mech.gas)}
+            for sp in species:
+                if sp not in gas_index:
+                    feasible = False
+                    continue
+                pred = (np.asarray(y[:, gas_index[sp]])
+                        + scale * np.asarray(
+                            production(k, y, dt, clean, sp)))
+                if not np.isfinite(pred).all():
+                    feasible = False
+                predictions[sp].append(pred)
+        if not feasible:
+            scored.append({"candidate": cand, "z2_total": 0.0,
+                           "z2_by_channel": {},
+                           "note": "a competitor cannot predict this candidate"})
+            continue
+        z2 = {sp: float(((p[0] - p[1]) ** 2).sum() / (sigma2 * tau))
+              for sp, p in predictions.items()}
+        scored.append({"candidate": cand,
+                       "z2_total": float(sum(z2.values())),
+                       "z2_by_channel": z2})
+    scored.sort(key=lambda s: -s["z2_total"])
+    return scored
+
+
 def greedy_campaign(result, scored, *, targets, tau, n_runs=3):
     """Pick experiments one at a time, each against the accumulated posterior.
 

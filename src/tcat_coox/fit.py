@@ -402,11 +402,15 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
 
     starts = []
     if x0 is not None:
-        seed_vector = np.asarray(x0, dtype=float)
-        if len(seed_vector) == n_k + 1:
-            seed_vector = seed_vector[free_positions]
-        starts.append(np.clip(seed_vector[:n_free], lo[free_positions],
-                              hi[free_positions]))
+        # One vector or a list of them: every deterministic start is tried
+        # before any random one, and the best result across all of them wins.
+        x0_list = [x0] if np.ndim(x0) == 1 else list(x0)
+        for entry in x0_list:
+            seed_vector = np.asarray(entry, dtype=float)
+            if len(seed_vector) == n_k + 1:
+                seed_vector = seed_vector[free_positions]
+            starts.append(np.clip(seed_vector[:n_free], lo[free_positions],
+                                  hi[free_positions]))
     while len(starts) < n_multistart:
         starts.append(rng.uniform(lo[free_positions], hi[free_positions]))
 
@@ -509,7 +513,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
 
 
 def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
-                 censoring="ignore"):
+                 censoring="ignore", seeds=None):
     """Fit one mechanism to every run, sharing one site-count scale factor.
 
     The anchor run is fitted with the scale free; the others are then refitted
@@ -517,15 +521,26 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
     Warm-starting matters: a cold multistart at every temperature produces
     constants that jump around for optimiser reasons rather than physical ones,
     and an Arrhenius plot through those is meaningless.
+
+    `seeds` is one full-length start vector (constants + scale) per run, tried
+    as an extra deterministic start everywhere. Its purpose is EMBEDDING: a
+    mechanism that nests another can be started at the nested optimum, where it
+    reproduces that optimum's residual exactly -- without it, a cold multistart
+    routinely reports the richer mechanism fitting WORSE than the one it
+    contains, which is an optimiser artifact a reader has no way to see.
     """
     if not runs:
         raise ValueError("no runs to fit")
+    if seeds is not None and len(seeds) != len(runs):
+        raise ValueError(f"{len(seeds)} seeds for {len(runs)} runs")
     if anchor_index is None:
         # The hottest run has the largest product signal and the best-conditioned
         # fit, so it is where the shared scale factor is best determined.
         anchor_index = int(np.argmax([r.temperature_K for r in runs]))
 
-    anchor = fit_run(mech, runs[anchor_index], n_multistart=n_multistart,
+    anchor = fit_run(mech, runs[anchor_index],
+                     x0=None if seeds is None else [seeds[anchor_index]],
+                     n_multistart=n_multistart,
                      max_nfev=max_nfev, censoring=censoring)
     results = {anchor_index: anchor}
 
@@ -537,8 +552,9 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
         done = list(results)
         nearest = min(done, key=lambda j: abs(runs[j].temperature_K - runs[i].temperature_K))
         warm = np.concatenate([results[nearest].log10_k, [anchor.log10_scale]])
+        x0 = [warm] if seeds is None else [warm, seeds[i]]
         results[i] = fit_run(
-            mech, runs[i], x0=warm, fix_log10_scale=anchor.log10_scale,
+            mech, runs[i], x0=x0, fix_log10_scale=anchor.log10_scale,
             n_multistart=max(2, n_multistart // 2), max_nfev=max_nfev,
             censoring=censoring,
         )
