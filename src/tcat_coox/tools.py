@@ -805,6 +805,15 @@ def _fit_hashed(args, params: dict) -> dict:
     out.setdefault("censoring", args.censoring)
     if args.seed is not None:
         out.setdefault("seed", args.seed)
+    # `start` arrives only when named (there is no argparse flag for it), so
+    # unlike every parameter above it is absent by default. Canonicalise the
+    # default AWAY rather than in, so `--param start=best` and omitting it are
+    # one computation under one id -- and so the fits already minted without
+    # it keep their ids. Hashing the two spellings differently would fork the
+    # cache for identical work, which is the same class of bug as the reverse
+    # (one id for two computations), just cheaper.
+    if out.get("start") == "best":
+        del out["start"]
     return out
 
 
