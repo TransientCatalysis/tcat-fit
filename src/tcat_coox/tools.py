@@ -1358,6 +1358,12 @@ FIT = Tool(
     notes="tcat-analysis-coox. Eight-constant variant; see mechanism.py.",
 )
 
+# Every artifact these tools mint records which repository the implementation
+# lives in (provenance tool.spoke) -- typed, so a reader or a diagram never
+# has to parse it out of the free-text notes.
+for _tool in (DESIGN, SPEC, INGEST, REPORT, CALIBRATE, FIT):
+    _tool.spoke = "tcat-analysis-coox"
+
 design_main = entry_point(DESIGN)
 spec_main = entry_point(SPEC)
 ingest_main = entry_point(INGEST)
