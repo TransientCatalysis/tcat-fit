@@ -545,10 +545,18 @@ def greedy_campaign(result, scored, *, targets, tau, n_runs=3):
             if np.isfinite(ds) and ds < best_ds:
                 best_ds, best = ds, s
         if best is None:
+            # Carry the diagnosis in the error: this fired three times from a
+            # kernel whose state could not be reproduced outside it, and each
+            # round trip cost a full notebook execution.
+            info_finite = sum(bool(np.isfinite(s["information"]).all())
+                              for s in scored)
             raise RuntimeError(
-                "no candidate yields a finite posterior on the target block -- "
-                "the prior covariance or every candidate's information is "
-                "non-finite; inspect result.covariance and the scored notes"
+                "no candidate yields a finite posterior on the target block. "
+                f"Diagnostics: f_run finite={bool(np.isfinite(f_run).all())}, "
+                f"targets={targets}, "
+                f"target block v0 diag={np.diag(v0)[targets].tolist()}, "
+                f"candidates={len(scored)} of which finite information="
+                f"{info_finite}, tau={tau!r}"
             )
         f_run = f_run + best["information"]
         chosen.append({**best,
@@ -605,5 +613,22 @@ def _effective_gas(model):
 
 
 def _logdet(matrix):
-    sign, value = np.linalg.slogdet(matrix)
-    return float(value) if sign > 0 else float("inf")
+    """log-determinant of a covariance block that is PSD only up to roundoff.
+
+    slogdet is the wrong tool here, and the failure was observed rather than
+    imagined: pinv of an ACCUMULATED information matrix (greedy round two)
+    returns a block with one eigenvalue at -1e-30, slogdet's sign goes
+    negative, and a perfectly usable ranking becomes +inf for every candidate
+    -- an environment-dependent failure, since whether roundoff lands at
+    +1e-30 or -1e-30 depends on the BLAS. Symmetrise, take eigenvalues, and
+    clip at a floor RELATIVE to the largest: directions below roundoff are
+    scored at the floor, which cannot change a ranking that any real
+    information would win.
+    """
+    sym = 0.5 * (matrix + matrix.T)
+    eigenvalues = np.linalg.eigvalsh(sym)
+    top = float(eigenvalues[-1])
+    if not np.isfinite(top) or top <= 0.0:
+        return float("inf")
+    floor = top * 1e-12
+    return float(np.sum(np.log(np.clip(eigenvalues, floor, None))))
