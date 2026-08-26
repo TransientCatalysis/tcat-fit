@@ -196,6 +196,146 @@ def build_model_document(*, mech, results, log10_scale, dataset_documents,
     }
 
 
+def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
+                               fit_artifact_id, parameters):
+    """The model document for a thermodynamically consistent JOINT fit.
+
+    One model across every campaign temperature: the parameters are physical
+    -- (log10A, Ea) per step, (dH_ads, dS_ads) per adsorbate -- and these are
+    the constants the project is ultimately after (M9), so this document is
+    the product wrapper that path mints.
+    """
+    import numpy as np
+
+    dataset_ids = [d["dataset_id"] for d in dataset_documents]
+    sample_ids = sorted({d["sample_id"] for d in dataset_documents
+                         if d.get("sample_id")})
+    batch_ids = sorted({d["batch_id"] for d in dataset_documents
+                        if d.get("batch_id")})
+    access = _most_restrictive(
+        {d.get("access_status", "internal") for d in dataset_documents},
+        _ACCESS_ORDER, "access_status")
+    license_ = _most_restrictive(
+        {d.get("license", "proprietary") for d in dataset_documents},
+        _LICENSE_ORDER, "license")
+
+    temps = [float(r.temperature_K) for r in model.runs]
+    r2 = [float(v) for v in result.per_run_r2]
+    max_corr = _max_abs_correlation(result.covariance)
+    stderr_tau = result.stderr(tau=tau)
+    physical = {name: {"value": float(v), "stderr_tau_inflated": float(s)}
+                for name, v, s in zip(result.names, result.theta, stderr_tau)
+                if name.startswith(("dH_", "dS_", "Ea_"))}
+
+    block = _architecture(mech)
+    block["summary"] = (
+        f"{len(mech.steps)} elementary steps over adsorbates "
+        f"{', '.join(mech.adsorbates)}; thermodynamically consistent JOINT "
+        f"parameterisation -- {len(result.names)} physical parameters "
+        "(Arrhenius forward constants, fitted adsorption dH/dS, one shared "
+        "site-count scale), every reverse constant from detailed balance."
+    )
+    block["n_parameters"] = len(result.names)
+
+    return {
+        "schema_version": "0.1.0",
+        "model_id": model_id_for(fit_artifact_id),
+        "family": "microkinetic",
+        "algorithm": "microkinetic",
+        "interpretable": True,
+        "description": (
+            f"{mech.name}, fitted JOINTLY to {len(model.runs)} PRBS "
+            f"transient(s) spanning {min(temps) - 273.15:.0f}-"
+            f"{max(temps) - 273.15:.0f} C under the specification's "
+            "arrhenius-detailed-balance parameterisation. The fitted "
+            "adsorption enthalpies and entropies are the M9 deliverable; "
+            "comparing them against an independently measured catalyst "
+            "property is the milestone's own test."
+        ),
+        "architecture": block,
+        "hyperparameters": {
+            "solver": str(parameters.get("solver", "backward-euler")),
+            "dt_s": float(parameters.get("dt", 0.05)),
+            "n_newton": 4,
+            "multistart": int(parameters.get("multistart", 8)),
+            "max_nfev": int(parameters.get("max_nfev", 600)),
+            "parameter_transform": "mixed",
+            "gas_data_source":
+                mech.document["thermodynamics"]["gas_data_source"],
+            "tau_samples": float(tau),
+        },
+        "parameters_ref": f"art://{fit_artifact_id}",
+        "uncertainty_ref": f"art://{fit_artifact_id}",
+        "training_data": {
+            "dataset_ids": dataset_ids,
+            "sample_ids": sample_ids,
+            "n_observations": int(result.n_points),
+            "splits": {
+                "strategy": "none",
+                "grouped_by": ["batch_id"],
+                "train": batch_ids,
+                "notes": (
+                    "Fit to all data; nothing held out. Every run shares "
+                    f"batch_id {batch_ids}, so a grouped split within this "
+                    "campaign is impossible -- a held-out test needs a second "
+                    "batch."
+                ),
+            },
+        },
+        "metrics": {
+            "trace_r_squared": {
+                "value": float(np.mean(r2)),
+                "units": "1",
+                "split": "all",
+                "interval": [float(min(r2)), float(max(r2))],
+                "interval_kind": "min-max over runs",
+                "n": len(r2),
+                "notes": (
+                    "Per-temperature R^2 of one JOINT model -- a few points "
+                    "below the per-temperature scheme's, because 19 physical "
+                    "parameters no longer absorb the correlated model error "
+                    "that ~41 loosely coupled ones could hide."
+                ),
+            },
+        },
+        "identifiability": {
+            "identifiable": [],
+            "unidentifiable": [],
+            "criterion": (
+                "not flagged per-parameter here: read the tau-inflated errors "
+                "in the fit report, and treat interval MAGNITUDES as "
+                "ridge-local Laplace curvatures"
+            ),
+            "notes": (
+                f"Largest off-diagonal correlation {max_corr:.3f}. Physical "
+                "parameters with tau-inflated one-sigma errors: "
+                + "; ".join(f"{k}={v['value']:.1f}+/-"
+                            f"{v['stderr_tau_inflated']:.1f}"
+                            for k, v in sorted(physical.items())
+                            if k.startswith(("dH_", "dS_")))
+                if max_corr is not None else "no covariance recorded"
+            ),
+        },
+        "limitations": (
+            "Joint Laplace covariance on a ridged landscape: interval "
+            "magnitudes move more between near-equivalent optima than the "
+            "ranking does. CO2* thermochemistry is undetermined by a CO2 "
+            "transient once both its formation and consumption reverses are "
+            "negligible; the fit reports that rather than inventing it. The "
+            "fitted dH_ads/dS_ads are conditional on the mechanism; the "
+            "independent check (calorimetry or chemisorption on THIS "
+            "catalyst) has not been run."
+        ),
+        "example_use": "tcat-analysis-coox/examples/prbs_co_oxidation_from_raw.ipynb",
+        "access_status": access,
+        "license": license_,
+        "notes": (
+            "Emitted by tcat-fit-coox's joint path alongside the mixed-"
+            "transform uncertainty ensemble it cites."
+        ),
+    }
+
+
 def _architecture(mech):
     """Architecture block, omitting mechanism_ref when the spec was never
     registered -- the field is optional, and a null where a string belongs is a

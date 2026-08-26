@@ -27,7 +27,8 @@ import numpy as np
 from tcat_analysis.sdk.contract import RunContext, Tool, ToolError, entry_point
 from tcat_analysis.sdk.ensemble import Ensemble
 
-from . import (calibrate, data, design as design_mod, fit as fitting,
+from . import (calibrate, campaign as campaign_mod, data,
+               design as design_mod, fit as fitting,
                mechanism as mech_mod, product, report as report_mod)
 
 CONVERTER = "ms-csv"
@@ -210,6 +211,10 @@ def _design(ctx: RunContext) -> None:
 
     mech = _resolve_mechanism(ctx, model)
     ctx.log(f"designing against mechanism {mech.spec_id}")
+
+    if report.get("parameterisation") == "arrhenius-detailed-balance":
+        _design_thermo(ctx, mech, report, criterion)
+        return
 
     names = list(ensemble["parameter_names"])
     estimate = np.asarray(ensemble["point_estimate"], dtype=float)
@@ -860,18 +865,32 @@ def _fit(ctx: RunContext) -> None:
             "under this name would put two computations on one id."
         )
 
-    # Input 0 is WHAT to fit. Everything after it is data.
+    # Input 0 is WHAT to fit. Everything after it is data -- except, for a
+    # thermodynamically consistent specification, an optional per-temperature
+    # fit artifact whose optimum anchors the warm start (routed by document
+    # kind, like calibrate's inputs: an artifact carrying report.json instead
+    # of dataset.json is the anchor).
     spec_document = _read_spec(ctx.input_path(0))
     mech = mech_mod.from_document(spec_document)
+    thermo_block = campaign_mod.spec_thermodynamics(mech)
     ctx.log(f"mechanism {mech.spec_id}: {len(mech.steps)} steps, "
-            f"{mech.n_constants} free constants")
+            + (f"{len(mech.document.get('free_parameters', []))} physical "
+               "parameters, joint across temperature"
+               if thermo_block else f"{mech.n_constants} free constants"))
 
     dt = float(ctx.parameters.get("dt", 0.05))
     censoring = ctx.parameters.get("censoring", "ignore")
     runs = []
     dataset_documents = []
+    anchor_report = None
     for index in range(1, len(ctx.inputs)):
         directory = ctx.input_path(index)
+        if thermo_block and not (directory / "dataset.json").exists() \
+                and (directory / "report.json").exists():
+            anchor_report = json.loads(
+                (directory / "report.json").read_text(encoding="utf-8"))
+            ctx.log(f"warm-start anchor: {ctx.inputs[index]}")
+            continue
         document = data.read_dataset_document(directory)
         table = data.read_table(directory)
         dataset_documents.append(document)
@@ -885,6 +904,10 @@ def _fit(ctx: RunContext) -> None:
             "pass at least one --in after it."
         )
 
+    if thermo_block:
+        _fit_joint(ctx, mech, runs, dataset_documents, anchor_report)
+        return
+
     results, log10_scale = fitting.fit_campaign(
         mech, runs,
         n_multistart=int(ctx.parameters.get("multistart", 8)),
@@ -897,6 +920,293 @@ def _fit(ctx: RunContext) -> None:
 
     _write_ensemble(ctx, mech, results, log10_scale)
     _write_model(ctx, mech, results, log10_scale, dataset_documents)
+
+
+def _design_thermo(ctx: RunContext, mech, report, criterion) -> None:
+    """Design over the PHYSICAL parameters, with temperature a design variable.
+
+    Under the per-temperature parameterisation, a candidate at an unvisited
+    temperature was not even in the model. Here (log10A, Ea, dH, dS) predict
+    every temperature, and dH/dS are separated by the SLOPE of dG against T --
+    so where in T the next run goes matters more than its waveform, and the
+    Ds targets default to the thermochemistry block, because those constants
+    are the deliverable.
+    """
+    if criterion != "ds-optimal":
+        raise ToolError(
+            "the thermodynamically consistent design implements ds-optimal "
+            f"over the (dH, dS) block, not {criterion!r} -- the physical "
+            "constants are the target, so an all-parameter criterion would "
+            "spend the budget on pre-exponentials nobody asked about."
+        )
+
+    class _RunStub:
+        def __init__(self, temperature_K):
+            self.temperature_K = temperature_K
+
+    stubs = [_RunStub(t) for t in report["run_temperatures_K"]]
+    model = campaign_mod.build_from_spec(mech, stubs)
+    result = campaign_mod.JointFitResult(
+        theta=np.asarray(report["theta"], dtype=float),
+        covariance=np.asarray(report["covariance"], dtype=float),
+        names=tuple(report["parameters"]),
+        per_run_r2=list(report["per_run_r_squared"]),
+        rss=float(report["rss"]), n_points=int(report["n_points"]),
+        converged=True, message="")
+    tau = float(report["tau_samples"])
+
+    grid = design_mod.candidate_grid(
+        anchor_temperature_K=max(report["run_temperatures_K"]),
+        feed_o2=float(report["feed_o2_mol_frac"]),
+        seed=int(ctx.parameters.get("seed", 1)),
+    )[: int(ctx.parameters.get("n_candidates", 240))]
+    targets = [i for i, n in enumerate(model.names)
+               if n.startswith(("dH_", "dS_"))]
+    ctx.log(f"scoring {len(grid)} candidates over the thermochemistry block "
+            f"(tau={tau:.1f})")
+
+    scored, prior_sd, _ = campaign_mod.score_candidates(
+        model, result, grid, targets=targets, tau=tau,
+        dt=float(ctx.parameters.get("dt", 0.05)))
+    sequence, final_sd = campaign_mod.greedy_campaign(
+        result, scored, targets=targets, tau=tau, n_runs=3)
+    best = scored[0]
+
+    winner = dict(best["candidate"])
+    winner["notes"] = (
+        "DESIGNED by tcat-design-coox (arrhenius-detailed-balance posterior, "
+        f"ds-optimal over the thermochemistry block) against {ctx.inputs[0]}. "
+        f"Ds gain per target {best['ds_gain_per_target']:.2f}x. Temperature is "
+        "a design variable under this parameterisation; the bounds are "
+        "PROTOTYPE pending Rioux-lab sign-off."
+    )
+    from tcat_standard import validate_protocol
+    check = validate_protocol(winner)
+    if not check.ok:
+        raise ToolError(
+            "the designed protocol does not validate; refusing to propose an "
+            f"experiment nobody can ingest:\n{check.render()}")
+    (ctx.workdir / "protocol.json").write_text(
+        json.dumps(winner, indent=2) + "\n", encoding="utf-8")
+
+    usable = [i for i in targets
+              if np.isfinite(prior_sd[i]) and prior_sd[i] > 1e-15]
+    (ctx.workdir / "design-report.json").write_text(json.dumps({
+        "criterion": "ds-optimal",
+        "parameterisation": "arrhenius-detailed-balance",
+        "spec_id": mech.spec_id,
+        "posterior_from": ctx.inputs[0],
+        "parameters": list(model.names),
+        "ds_targets": [model.names[i] for i in usable],
+        "tau_samples": tau,
+        "bounds": design_mod.PROTOTYPE_BOUNDS,
+        "n_candidates": len(scored),
+        "ranking": [
+            {"rank": i + 1,
+             "temperature_C": s["candidate"]["base_conditions"]["temperature_K"] - 273.15,
+             "bit_period_s": s["candidate"]["parameters"]["waveform"]["bit_period_s"],
+             "register_length": s["candidate"]["parameters"]["waveform"]["register_length"],
+             "high_mol_frac": s["candidate"]["parameters"]["high_mol_frac"],
+             "ds_gain_per_target": s["ds_gain_per_target"],
+             "dir_ratio": s["dir_ratio"]}
+            for i, s in enumerate(scored[:20])
+        ],
+        "greedy_campaign": [
+            {"run": i + 1,
+             "temperature_C": pick["candidate"]["base_conditions"]["temperature_K"] - 273.15,
+             "bit_period_s": pick["candidate"]["parameters"]["waveform"]["bit_period_s"],
+             "cumulative_gain_per_target": pick["cumulative_gain_per_target"]}
+            for i, pick in enumerate(sequence)
+        ],
+        "predicted_interval_widths_95": {
+            model.names[i]: {"prior": float(2 * 1.96 * prior_sd[i]),
+                             "after_campaign": float(2 * 1.96 * final_sd[i])}
+            for i in usable
+        },
+        "caveats": (
+            "Local design at the current estimate, on a ridged landscape: "
+            "gain MAGNITUDES are not forecasts, and the extreme-temperature "
+            "recommendation is simultaneously the strongest test of the "
+            "Arrhenius/detailed-balance structure -- an extrapolation, and "
+            "deliberately so."
+        ),
+    }, indent=2) + "\n", encoding="utf-8")
+
+    ctx.log(
+        f"best: {winner['base_conditions']['temperature_K'] - 273.15:.0f} C, "
+        f"bit period {winner['parameters']['waveform']['bit_period_s']} s; "
+        "greedy sequence "
+        + " -> ".join(f"{p['candidate']['base_conditions']['temperature_K'] - 273.15:.0f}C"
+                      for p in sequence))
+
+
+def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
+    """The thermodynamically consistent path: one model, all temperatures.
+
+    The specification asked for it (thermodynamics.parameterisation), so the
+    free parameters are physical -- (log10A, Ea) per step, (dH_ads, dS_ads)
+    per adsorbate -- and every reverse constant follows from detailed balance
+    against the gas source the spec names. These constants are the project's
+    actual deliverable (M9), which is why this path mints artifacts like any
+    other fit rather than living in a notebook.
+    """
+    model = campaign_mod.build_from_spec(mech, runs)
+    multistart = int(ctx.parameters.get("multistart", 8))
+    max_nfev = int(ctx.parameters.get("max_nfev", 600))
+
+    if anchor_report is not None:
+        # Anchor in ONE per-temperature basin -- the mid-campaign run, whose
+        # fitted constants and equilibrium ladder seed (dH, dS) via the same
+        # least-squares projection the warm start documents.
+        anchor_runs = sorted(anchor_report["runs"],
+                             key=lambda r: r["temperature_K"])
+        mid = anchor_runs[len(anchor_runs) // 2]
+        x0 = campaign_mod.warm_start(
+            model, dict(zip(mid["constants"], mid["log10_k"])),
+            mid["temperature_K"], log10_scale=mid["log10_scale"])
+    else:
+        x0 = campaign_mod.default_start(model)
+    x0_physical = x0.copy()
+    x0_physical[-1] = -3.75          # bracket the widest degeneracy: the scale
+
+    attempts = [campaign_mod.fit_joint(
+                    model, start, n_multistart=max(1, multistart // 2),
+                    max_nfev=max_nfev,
+                    seed_label=f"{mech.spec_id}:{label}")
+                for label, start in (("anchored", x0),
+                                     ("physical-scale", x0_physical))]
+    result = min(attempts,
+                 key=lambda r: (not r.jacobian_was_finite, r.rss))
+    tau, taus = campaign_mod.measure_tau(model, result)
+    stderr = result.stderr(tau=1.0)
+    stderr_tau = result.stderr(tau=tau)
+    for label, attempt in zip(("anchored", "physical-scale"), attempts):
+        ctx.log(f"start {label}: rss={attempt.rss:.4e} "
+                f"jacobian_finite={attempt.jacobian_was_finite}")
+    ctx.log(f"kept rss={result.rss:.4e}; tau={tau:.1f} samples -> intervals "
+            f"sqrt(tau) wider; per-run R2 "
+            + " ".join(f"{v:.3f}" for v in result.per_run_r2))
+
+    feed_o2 = float(np.mean([np.asarray(r.y)[:, list(mech.gas).index("O2")].mean()
+                             for r in runs]))
+
+    (ctx.workdir / "report.json").write_text(json.dumps({
+        "spec_id": mech.spec_id,
+        "parameterisation": "arrhenius-detailed-balance",
+        "gas_parents": model.gas_parents,
+        "gas_data_source": mech.document["thermodynamics"]["gas_data_source"],
+        "parameters": list(result.names),
+        "theta": [float(v) for v in result.theta],
+        "stderr": [float(v) for v in stderr],
+        "stderr_tau_inflated": [float(v) for v in stderr_tau],
+        "tau_samples": float(tau),
+        "tau_per_run": [float(t) for t in taus],
+        "covariance": [[float(v) for v in row] for row in result.covariance],
+        "rss": float(result.rss),
+        "n_points": int(result.n_points),
+        "per_run_r_squared": [float(v) for v in result.per_run_r2],
+        "run_temperatures_K": [float(r.temperature_K) for r in runs],
+        "feed_o2_mol_frac": feed_o2,
+        "start_costs": [float(c) for c in
+                        [a.rss for a in attempts]],
+        "jacobian_was_finite": bool(result.jacobian_was_finite),
+        "converged": bool(result.converged),
+        "message": result.message,
+        # A parameter AT its physical bound is a finding, not a value: the
+        # unconstrained optimum lies outside the physical box, so the bound is
+        # doing the fitting. dS at 0 means "the model wants adsorption to lose
+        # no entropy", which the parameterisation exists to forbid -- flag it
+        # at the source rather than leaving readers to compare theta to the
+        # spec's bounds by hand.
+        "at_bounds": _at_bounds(result, model),
+        "caveats": (
+            "Local Laplace covariance on a ridged landscape: interval "
+            "magnitudes move more between near-equivalent optima than the "
+            "ranking does. stderr_tau_inflated is the honest column -- tau is "
+            "measured from this fit's own residuals, not asserted. Any entry "
+            "in at_bounds means the unconstrained optimum lies outside the "
+            "physical box: read those values as constraints biting, not as "
+            "measurements."
+        ),
+    }, indent=2) + "\n", encoding="utf-8")
+
+    _write_joint_ensemble(ctx, mech, model, result)
+    _write_joint_model(ctx, mech, model, result, tau, dataset_documents)
+
+
+def _at_bounds(result, model, rel_tol: float = 1e-4) -> list:
+    out = []
+    for n, v, lo, hi in zip(result.names, result.theta,
+                            model.lower, model.upper):
+        tol = rel_tol * max(1.0, abs(hi - lo))
+        if abs(v - lo) <= tol:
+            out.append({"parameter": n, "value": float(v), "bound": "lower"})
+        elif abs(v - hi) <= tol:
+            out.append({"parameter": n, "value": float(v), "bound": "upper"})
+    return out
+
+
+def _write_joint_ensemble(ctx, mech, model, result):
+    import zlib
+
+    rng = np.random.default_rng(zlib.crc32(f"{mech.spec_id}:joint".encode()))
+    cov = np.asarray(result.covariance, dtype=float)
+    # Regularise onto the PSD cone exactly as the per-temperature draw does.
+    sym = 0.5 * (cov + cov.T)
+    vals, vecs = np.linalg.eigh(sym)
+    cov_psd = (vecs * np.clip(vals, 0.0, None)) @ vecs.T
+    samples = rng.multivariate_normal(result.theta, cov_psd, size=400,
+                                      method="svd")
+
+    declared_units = {p["name"]: p.get("units")
+                      for p in mech.document.get("free_parameters", [])}
+    units = [declared_units.get(n) or "" for n in result.names]
+    stderr = result.stderr(tau=1.0)
+    identifiable = [bool(1.96 * s < 0.25 * (hi - lo) / 2) for s, lo, hi in
+                    zip(stderr, model.lower, model.upper)]
+
+    Ensemble(
+        method=ctx.parameters.get("method", "laplace"),
+        parameter_names=list(result.names),
+        parameter_units=units,
+        parameter_transform="mixed",
+        point_estimate=[float(v) for v in result.theta],
+        samples=[[float(v) for v in row] for row in samples],
+        identifiability={
+            "criterion": ("1.96*stderr below a quarter of the declared "
+                          "half-range -- a coarse flag; read the covariance"),
+            "identifiable": [n for n, ok in zip(result.names, identifiable) if ok],
+            "not_identifiable": [n for n, ok in zip(result.names, identifiable)
+                                 if not ok],
+            "max_abs_correlation": _max_off_diagonal(result.covariance),
+        },
+        notes=(
+            "JOINT thermodynamically consistent fit: physical parameters, "
+            "parameter_transform 'mixed' -- log10 pre-exponentials beside "
+            "linear kJ/mol and J/(mol K); read parameter_units. Samples are "
+            "Laplace draws; the honest tau-inflated errors are in report.json."
+        ),
+    ).write(ctx.workdir)
+    ctx.log(f"wrote ensemble: {len(result.names)} physical parameters")
+
+
+def _write_joint_model(ctx, mech, model, result, tau, dataset_documents):
+    from tcat_standard import validate_model
+
+    document = product.build_joint_model_document(
+        mech=mech, model=model, result=result, tau=tau,
+        dataset_documents=dataset_documents,
+        fit_artifact_id=ctx.artifact_id, parameters=ctx.parameters)
+    report = validate_model(document)
+    if not report.ok:
+        raise ToolError(
+            f"the model document does not validate; refusing to commit it "
+            f"inside a valid artifact:\n{report.render()}")
+    for warning in report.warnings:
+        ctx.log(f"model document warning: {warning}")
+    (ctx.workdir / "model.json").write_text(
+        json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    ctx.log(f"wrote model document {document['model_id']}")
 
 
 def _write_model(ctx, mech, results, log10_scale, dataset_documents):

@@ -160,6 +160,66 @@ class JointThermoModel:
         return out
 
 
+def spec_thermodynamics(mech) -> dict | None:
+    """The specification's thermodynamics block, or None for per-temperature.
+
+    The parameterisation is a property of the HYPOTHESIS, so it rides in the
+    model-spec: a spec carrying `parameterisation: arrhenius-detailed-balance`
+    asks for the joint fit; a spec without the block keeps today's
+    per-temperature meaning. Refuses a mismatched gas-data source rather than
+    computing from different tables under the spec's id.
+    """
+    block = mech.document.get("thermodynamics")
+    if not block:
+        return None
+    if block.get("gas_data_source") != thermo.SOURCE_TAG:
+        raise ValueError(
+            f"{mech.spec_id} names gas_data_source "
+            f"{block.get('gas_data_source')!r} but this implementation computes "
+            f"from {thermo.SOURCE_TAG!r}; refusing to put a different "
+            "computation under the specification's id."
+        )
+    return block
+
+
+def build_from_spec(mech, runs) -> JointThermoModel:
+    """A JointThermoModel whose parents, pressure and BOUNDS come from the spec.
+
+    Declared free_parameters override the defaults by name (log10A_k1, Ea_k1,
+    dH_CO*, dS_CO*, ...), because bounds are part of what a hypothesis asserts
+    -- two implementations of one specification must search the same box or
+    their fits are not comparable. Names the spec does not declare keep the
+    physical defaults.
+    """
+    block = spec_thermodynamics(mech)
+    if block is None:
+        raise ValueError(f"{mech.spec_id} has no thermodynamics block; it asks "
+                         "for the per-temperature treatment")
+    pressure = float(block.get("pressure_Pa", thermo.AMBIENT_PRESSURE_PA))
+    if abs(pressure - thermo.AMBIENT_PRESSURE_PA) > 1e-3 * thermo.AMBIENT_PRESSURE_PA:
+        # Threading a non-ambient pressure through is a small change; doing it
+        # silently wrong is not. Refuse until it is implemented.
+        raise ValueError(
+            f"{mech.spec_id} declares pressure_Pa={pressure}; this "
+            f"implementation supports ambient ({thermo.AMBIENT_PRESSURE_PA}) only"
+        )
+    model = build(mech, runs, block["gas_parents"])
+    declared = {p["name"]: p.get("bounds")
+                for p in mech.document.get("free_parameters", [])}
+    lower, upper = model.lower.copy(), model.upper.copy()
+    for j, name in enumerate(model.names):
+        bounds = declared.get(name)
+        if bounds:
+            lower[j], upper[j] = float(bounds[0]), float(bounds[1])
+    return JointThermoModel(
+        mech=model.mech, runs=model.runs, gas_parents=model.gas_parents,
+        names=model.names, lower=lower, upper=upper,
+        ads_stoich=model.ads_stoich, gas_terms=model.gas_terms,
+        delta_nu=model.delta_nu, fwd_slot=model.fwd_slot,
+        rev_slot=model.rev_slot,
+    )
+
+
 def build(mech, runs, gas_parents) -> JointThermoModel:
     """Assemble the joint model for one mechanism over one campaign.
 
@@ -312,6 +372,59 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     # of five units silently shifted the fastest forward constants by decades.
     margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
     return np.clip(theta, model.lower + margin, model.upper - margin)
+
+
+def default_start(model, *, log10_scale: float = -3.5) -> np.ndarray:
+    """A deterministic neutral start when no per-temperature anchor exists.
+
+    Moderate Ea, literature-shaped adsorption entropies, enthalpies at the
+    physically plausible middle -- interior to every bound by a small margin.
+    Deliberately boring: the multistart jitter explores around it.
+    """
+    ia, ie, ih, is_, iscale = model.slices()
+    theta = np.zeros(model.n_params)
+    theta[ia] = 6.0
+    theta[ie] = 60.0
+    theta[ih] = -100.0
+    theta[is_] = -120.0
+    theta[iscale] = log10_scale
+    margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
+    return np.clip(theta, model.lower + margin, model.upper - margin)
+
+
+def measure_tau(model, result) -> tuple[float, list[float]]:
+    """Integrated autocorrelation time of the fit's own residuals.
+
+    Least squares counts every sample as independent evidence; the residual
+    visibly is not. Honest intervals are sqrt(tau) wider, and tau is MEASURED
+    per campaign rather than asserted, because it is a property of the data.
+    Runs whose re-integration is non-finite are excluded rather than allowed
+    to poison the median with a NaN.
+    """
+    _integrate, production = _int.compile_integrator(model.mech)
+    clean = _int.clean_surface(model.mech)
+    _, _, _, _, iscale = model.slices()
+    taus = []
+    for i, run in enumerate(model.runs):
+        k = 10.0 ** np.asarray(model.log10_constants(
+            result.theta, run.temperature_K, model.gas_terms[i]))
+        pred = 10.0 ** result.theta[iscale] * np.asarray(
+            production(k, run.y, run.dt, clean, "CO2"))
+        if not np.isfinite(pred).all():
+            continue
+        residual = pred - np.asarray(run.observed)
+        centred = residual - residual.mean()
+        denominator = float(centred @ centred)
+        if denominator <= 0:
+            continue
+        total = 1.0
+        for lag in range(1, len(residual) // 2):
+            c = float(centred[lag:] @ centred[:-lag]) / denominator
+            if c <= 0:
+                break
+            total += 2 * c
+        taus.append(total)
+    return (float(np.median(taus)) if taus else 20.0), taus
 
 
 @dataclass
