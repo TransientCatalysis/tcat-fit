@@ -1285,9 +1285,15 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
                     max_nfev=max_nfev,
                     seed_label=f"{mech.spec_id}:{label}")
                 for label, start in families]
-    result = min(attempts,
-                 key=lambda r: (not r.jacobian_was_finite, r.rss))
-    start_label = families[attempts.index(result)][0]
+    # Select by index, never by list.index(result): the result dataclass holds
+    # numpy arrays, so its __eq__ is ambiguous and only an identity hit would
+    # survive -- which is exactly why this worked whenever the first family won
+    # and blew up the first time the second one did.
+    best_index = min(range(len(attempts)),
+                     key=lambda i: (not attempts[i].jacobian_was_finite,
+                                    attempts[i].rss))
+    result = attempts[best_index]
+    start_label = families[best_index][0]
     tau, taus = campaign_mod.measure_tau(model, result)
     stderr = result.stderr(tau=1.0)
     stderr_tau = result.stderr(tau=tau)
