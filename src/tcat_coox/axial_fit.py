@@ -572,14 +572,28 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
     if best is None:
         raise RuntimeError("every joint start failed:\n" + "\n".join(failures))
 
-    jacobian = best.jac
+    jacobian = np.asarray(best.jac)
     finite_columns = np.isfinite(jacobian).all(axis=0)
     if not finite_columns.all():
         jacobian = np.where(np.isfinite(jacobian), jacobian, 0.0)
     resid = best.fun
     dof = max(len(resid) - n_free, 1)
     s2 = float(resid @ resid) / dof
+    # Same curvature-artifact guard as the per-run fitter, for the same reason:
+    # near a stiff optimum the sensitivities reach 1e10-1e20, JtJ overflows
+    # toward 1e40, and pinv reports ~1e-21 intervals on every parameter -- a
+    # confident lie. Unusable columns report INFINITE stderr instead.
+    column_scale = np.abs(jacobian).max(axis=0)
+    unusable_free = (~finite_columns) | (column_scale > 1e100)
+    jacobian[:, unusable_free] = 0.0
     cov_free = s2 * np.linalg.pinv(jacobian.T @ jacobian)
+    stderr_probe = np.sqrt(np.clip(np.diag(cov_free), 0.0, np.inf))
+    unusable_free = unusable_free | (stderr_probe < 1e-8)
+    if unusable_free.any():
+        cov_free[unusable_free, :] = 0.0
+        cov_free[:, unusable_free] = 0.0
+        for index in np.where(unusable_free)[0]:
+            cov_free[index, index] = np.inf
 
     theta = np.zeros(model.n_params)
     theta[free] = best.x
@@ -613,7 +627,10 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
         n_points=len(resid),
         converged=bool(best.status > 0),
         message=best.message + (f"; {len(failures)} start(s) failed"
-                                if failures else ""),
+                                if failures else "")
+                + ((f"; curvature unusable for "
+                    + ",".join(np.asarray(model.names)[free][unusable_free]))
+                   if unusable_free.any() else ""),
         n_starts_tried=len(starts),
         start_costs=start_costs,
         jacobian_was_finite=bool(finite_columns.all()),

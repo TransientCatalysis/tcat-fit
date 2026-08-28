@@ -1632,6 +1632,16 @@ def _write_joint_ensemble(ctx, mech, model, result):
 
     rng = np.random.default_rng(zlib.crc32(f"{mech.spec_id}:joint".encode()))
     cov = np.asarray(result.covariance, dtype=float)
+    # An INFINITE diagonal entry marks a curvature-artifact direction (see the
+    # fitter's guard): its interval is honestly unbounded, but a sampler cannot
+    # draw from it. Those directions are sampled at ZERO variance -- visibly
+    # under-dispersed rather than explosively wrong -- and land in
+    # not_identifiable below, which is the claim that matters.
+    unusable = ~np.isfinite(np.diag(cov))
+    if unusable.any():
+        cov = cov.copy()
+        cov[unusable, :] = 0.0
+        cov[:, unusable] = 0.0
     # Regularise onto the PSD cone exactly as the per-temperature draw does.
     sym = 0.5 * (cov + cov.T)
     vals, vecs = np.linalg.eigh(sym)
