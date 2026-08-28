@@ -220,7 +220,14 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
         _LICENSE_ORDER, "license")
 
     temps = [float(r.temperature_K) for r in model.runs]
-    r2 = [float(v) for v in result.per_run_r2]
+    # The gradientless joint fit reports one R2 per run; the axial joint fit
+    # reports one per run per CHANNEL (a dict), because fitting the CO outlet is
+    # its point. The model document's metric is the mean over whatever was
+    # fitted; per-channel detail stays in the report.
+    r2 = [float(np.mean([value for key, value in entry.items()
+                         if key not in ("label", "temperature_K")]))
+          if isinstance(entry, dict) else float(entry)
+          for entry in result.per_run_r2]
     max_corr = _max_abs_correlation(result.covariance)
     stderr_tau = result.stderr(tau=tau)
     physical = {name: {"value": float(v), "stderr_tau_inflated": float(s)}

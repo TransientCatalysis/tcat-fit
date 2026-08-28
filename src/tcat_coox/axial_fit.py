@@ -355,8 +355,30 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     resid = best.fun
     dof = max(len(resid) - n_k, 1)
     s2 = float(resid @ resid) / dof
-    cov_free = s2 * np.linalg.pinv(best.jac.T @ best.jac)
+    jacobian = np.asarray(best.jac)
+    # A stiff corner poisons the curvature silently: with a constant pinned at
+    # its 10^9 bound the forward-mode sensitivities can overflow, JtJ reaches
+    # 1e300, and pinv returns ~1e-308 -- which reports as a ZERO-width interval
+    # and flips `identifiable` to a confident lie. Columns whose curvature is
+    # non-finite or absurd get an INFINITE stderr instead: "the local curvature
+    # is unusable here" is the true statement, arrhenius() already drops
+    # non-finite entries, and identifiable stays False.
+    column_scale = np.abs(jacobian).max(axis=0)
+    unusable = (~np.isfinite(jacobian).all(axis=0)) | (column_scale > 1e100)
+    if unusable.any():
+        jacobian = np.where(np.isfinite(jacobian), jacobian, 0.0)
+        jacobian[:, unusable] = 0.0
+    cov_free = s2 * np.linalg.pinv(jacobian.T @ jacobian)
     stderr_free = np.sqrt(np.clip(np.diag(cov_free), 0.0, np.inf))
+    # The same lie arrives more quietly when the pinv collapses without a
+    # non-finite entry: an interval narrower than 1e-8 decades from a transient
+    # this noisy is a numerical artifact, not a measurement.
+    artifact_columns = unusable | (stderr_free < 1e-8)
+    if artifact_columns.any():
+        cov_free[artifact_columns, :] = 0.0
+        cov_free[:, artifact_columns] = 0.0
+        stderr_free = stderr_free.copy()
+        stderr_free[artifact_columns] = np.inf
 
     # Per-channel plain R2 -- never from the censored objective.
     traces = predict(jnp.asarray(best.x))
@@ -414,7 +436,10 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         message=(f"per-channel R2: "
                  + ", ".join(f"{n}={v:.4f}" for n, v in per_channel_r2.items())
                  + (f"; {len(failures)} start(s) failed" if failures else "")
-                 + f"; {len(starts)} start(s) tried"),
+                 + f"; {len(starts)} start(s) tried"
+                 + ((f"; curvature unusable for "
+                     + ",".join(np.asarray(mech.constant_names)[artifact_columns]))
+                    if artifact_columns.any() else "")),
     )
 
 
