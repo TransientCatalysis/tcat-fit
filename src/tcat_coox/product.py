@@ -340,13 +340,20 @@ def _architecture(mech):
     """Architecture block, omitting mechanism_ref when the spec was never
     registered -- the field is optional, and a null where a string belongs is a
     schema error, not a statement of absence."""
+    from . import mechanism as _mech
+
+    axial = _mech.spec_reactor(mech) is not None
+    # Under the axial reactor there is no fitted scale: the bed's measured site
+    # density supplies the coupling, so the parameter count is the constants.
+    coupling = ("the bed's measured site density supplying the coupling"
+                if axial else "one shared site-count scale factor")
     block = {
         "summary": (
             f"{len(mech.steps)} elementary steps over adsorbates "
             f"{', '.join(mech.adsorbates)}; {mech.n_constants} free rate "
-            "constants plus one shared site-count scale factor."
+            f"constants plus {coupling}."
         ),
-        "n_parameters": mech.n_constants + 1,
+        "n_parameters": mech.n_constants + (0 if axial else 1),
         "n_species": len(mech.adsorbates) + len(mech.gas),
         "n_reactions": len(mech.steps),
     }
@@ -425,12 +432,21 @@ def _limitations(mech, results, log10_scale, max_corr):
     Prose, but not invented prose: every clause traces to a number or a policy
     this pipeline computed or declared. The DMSP requires limitations on
     appropriate use, and a model released without stated limits will be applied
-    outside them.
+    outside them. Clauses that are only true of one reactor treatment are
+    CONDITIONAL on it -- the gradientless scale-factor caveats were briefly
+    emitted on axial artifacts, where they were false, which is exactly the
+    failure a limitations block exists to prevent.
     """
+    from . import mechanism as _mech
+
+    axial = _mech.spec_reactor(mech) is not None
     t_lo = min(r.temperature_K for r in results) - 273.15
     t_hi = max(r.temperature_K for r in results) - 273.15
+    channels = "CO2 traces only"
+    if axial and results and "CO=" in (results[0].message or ""):
+        channels = "the CO and CO2 outlet traces"
     parts = [
-        f"Fitted to CO2 traces only, at {t_lo:.0f}-{t_hi:.0f} C, on data with no "
+        f"Fitted to {channels}, at {t_lo:.0f}-{t_hi:.0f} C, on data with no "
         "stated measurement uncertainty -- every interval derives from residual "
         "scatter.",
         _reactor_limitation(mech),
@@ -443,14 +459,19 @@ def _limitations(mech, results, log10_scale, max_corr):
             "least two constants are determined essentially only in combination, "
             "so individual values must not be quoted as separately measured."
         )
-    parts.append(
-        f"The shared site-count scale factor (10^{log10_scale:.2f}) was fitted, "
-        "not measured, and disagrees with the chemisorption-based estimate; "
-        "absolute per-site rates inherit that discrepancy."
-    )
-    parts.append(
-        "No held-out data: metrics are goodness of fit, not predictive skill. "
-        "Non-anchor temperatures were fitted with the scale factor held, so "
-        "their intervals are narrower than a joint fit would give."
-    )
+    if not axial:
+        parts.append(
+            f"The shared site-count scale factor (10^{log10_scale:.2f}) was fitted, "
+            "not measured, and disagrees with the chemisorption-based estimate; "
+            "absolute per-site rates inherit that discrepancy."
+        )
+        parts.append(
+            "No held-out data: metrics are goodness of fit, not predictive skill. "
+            "Non-anchor temperatures were fitted with the scale factor held, so "
+            "their intervals are narrower than a joint fit would give."
+        )
+    else:
+        parts.append(
+            "No held-out data: metrics are goodness of fit, not predictive skill."
+        )
     return " ".join(parts)

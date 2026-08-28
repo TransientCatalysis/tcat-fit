@@ -1,0 +1,633 @@
+"""Fitting the axially-dispersed bed: per-temperature campaigns and the joint fit.
+
+This module is to `axial.py` what `fit.py` + `campaign.py` are to `integrate.py`,
+and it deliberately reuses their machinery wherever the machinery is about the
+PARAMETERISATION rather than the reactor:
+
+- `fit.FitResult` is the per-run result container, so `_write_ensemble`,
+  `_write_model`, `product` and `fit.arrhenius` work unchanged. The scale slot --
+  which the axial model does not fit, because the bed's measured site density
+  supplies the coupling -- is pinned at its bed-computed physical value with
+  `scale_was_free=False`, which is a true statement rather than a placeholder.
+- `campaign.JointThermoModel`, `build_from_spec`, `warm_start`, `default_start`
+  and `JointFitResult` carry over verbatim for the joint fit: they map physical
+  (log10A, Ea, dH, dS) parameters to rate-constant vectors and know nothing about
+  any integrator. Only the residual and the autocorrelation measurement are
+  axial-specific. The joint model's scale parameter is pinned here too.
+
+What is genuinely different from the gradientless fitters, and why:
+
+- **Channels are never resampled onto a shared grid.** The quadrupole timestamps
+  each mass separately; the model is evaluated at each channel's own stamps
+  (model -> data, `jnp.interp`), so no 57 ms alignment is invented.
+- **The residual can carry several channels**, range-weighted as the reference
+  implementation weights them, because under a bed the CO outlet is a prediction
+  rather than the forcing. Which channels are fitted is an argument, not a
+  constant: the irreversible A/B arm fits CO2 only (one variable changed against
+  the gradientless baseline), the PSU arm and the joint fit CO and CO2.
+- **The forward model is expensive** (seconds, not milliseconds), so multistart
+  counts are small and deterministic starts do the work. Every effort knob is
+  hashed by the tool layer exactly as for the gradientless path.
+"""
+
+from __future__ import annotations
+
+import zlib
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from . import axial as _ax
+from . import campaign as _campaign
+from . import data as _data
+from . import fit as _fit
+from . import inlet as _inlet
+from . import thermo as _thermo
+
+#: Which channels each fitting mode scores. Oxygen is deliberately absent from
+#: both: the reference implementation carries it in the residual with a zero
+#: weight (WO2 = ... * 0 in objlqsf.m), i.e. PSU fit CO and CO2 only, and this
+#: module makes that choice explicit rather than inherited.
+FIT_CHANNELS = {"co2": ("CO2",), "co-and-co2": ("CO", "CO2")}
+
+
+@dataclass
+class AxialRun:
+    """One run, as the axial reactor sees it: raw channels, bed, conditions."""
+
+    label: str
+    temperature_K: float
+    bed: "_ax.Bed"
+    #: {species: (stamps_s, mole_fraction)} -- raw, per-channel clocks.
+    channels: dict
+    #: {species: (mask, bound)} for channels that declare censoring.
+    censored: dict
+    #: Output of `data.axial_conditions`.
+    conditions: dict
+    tracer: str = "Ar"
+
+    def __post_init__(self):
+        if self.tracer not in self.channels:
+            raise ValueError(
+                f"{self.label} has no {self.tracer} channel; the inlet cannot be "
+                "reconstructed without the co-fed tracer"
+            )
+
+
+def axial_run_from(mech, reactor: dict, document: dict, table: dict) -> AxialRun:
+    """Build an AxialRun from a dataset artifact's document + table."""
+    species = list(mech.gas)
+    tracer = (reactor.get("inlet_reconstruction") or {}).get("tracer", "Ar")
+    channels = _data.axial_channels(document, table, species + [tracer])
+    censored = {}
+    for name in species:
+        if name not in channels:
+            continue
+        mask, bound = _data.axial_censoring(document, table, name)
+        if mask is not None:
+            censored[name] = (mask, bound)
+    return AxialRun(
+        label=document.get("dataset_id", "run"),
+        temperature_K=_data.temperature_K(document),
+        bed=_data.bed_from(document),
+        channels=channels,
+        censored=censored,
+        conditions=_data.axial_conditions(document),
+    )
+
+
+@dataclass
+class Prepared:
+    """One run compiled against one reactor configuration and timestep."""
+
+    run: AxialRun
+    times: np.ndarray
+    inlet: object                    # jnp (n_step, n_gas) concentrations at node 0
+    outlet: object                   # outlet(k, inlet, theta0, c0, species)
+    #: integrate(k, inlet, theta0, c0) -> (gas field, coverage field). Exposed
+    #: because the fields are the reactor model's actual content -- a notebook
+    #: showing the axial gradient needs them, not only the outlet trace.
+    integrate: object
+    theta0: object
+    c0: object
+    grid: "_ax.AxialGrid"
+
+
+def prepare(mech, reactor: dict, run: AxialRun, dt: float) -> Prepared:
+    """Compile the integrator for one run and reconstruct its inlet.
+
+    The residence time used by the tracer shift is the EMPTY-BED time A*L/Q_T --
+    the reference implementation's convention, reproduced exactly because the
+    reconstructed inlet is an input to every fitted constant.
+    """
+    import jax.numpy as jnp
+
+    grid = _ax.AxialGrid(
+        n_nodes=int(reactor.get("nodes", 21)),
+        convection=reactor.get("convection", "upwind2"),
+        outlet=reactor.get("outlet", "psu"),
+    )
+    conditions = run.conditions
+    total_flow = conditions["total_flow_m3_s"]
+    injector_fracs = conditions["injector_mol_frac"]
+    carrier_fracs = conditions["carrier_mol_frac"]
+    injected = [name for name in mech.gas if name in injector_fracs]
+    if len(injected) != 1:
+        raise ValueError(
+            f"{run.label}: expected exactly one mechanism gas in the injector "
+            f"stream, found {injected}; the dilution correction is written for a "
+            "single pulsed species"
+        )
+    injector_species = injected[0]
+
+    # Mixed-feed fractions, for the (composition-frozen) dispersion coefficients.
+    ratio_inj = conditions["injector_m3_s"] / total_flow
+    ratio_car = conditions["carrier_m3_s"] / total_flow
+    feed = {name: value * ratio_inj for name, value in injector_fracs.items()}
+    feed.update({name: value * ratio_car for name, value in carrier_fracs.items()})
+    for name in mech.gas:
+        feed.setdefault(name, 0.0)
+
+    operators = _ax.build_operators(
+        mech, run.bed, grid,
+        temperature_K=run.temperature_K,
+        pressure_Pa=conditions["pressure_Pa"],
+        feed_mol_frac=feed,
+        total_flow_m3_s=total_flow,
+        dt=dt,
+        carrier=conditions.get("carrier", "He"),
+        tracer=run.tracer,
+        injector_fraction=float(injector_fracs[injector_species]),
+        injector_species=injector_species,
+    )
+    integrate, outlet = _ax.compile_axial_integrator(
+        mech, run.bed, grid, operators,
+        velocity=reactor.get("velocity", "psu-variable"),
+        rate_basis=reactor.get("rate_basis", "per-catalyst-mass"),
+    )
+
+    stops = [stamps[-1] for name, (stamps, _v) in run.channels.items()]
+    times = np.arange(0.0, min(stops) + dt, dt)
+
+    tracer_stamps, tracer_values = run.channels[run.tracer]
+    residence = run.bed.volume_m3 / total_flow
+    reconstructed = _inlet.reconstruct(
+        tracer_stamps, tracer_values, times,
+        residence_time_s=residence,
+        injector_fractions=injector_fracs,
+        carrier_fractions=carrier_fracs,
+        tracer=run.tracer,
+        carrier_flow=conditions["carrier_m3_s"],
+    )
+    c_total = operators["concentration_total"]
+    columns = [np.clip(reconstructed.get(name, np.zeros(len(times))), 0.0, None)
+               * c_total for name in mech.gas]
+    inlet = jnp.asarray(np.stack(columns, axis=1))
+
+    theta0, c0 = _ax.clean_bed(mech, grid)
+    return Prepared(run=run, times=times, inlet=inlet, outlet=outlet,
+                    integrate=integrate, theta0=theta0, c0=c0, grid=grid)
+
+
+def _observations(prepared: Prepared, channel_names, censoring: str):
+    """(stamps, values, weight, mask, bound) per fitted channel.
+
+    Range weights, as the reference uses: the channels differ by an order of
+    magnitude in absolute size, and an unweighted sum would fit CO and ignore CO2.
+    Stamps beyond the integration window are dropped -- the model cannot be
+    evaluated there.
+    """
+    out = {}
+    horizon = prepared.times[-1]
+    for name in channel_names:
+        if name not in prepared.run.channels:
+            raise ValueError(
+                f"{prepared.run.label} has no {name} channel to fit against; it "
+                f"carries {sorted(prepared.run.channels)}"
+            )
+        stamps, values = prepared.run.channels[name]
+        keep = stamps <= horizon
+        stamps, values = stamps[keep], values[keep]
+        weight = 1.0 / max(float(values.max() - values.min()), 1e-30)
+        mask = bound = None
+        if censoring == "one_sided" and name in prepared.run.censored:
+            full_mask, bound = prepared.run.censored[name]
+            mask = full_mask[keep]
+        out[name] = (stamps, values, weight, mask, bound)
+    return out
+
+
+def _pp_closure_extend(mech, temperature_K: float, pressure_Pa: float):
+    """Extend free constants with the closed ones, on the PARTIAL-PRESSURE basis.
+
+    `thermo.closure_map` speaks the mole-fraction basis. Rather than deriving a
+    second closure from scratch -- and risking a silent algebra divergence -- the
+    free constants are converted mf<->pp around the existing map: k_mf = k_pp * P
+    for every constant whose rate multiplies a gas activity, unchanged otherwise.
+    The conversion of each DERIVED constant is applied the same way on the way
+    out. Verified against the reference's own saved Kr and closed k_-4 at 186 C
+    (0.01%) before anything fits with it.
+    """
+    import copy
+
+    import jax.numpy as jnp
+
+    from . import mechanism as _mech_mod
+
+    # closure_map refuses a partial-pressure mechanism outright (it computes on
+    # the mole-fraction basis). Build the mole-fraction TWIN of this mechanism --
+    # same steps, same closure structure, different units on the constants -- and
+    # convert around it. The twin never leaves this function.
+    document = copy.deepcopy(mech.document)
+    document["mechanism"]["activity_basis"] = "mole_fraction"
+    twin = _mech_mod.from_document(document)
+    cmap = _thermo.closure_map(twin, temperature_K, pressure_Pa=pressure_Pa)
+    if cmap is None:
+        return None
+
+    gas_order = np.zeros(mech.n_slots)
+    for step in mech.steps:
+        if step["gas_reactant"] is not None:
+            gas_order[step["forward_index"]] = 1.0
+        if step["reverse_index"] is not None and step["gas_product"] is not None:
+            gas_order[step["reverse_index"]] = 1.0
+    log10_p = float(np.log10(pressure_Pa))
+    to_mf = jnp.asarray(gas_order[:mech.n_constants] * log10_p)
+    from_mf = jnp.asarray(gas_order * log10_p)
+
+    def extend_log10(log10_k_free_pp):
+        # ClosureMap.extend_log10 returns LINEAR constants; recover logs safely.
+        full_mf = cmap.extend_log10(log10_k_free_pp + to_mf)
+        return jnp.log10(jnp.clip(full_mf, 1e-300, None)) - from_mf
+
+    return extend_log10
+
+
+# --------------------------------------------------------------------------- #
+# Per-temperature fits
+# --------------------------------------------------------------------------- #
+
+def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
+                  censoring="ignore", x0=None, n_multistart=3, max_nfev=150,
+                  seed_label=None):
+    """Fit one run's outlet channels. Mirrors `fit.fit_run`; no scale factor.
+
+    Returns a `fit.FitResult` whose scale slot is PINNED at the bed-computed
+    physical value log10(N_sites / n_dot_total) -- informational, zero variance,
+    `scale_was_free=False` -- so every downstream consumer of the gradientless
+    result shape keeps working without learning about reactors.
+    """
+    import jax
+    import jax.numpy as jnp
+    from scipy import optimize
+
+    run = prepared.run
+    names = FIT_CHANNELS[mode]
+    observed = _observations(prepared, names, censoring)
+    n_k = mech.n_constants
+    bounds = _fit.constant_bounds(mech)
+
+    extend = None
+    if mech.derived_names:
+        extend = _pp_closure_extend(mech, run.temperature_K,
+                                    run.conditions["pressure_Pa"]) \
+            if mech.activity_basis == "partial_pressure" else \
+            _make_mf_extend(mech, run.temperature_K)
+
+    stamp_arrays = {name: jnp.asarray(obs[0]) for name, obs in observed.items()}
+    value_arrays = {name: jnp.asarray(obs[1]) for name, obs in observed.items()}
+    times = jnp.asarray(prepared.times)
+
+    def predict(log10_free):
+        log10_full = extend(log10_free) if extend else log10_free
+        k = 10.0 ** log10_full
+        return {name: prepared.outlet(k, prepared.inlet, prepared.theta0,
+                                      prepared.c0, name) for name in names}
+
+    def residual(log10_free):
+        traces = predict(log10_free)
+        parts = []
+        for name in names:
+            stamps, values, weight, mask, bound = observed[name]
+            modelled = jnp.interp(stamp_arrays[name], times, traces[name])
+            plain = modelled - value_arrays[name]
+            if mask is not None and bound is not None:
+                one_sided = jnp.maximum(modelled - bound, 0.0)
+                plain = jnp.where(jnp.asarray(mask), one_sided, plain)
+            parts.append(weight * plain)
+        return jnp.concatenate(parts)
+
+    residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
+    jac = jax.jit(jax.jacfwd(residual))
+    jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
+
+    starts = list(x0) if x0 else []
+    label = seed_label or f"{mech.spec_id}:{run.label}:{mode}"
+    rng = np.random.default_rng(zlib.crc32(label.encode()))
+    centre = starts[0] if starts else 0.5 * (bounds[:, 0] + bounds[:, 1])
+    while len(starts) < n_multistart:
+        jitter = rng.uniform(-0.5, 0.5, size=n_k)
+        starts.append(np.clip(np.asarray(centre) + jitter,
+                              bounds[:, 0], bounds[:, 1]))
+
+    best, failures = None, []
+    for i, start in enumerate(starts):
+        try:
+            sol = optimize.least_squares(
+                residual_np, np.asarray(start, dtype=float),
+                jac=jac_np, bounds=(bounds[:, 0], bounds[:, 1]),
+                x_scale="jac", max_nfev=max_nfev)
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+            failures.append(f"start {i}: {type(exc).__name__}: {exc}")
+            continue
+        if not np.isfinite(sol.cost):
+            failures.append(f"start {i}: non-finite cost")
+            continue
+        if best is None or sol.cost < best.cost:
+            best = sol
+    if best is None:
+        raise RuntimeError(
+            f"every start failed for {run.label}:\n" + "\n".join(failures))
+
+    # Laplace covariance from the weighted residual's Jacobian; the weights are
+    # part of the objective, so s2 is in weighted units and the covariance is of
+    # the parameters, which carry no weight -- same recipe as fit.py.
+    resid = best.fun
+    dof = max(len(resid) - n_k, 1)
+    s2 = float(resid @ resid) / dof
+    cov_free = s2 * np.linalg.pinv(best.jac.T @ best.jac)
+    stderr_free = np.sqrt(np.clip(np.diag(cov_free), 0.0, np.inf))
+
+    # Per-channel plain R2 -- never from the censored objective.
+    traces = predict(jnp.asarray(best.x))
+    per_channel_r2 = {}
+    for name in names:
+        stamps, values, _w, _m, _b = observed[name]
+        modelled = np.interp(stamps, prepared.times, np.asarray(traces[name]))
+        ss_res = float(((modelled - values) ** 2).sum())
+        ss_tot = float(((values - values.mean()) ** 2).sum())
+        per_channel_r2[name] = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+
+    # The bed-computed physical coupling, reported in the scale slot the result
+    # shape reserves. Not fitted; its stderr is zero and says so.
+    physical_scale = _fit.physical_log10_scale(
+        run.bed.catalyst_mass_kg * 1e3,
+        run.bed.site_density_mol_per_kg * 1e3,     # mol/kg -> umol/g
+        run.conditions["total_flow_m3_s"] / _data.SCCM_TO_M3_S)
+
+    full_cov = np.zeros((n_k + 1, n_k + 1))
+    full_cov[:n_k, :n_k] = cov_free
+    half_width = 1.96 * stderr_free
+    with np.errstate(divide="ignore", invalid="ignore"):
+        scale_vec = np.sqrt(np.clip(np.diag(cov_free), 1e-300, None))
+        correlation = cov_free / np.outer(scale_vec, scale_vec)
+    np.fill_diagonal(correlation, 1.0)
+
+    plain_parts = []
+    for name in names:
+        stamps, values, weight, _m, _b = observed[name]
+        modelled = np.interp(stamps, prepared.times, np.asarray(traces[name]))
+        plain_parts.append(weight * (modelled - values))
+    plain = np.concatenate(plain_parts)
+
+    return _fit.FitResult(
+        spec_id=mech.spec_id,
+        label=run.label,
+        temperature_K=run.temperature_K,
+        log10_k=np.asarray(best.x, dtype=float),
+        log10_k_stderr=stderr_free,
+        log10_scale=physical_scale,
+        log10_scale_stderr=0.0,
+        scale_was_free=False,
+        correlation=correlation,
+        covariance=full_cov,
+        constant_names=tuple(mech.constant_names),
+        pinned_indices=[n_k],
+        r_squared=per_channel_r2.get("CO2", next(iter(per_channel_r2.values()))),
+        n_points=len(resid),
+        residual_sum_of_squares=float(plain @ plain),
+        objective_sum_of_squares=float(resid @ resid),
+        censoring=censoring,
+        identifiable=[bool(h < _fit.IDENTIFIABLE_HALF_WIDTH_DECADES)
+                      for h in half_width],
+        converged=bool(best.status > 0),
+        message=(f"per-channel R2: "
+                 + ", ".join(f"{n}={v:.4f}" for n, v in per_channel_r2.items())
+                 + (f"; {len(failures)} start(s) failed" if failures else "")
+                 + f"; {len(starts)} start(s) tried"),
+    )
+
+
+def _make_mf_extend(mech, temperature_K):
+    cmap = _thermo.closure_map(mech, temperature_K)
+    if cmap is None:
+        return None
+    import jax.numpy as jnp
+
+    def extend_log10(log10_free):
+        return jnp.log10(jnp.clip(cmap.extend_log10(log10_free), 1e-300, None))
+
+    return extend_log10
+
+
+def fit_campaign_axial(mech, reactor, prepared_runs, *, mode="co-and-co2",
+                       censoring="ignore", n_multistart=3, max_nfev=150,
+                       seeds=None, log=lambda s: None):
+    """Every run, hottest-anchor + nearest-temperature warm-start chain.
+
+    `fit.fit_campaign`'s ordering, minus its scale-sharing mechanics: the bed
+    supplies the coupling at every temperature, so there is nothing to hold
+    fixed and the runs are coupled only through the warm starts.
+    """
+    if not prepared_runs:
+        raise ValueError("no runs to fit")
+    anchor_index = int(np.argmax([p.run.temperature_K for p in prepared_runs]))
+    log(f"anchor: {prepared_runs[anchor_index].run.label} (hottest)")
+    anchor = fit_run_axial(
+        mech, reactor, prepared_runs[anchor_index], mode=mode,
+        censoring=censoring, n_multistart=n_multistart, max_nfev=max_nfev,
+        x0=None if seeds is None else [seeds[anchor_index]])
+    results = {anchor_index: anchor}
+
+    order = sorted(range(len(prepared_runs)),
+                   key=lambda i: abs(prepared_runs[i].run.temperature_K
+                                     - prepared_runs[anchor_index].run.temperature_K))
+    for i in order:
+        if i == anchor_index:
+            continue
+        done = list(results)
+        nearest = min(done, key=lambda j: abs(prepared_runs[j].run.temperature_K
+                                              - prepared_runs[i].run.temperature_K))
+        x0 = [results[nearest].log10_k]
+        if seeds is not None:
+            x0.append(seeds[i])
+        results[i] = fit_run_axial(
+            mech, reactor, prepared_runs[i], mode=mode, censoring=censoring,
+            n_multistart=max(2, n_multistart // 2), max_nfev=max_nfev, x0=x0)
+        log(f"{results[i].label}: {results[i].message}")
+    return [results[i] for i in range(len(prepared_runs))]
+
+
+# --------------------------------------------------------------------------- #
+# The joint thermodynamically-consistent fit
+# --------------------------------------------------------------------------- #
+
+def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
+                    n_multistart=2, max_nfev=300, seed_label="joint-axial",
+                    log=lambda s: None):
+    """`campaign.fit_joint`'s shape with the axial forward model.
+
+    `model` is a `campaign.JointThermoModel` built by `campaign.build_from_spec`
+    over the SAME AxialRun list (only `temperature_K` is read from the runs).
+    The model's scale parameter is pinned: the residual never reads it, and the
+    optimiser never sees it -- reporting carries it at zero with a note rather
+    than dropping the slot, so the parameter names stay aligned with the
+    gradientless joint fit's.
+    """
+    import jax
+    import jax.numpy as jnp
+    from scipy import optimize
+
+    names = FIT_CHANNELS[mode]
+    observed = [_observations(p, names, "ignore") for p in prepared_runs]
+    *_, iscale = model.slices()
+    free = [i for i in range(model.n_params) if i != iscale]
+    free_idx = jnp.asarray(free)
+    n_free = len(free)
+
+    def unpack(theta_free):
+        return jnp.zeros(model.n_params).at[free_idx].set(theta_free)
+
+    stamp_arrays = [{n: jnp.asarray(obs[n][0]) for n in names} for obs in observed]
+    value_arrays = [{n: jnp.asarray(obs[n][1]) for n in names} for obs in observed]
+    times = [jnp.asarray(p.times) for p in prepared_runs]
+
+    def residual(theta_free):
+        theta = unpack(theta_free)
+        parts = []
+        for i, prepared in enumerate(prepared_runs):
+            k = 10.0 ** model.log10_constants(
+                theta, prepared.run.temperature_K, model.gas_terms[i])
+            for name in names:
+                trace = prepared.outlet(k, prepared.inlet, prepared.theta0,
+                                        prepared.c0, name)
+                modelled = jnp.interp(stamp_arrays[i][name], times[i], trace)
+                weight = observed[i][name][2]
+                parts.append(weight * (modelled - value_arrays[i][name]))
+        return jnp.concatenate(parts)
+
+    residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
+    jac = jax.jit(jax.jacfwd(residual))
+    jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
+
+    lower, upper = model.lower[free], model.upper[free]
+    starts = [np.asarray(x0)[free]]
+    rng = np.random.default_rng(zlib.crc32(seed_label.encode()))
+    while len(starts) < n_multistart:
+        starts.append(np.clip(
+            starts[0] + rng.uniform(-0.25, 0.25, size=n_free) * (upper - lower),
+            lower, upper))
+
+    best, start_costs, failures = None, [], []
+    for i, start in enumerate(starts):
+        try:
+            sol = optimize.least_squares(residual_np, start, jac=jac_np,
+                                         bounds=(lower, upper),
+                                         x_scale="jac", max_nfev=max_nfev)
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+            failures.append(f"start {i}: {type(exc).__name__}: {exc}")
+            continue
+        if not np.isfinite(sol.cost):
+            failures.append(f"start {i}: non-finite cost")
+            continue
+        start_costs.append(float(sol.cost))
+        log(f"start {i}: cost {sol.cost:.6g}, nfev {sol.nfev}")
+        if best is None or sol.cost < best.cost:
+            best = sol
+    if best is None:
+        raise RuntimeError("every joint start failed:\n" + "\n".join(failures))
+
+    jacobian = best.jac
+    finite_columns = np.isfinite(jacobian).all(axis=0)
+    if not finite_columns.all():
+        jacobian = np.where(np.isfinite(jacobian), jacobian, 0.0)
+    resid = best.fun
+    dof = max(len(resid) - n_free, 1)
+    s2 = float(resid @ resid) / dof
+    cov_free = s2 * np.linalg.pinv(jacobian.T @ jacobian)
+
+    theta = np.zeros(model.n_params)
+    theta[free] = best.x
+    covariance = np.zeros((model.n_params, model.n_params))
+    covariance[np.ix_(free, free)] = cov_free
+
+    # Per-run, per-channel plain R2.
+    per_run_r2 = []
+    import jax.numpy as jnp2
+    for i, prepared in enumerate(prepared_runs):
+        k = 10.0 ** np.asarray(model.log10_constants(
+            jnp2.asarray(theta), prepared.run.temperature_K, model.gas_terms[i]))
+        entry = {"label": prepared.run.label,
+                 "temperature_K": prepared.run.temperature_K}
+        for name in names:
+            trace = np.asarray(prepared.outlet(jnp2.asarray(k), prepared.inlet,
+                                               prepared.theta0, prepared.c0, name))
+            stamps, values, _w, _m, _b = observed[i][name]
+            modelled = np.interp(stamps, prepared.times, trace)
+            ss_res = float(((modelled - values) ** 2).sum())
+            ss_tot = float(((values - values.mean()) ** 2).sum())
+            entry[name] = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+        per_run_r2.append(entry)
+
+    return _campaign.JointFitResult(
+        theta=theta,
+        covariance=covariance,
+        names=model.names,
+        per_run_r2=per_run_r2,
+        rss=float(resid @ resid),
+        n_points=len(resid),
+        converged=bool(best.status > 0),
+        message=best.message + (f"; {len(failures)} start(s) failed"
+                                if failures else ""),
+        n_starts_tried=len(starts),
+        start_costs=start_costs,
+        jacobian_was_finite=bool(finite_columns.all()),
+    )
+
+
+def measure_tau_axial(model, result, prepared_runs, *, mode="co-and-co2"):
+    """Integrated autocorrelation time of the joint fit's own residuals.
+
+    `campaign.measure_tau` with the axial predictor and per-channel residuals on
+    each channel's own stamps. The channels are measured 57 ms apart, so their
+    autocorrelations are estimated separately rather than interleaved.
+    """
+    import jax.numpy as jnp
+
+    names = FIT_CHANNELS[mode]
+    taus = []
+    for i, prepared in enumerate(prepared_runs):
+        k = 10.0 ** np.asarray(model.log10_constants(
+            jnp.asarray(result.theta), prepared.run.temperature_K,
+            model.gas_terms[i]))
+        for name in names:
+            trace = np.asarray(prepared.outlet(jnp.asarray(k), prepared.inlet,
+                                               prepared.theta0, prepared.c0, name))
+            stamps, values = prepared.run.channels[name]
+            keep = stamps <= prepared.times[-1]
+            modelled = np.interp(stamps[keep], prepared.times, trace)
+            residual = modelled - values[keep]
+            if not np.isfinite(residual).all():
+                continue
+            centred = residual - residual.mean()
+            denominator = float(centred @ centred)
+            if denominator <= 0:
+                continue
+            total = 1.0
+            for lag in range(1, len(residual) // 2):
+                c = float(centred[lag:] @ centred[:-lag]) / denominator
+                if c <= 0:
+                    break
+                total += 2 * c
+            taus.append(total)
+    return (float(np.median(taus)) if taus else 20.0), taus

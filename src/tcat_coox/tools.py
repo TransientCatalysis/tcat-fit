@@ -27,7 +27,8 @@ import numpy as np
 from tcat_analysis.sdk.contract import RunContext, Tool, ToolError, entry_point
 from tcat_analysis.sdk.ensemble import Ensemble
 
-from . import (calibrate, campaign as campaign_mod, data,
+from . import (axial_fit as axial_fit_mod, calibrate,
+               campaign as campaign_mod, data,
                design as design_mod, fit as fitting,
                mechanism as mech_mod, product, report as report_mod)
 
@@ -211,6 +212,21 @@ def _design(ctx: RunContext) -> None:
     ensemble = _read_named(fit_dir, "parameter_names")
     report = json.loads((fit_dir / "report.json").read_text(encoding="utf-8"))
     model = json.loads((fit_dir / "model.json").read_text(encoding="utf-8"))
+
+    if report.get("reactor") is not None:
+        # Refuse rather than design with the wrong forward model: the candidate
+        # simulator in design.py is the GRADIENTLESS predictor (scale x
+        # production), and scoring axial-posterior candidates through it would
+        # rank experiments for a reactor the fit did not use. Silent wrongness
+        # in a designed experiment costs a beam run, not a warning.
+        raise ToolError(
+            "this fit was made under an axially-dispersed reactor "
+            f"({report['reactor'].get('kind')}), and the design candidate "
+            "simulator is gradientless. Designing against an axial posterior "
+            "needs an axial score_candidate, which is not implemented -- see "
+            "AFFILIATED-TOOLS.md and the September agenda."
+        )
+
 
     mech = _resolve_mechanism(ctx, model)
     ctx.log(f"designing against mechanism {mech.spec_id}")
@@ -814,6 +830,13 @@ def _fit_hashed(args, params: dict) -> dict:
     # (one id for two computations), just cheaper.
     if out.get("start") == "best":
         del out["start"]
+    # `channels` is hashed only when passed, and the default spelling is removed
+    # so an explicit channels=co2 and an unstated one are the SAME computation
+    # under the same id -- exactly the start=best canonicalisation. It is not
+    # setdefault-ed, because adding a key to every parameters dict would silently
+    # re-key every previously minted fit artifact.
+    if out.get("channels") == "co2":
+        del out["channels"]
     return out
 
 
@@ -843,17 +866,34 @@ def _report_censoring(ctx, document: dict, treatment: str) -> None:
     comparing two fits needs to see which treatment produced which, and the
     parameter is hashed precisely so the two cannot be confused later.
     """
-    channel = (document.get("channels") or {}).get(FITTED_CHANNEL) or {}
-    censoring = channel.get("censoring") or {}
-    if censoring.get("kind") in (None, "none"):
-        if treatment != "ignore":
-            ctx.log(f"censoring={treatment} requested but {FITTED_CHANNEL} in "
-                    f"{document.get('dataset_id')} declares none; nothing to do")
-        return
-    fraction = censoring.get("fraction_censored")
-    share = f"{fraction:.1%}" if isinstance(fraction, (int, float)) else "an unstated share"
-    where = (f"{share} of {FITTED_CHANNEL} is {censoring.get('kind')} at "
-             f"{censoring.get('lower_bound')}")
+    for column in _fitted_columns(ctx):
+        channel = (document.get("channels") or {}).get(column) or {}
+        censoring = channel.get("censoring") or {}
+        if censoring.get("kind") in (None, "none"):
+            if treatment != "ignore" and column == FITTED_CHANNEL:
+                ctx.log(f"censoring={treatment} requested but {column} in "
+                        f"{document.get('dataset_id')} declares none; nothing to do")
+            continue
+        fraction = censoring.get("fraction_censored")
+        share = (f"{fraction:.1%}" if isinstance(fraction, (int, float))
+                 else "an unstated share")
+        where = (f"{share} of {column} is {censoring.get('kind')} at "
+                 f"{censoring.get('lower_bound')}")
+        _log_censoring(ctx, document, treatment, where)
+
+
+def _fitted_columns(ctx) -> tuple:
+    """The CSV columns the requested channel set scores against.
+
+    Warning only about CO2 while fitting CO too would hide exactly the case the
+    warning was written for.
+    """
+    # Test doubles carry only .log; a context with no parameters fits CO2 only.
+    mode = str(getattr(ctx, "parameters", {}).get("channels", "co2"))
+    return ("co_frac", "co2_frac") if mode == "co-and-co2" else ("co2_frac",)
+
+
+def _log_censoring(ctx, document, treatment, where):
     if treatment == "ignore":
         ctx.log(
             f"WARNING {document.get('dataset_id')}: {where}, and censoring=ignore "
@@ -887,6 +927,16 @@ def _fit(ctx: RunContext) -> None:
     spec_document = _read_spec(ctx.input_path(0))
     mech = mech_mod.from_document(spec_document)
     thermo_block = campaign_mod.spec_thermodynamics(mech)
+    try:
+        reactor_block = mech_mod.spec_reactor(mech)
+    except ValueError as exc:
+        # spec_reactor refuses unimplemented kinds/correlations by design; at the
+        # tool boundary that refusal is a ToolError like any other bad input.
+        raise ToolError(str(exc)) from exc
+    if reactor_block:
+        ctx.log(f"reactor: {reactor_block['kind']}, "
+                f"{reactor_block.get('nodes', 21)} nodes, "
+                f"rate basis {reactor_block.get('rate_basis', 'per-catalyst-mass')}")
     ctx.log(f"mechanism {mech.spec_id}: {len(mech.steps)} steps, "
             + (f"{len(mech.document.get('free_parameters', []))} physical "
                "parameters, joint across temperature"
@@ -908,9 +958,20 @@ def _fit(ctx: RunContext) -> None:
         document = data.read_dataset_document(directory)
         table = data.read_table(directory)
         dataset_documents.append(document)
-        runs.append(_to_run(mech, document, table, dt))
-        ctx.log(f"loaded {runs[-1].label} at {runs[-1].temperature_K - 273.15:.0f} C, "
-                f"{len(runs[-1].observed)} grid points")
+        if reactor_block:
+            try:
+                runs.append(axial_fit_mod.axial_run_from(
+                    mech, reactor_block, document, table))
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            ctx.log(f"loaded {runs[-1].label} at "
+                    f"{runs[-1].temperature_K - 273.15:.0f} C, channels "
+                    f"{sorted(runs[-1].channels)}")
+        else:
+            runs.append(_to_run(mech, document, table, dt))
+            ctx.log(f"loaded {runs[-1].label} at "
+                    f"{runs[-1].temperature_K - 273.15:.0f} C, "
+                    f"{len(runs[-1].observed)} grid points")
         _report_censoring(ctx, document, censoring)
     if not runs:
         raise ToolError(
@@ -918,6 +979,14 @@ def _fit(ctx: RunContext) -> None:
             "pass at least one --in after it."
         )
 
+    if reactor_block and thermo_block:
+        _fit_joint_axial(ctx, mech, reactor_block, runs, dataset_documents,
+                         anchor_report)
+        return
+    if reactor_block:
+        _fit_axial(ctx, mech, reactor_block, runs, dataset_documents,
+                   anchor_report)
+        return
     if thermo_block:
         _fit_joint(ctx, mech, runs, dataset_documents, anchor_report)
         return
@@ -1233,6 +1302,199 @@ def _design_thermo(ctx: RunContext, mech, report, criterion) -> None:
         "greedy sequence "
         + " -> ".join(f"{p['candidate']['base_conditions']['temperature_K'] - 273.15:.0f}C"
                       for p in sequence))
+
+
+
+
+def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
+               anchor_report):
+    """The per-temperature campaign, in the bed.
+
+    Reuses the gradientless result plumbing whole: `fit_campaign_axial` returns
+    `fit.FitResult`s (scale slot pinned at the bed-computed physical value), so
+    `_write_ensemble` and `_write_model` run unchanged and the report keeps the
+    per-temperature shape every reader already knows -- plus a `reactor` key, a
+    per-run channel-R2 map, and the wall time, because a report that costs hours
+    should say it cost hours.
+    """
+    import time
+
+    began = time.perf_counter()
+    dt = float(ctx.parameters.get("dt", 0.05))
+    mode = str(ctx.parameters.get("channels", "co2"))
+    if mode not in axial_fit_mod.FIT_CHANNELS:
+        raise ToolError(
+            f"channels must be one of {sorted(axial_fit_mod.FIT_CHANNELS)}, "
+            f"got {mode!r}")
+    censoring = ctx.parameters.get("censoring", "ignore")
+
+    prepared = []
+    for run in axial_runs:
+        try:
+            prepared.append(axial_fit_mod.prepare(mech, reactor, run, dt))
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        ctx.log(f"{run.label}: {len(prepared[-1].times)} steps of {dt*1e3:.1f} ms, "
+                f"{prepared[-1].grid.n_nodes} nodes")
+
+    seeds = None
+    if anchor_report is not None:
+        # _embedded_seeds appends the anchor's scale; the axial parameter vector
+        # has no scale slot, so the seed is the constants alone. Mapping is by
+        # NAME, so this only makes sense when the anchor's units match this
+        # spec's -- which the per-site mole-fraction axial variants guarantee
+        # against the gradientless baseline, and nothing guarantees otherwise.
+        seeds = [seed[:mech.n_constants] for seed in _embedded_seeds(
+            ctx, mech, [p.run for p in prepared], anchor_report)]
+        ctx.log("seeding every run from the anchor's optimum by constant name")
+
+    results = axial_fit_mod.fit_campaign_axial(
+        mech, reactor, prepared, mode=mode, censoring=censoring,
+        n_multistart=int(ctx.parameters.get("multistart", 3)),
+        max_nfev=int(ctx.parameters.get("max_nfev", 150)),
+        seeds=seeds, log=ctx.log)
+    elapsed = time.perf_counter() - began
+    for r in results:
+        ctx.log(f"{r.label}: R2={r.r_squared:.4f}, "
+                f"{sum(r.identifiable)}/{mech.n_constants} identifiable")
+    ctx.log(f"campaign fitted in {elapsed:.0f} s")
+
+    _write_ensemble(ctx, mech, results, results[0].log10_scale)
+    _write_model(ctx, mech, results, results[0].log10_scale, dataset_documents)
+
+    # Augment the per-temperature report in place: same shape, more truth.
+    report_path = ctx.workdir / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["reactor"] = dict(reactor)
+    report["channels_fitted"] = list(axial_fit_mod.FIT_CHANNELS[mode])
+    report["elapsed_s"] = round(elapsed, 1)
+    report["scale_note"] = (
+        "shared_log10_scale is the BED-COMPUTED physical coupling "
+        "log10(N_sites / n_dot_total), reported in the slot the gradientless "
+        "result shape reserves. It was not fitted: under the axial reactor the "
+        "measured site density supplies it, which is what removes the "
+        "gradientless treatment's scale/k5 degeneracy.")
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
+                     dataset_documents, anchor_report):
+    """The thermodynamically consistent joint fit, in the bed.
+
+    The parameterisation is `campaign.JointThermoModel`, verbatim -- physical
+    (log10A, Ea, dH, dS) parameters, detailed balance, spec-supplied bounds.
+    Only the forward model changed, which is the entire point: the (dH, dS)
+    this reports MEAN the same thing as the gradientless joint fit's, so the
+    two posteriors are comparable parameter by parameter. The model's scale
+    parameter is pinned (the bed supplies the coupling); it stays in the
+    reported vector at zero so the parameter names still line up.
+    """
+    import time
+
+    began = time.perf_counter()
+    dt = float(ctx.parameters.get("dt", 0.05))
+    mode = str(ctx.parameters.get("channels", "co2"))
+    if mode not in axial_fit_mod.FIT_CHANNELS:
+        raise ToolError(
+            f"channels must be one of {sorted(axial_fit_mod.FIT_CHANNELS)}, "
+            f"got {mode!r}")
+    multistart = int(ctx.parameters.get("multistart", 4))
+    max_nfev = int(ctx.parameters.get("max_nfev", 300))
+
+    model = campaign_mod.build_from_spec(mech, axial_runs)
+    prepared = []
+    for run in axial_runs:
+        try:
+            prepared.append(axial_fit_mod.prepare(mech, reactor, run, dt))
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    if anchor_report is not None and "runs" in anchor_report:
+        anchor_runs = sorted(anchor_report["runs"],
+                             key=lambda r: r["temperature_K"])
+        mid = anchor_runs[len(anchor_runs) // 2]
+        x0 = campaign_mod.warm_start(
+            model, dict(zip(mid["constants"], mid["log10_k"])),
+            mid["temperature_K"], log10_scale=mid["log10_scale"])
+        ctx.log(f"warm start anchored in {mid.get('label', '?')}")
+    else:
+        x0 = campaign_mod.default_start(model)
+
+    start_choice = str(ctx.parameters.get("start", "best"))
+    # The gradientless joint fit's second family brackets the SCALE degeneracy;
+    # the axial model has no fitted scale, so the second deterministic family
+    # here is the parameterisation's own default start instead.
+    families = (("anchored", x0), ("default", campaign_mod.default_start(model)))
+    if start_choice != "best":
+        families = tuple(f for f in families if f[0] == start_choice)
+        if not families:
+            raise ToolError("start must be 'best', 'anchored' or 'default', "
+                            f"got {start_choice!r}")
+
+    attempts = []
+    for label, start in families:
+        ctx.log(f"start family {label}...")
+        attempts.append(axial_fit_mod.fit_joint_axial(
+            model, prepared, start, mode=mode,
+            n_multistart=max(1, multistart // 2), max_nfev=max_nfev,
+            seed_label=f"{mech.spec_id}:{label}", log=ctx.log))
+    best_index = min(range(len(attempts)),
+                     key=lambda i: (not attempts[i].jacobian_was_finite,
+                                    attempts[i].rss))
+    result = attempts[best_index]
+    start_label = families[best_index][0]
+    tau, taus = axial_fit_mod.measure_tau_axial(model, result, prepared,
+                                                mode=mode)
+    elapsed = time.perf_counter() - began
+    stderr = result.stderr(tau=1.0)
+    stderr_tau = result.stderr(tau=tau)
+    for (label, _), attempt in zip(families, attempts):
+        ctx.log(f"start {label}: rss={attempt.rss:.4e} "
+                f"jacobian_finite={attempt.jacobian_was_finite}")
+    ctx.log(f"kept rss={result.rss:.4e}; tau={tau:.1f}; {elapsed:.0f} s")
+
+    (ctx.workdir / "report.json").write_text(json.dumps({
+        "spec_id": mech.spec_id,
+        "parameterisation": "arrhenius-detailed-balance",
+        "reactor": dict(reactor),
+        "channels_fitted": list(axial_fit_mod.FIT_CHANNELS[mode]),
+        "gas_parents": model.gas_parents,
+        "gas_data_source": mech.document["thermodynamics"]["gas_data_source"],
+        "parameters": list(result.names),
+        "theta": [float(v) for v in result.theta],
+        "stderr": [float(v) for v in stderr],
+        "stderr_tau_inflated": [float(v) for v in stderr_tau],
+        "tau_samples": float(tau),
+        "tau_per_run": [float(t) for t in taus],
+        "covariance": [[float(v) for v in row] for row in result.covariance],
+        "rss": float(result.rss),
+        "n_points": int(result.n_points),
+        "per_run_r_squared": result.per_run_r2,
+        "run_temperatures_K": [float(r.temperature_K) for r in axial_runs],
+        "start": start_choice,
+        "start_label": start_label,
+        "start_costs": {label: float(a.rss)
+                        for (label, _), a in zip(families, attempts)},
+        "jacobian_was_finite": bool(result.jacobian_was_finite),
+        "converged": bool(result.converged),
+        "message": result.message,
+        "elapsed_s": round(elapsed, 1),
+        "at_bounds": [entry for entry in _at_bounds(result, model)
+                      if entry["parameter"] != "log10_scale"],
+        "scale_note": (
+            "log10_scale appears in `parameters` for alignment with the "
+            "gradientless joint fit and was PINNED at zero, never fitted: "
+            "the bed's measured site density supplies the coupling."),
+        "caveats": (
+            "Local Laplace covariance on a ridged landscape; "
+            "stderr_tau_inflated is the honest column -- tau is measured from "
+            "this fit's own residuals. Any entry in at_bounds means the "
+            "unconstrained optimum lies outside the physical box: read those "
+            "as constraints biting, not as measurements."),
+    }, indent=2) + "\n", encoding="utf-8")
+
+    _write_joint_ensemble(ctx, mech, model, result)
+    _write_joint_model(ctx, mech, model, result, tau, dataset_documents)
 
 
 def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
