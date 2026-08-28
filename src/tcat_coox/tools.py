@@ -751,8 +751,17 @@ def _fit_arguments(p: argparse.ArgumentParser) -> None:
                         "mechanism is fitted comes from input 0, not from here")
     p.add_argument("--method", default="laplace",
                    help="uncertainty method from the hub's registry")
-    p.add_argument("--solver", default="backward-euler",
-                   help="transient integrator")
+    # backward-euler-ift: same primal (fixed-iteration Newton, bit-identical
+    # trajectories); derivatives by the implicit function theorem at the solved
+    # step rather than through the unrolled iterations. Renamed BECAUSE it is
+    # hashed: the unrolled tangent recursion has its own stability boundary,
+    # and past it (a constant on its 1e9 bound) the AD Jacobian reached 1e150
+    # where finite differences of the same prediction give 1e-2 -- so fits made
+    # under the two derivative rules are different computations and must not
+    # share an id. Artifacts minted as "backward-euler" carry the old rule in
+    # their parameters, truthfully.
+    p.add_argument("--solver", default="backward-euler-ift",
+                   help="transient integrator (identity includes the derivative rule)")
     p.add_argument("--rtol", type=float, default=1e-8,
                    help="tolerance used when cross-checking the integrator")
     p.add_argument("--dt", type=float, default=0.05,

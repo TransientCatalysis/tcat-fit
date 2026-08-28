@@ -673,3 +673,99 @@ def measure_tau_axial(model, result, prepared_runs, *, mode="co-and-co2"):
                 total += 2 * c
             taus.append(total)
     return (float(np.median(taus)) if taus else 20.0), taus
+
+
+# --------------------------------------------------------------------------- #
+# Curvature at a point -- for re-deriving intervals without refitting
+# --------------------------------------------------------------------------- #
+
+def curvature_at(mech, reactor, prepared: Prepared, log10_free, *,
+                 mode="co-and-co2", censoring="ignore"):
+    """Laplace stderr of one run's constants at a given point, from scratch.
+
+    Exists because an interval is a property of the OBJECTIVE at the optimum,
+    not of the optimiser run that found it: when the derivative implementation
+    improves (the unrolled-Newton tangent was unstable at stiff corners; the
+    step now differentiates by the implicit function theorem), the committed
+    optima stand and only this needs re-evaluating. Returns
+    ``(stderr, covariance, jacobian_column_scale)`` over the free constants.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    run = prepared.run
+    names = FIT_CHANNELS[mode]
+    observed = _observations(prepared, names, censoring)
+    n_k = mech.n_constants
+
+    extend = None
+    if mech.derived_names:
+        extend = _pp_closure_extend(mech, run.temperature_K,
+                                    run.conditions["pressure_Pa"]) \
+            if mech.activity_basis == "partial_pressure" else \
+            _make_mf_extend(mech, run.temperature_K)
+
+    times = jnp.asarray(prepared.times)
+
+    def residual(log10_k):
+        log10_full = extend(log10_k) if extend else log10_k
+        k = 10.0 ** log10_full
+        parts = []
+        for name in names:
+            stamps, values, weight, mask, bound = observed[name]
+            trace = prepared.outlet(k, prepared.inlet, prepared.theta0,
+                                    prepared.c0, name)
+            modelled = jnp.interp(jnp.asarray(stamps), times, trace)
+            plain = modelled - jnp.asarray(values)
+            if mask is not None and bound is not None:
+                one_sided = jnp.maximum(modelled - bound, 0.0)
+                plain = jnp.where(jnp.asarray(mask), one_sided, plain)
+            parts.append(weight * plain)
+        return jnp.concatenate(parts)
+
+    point = jnp.asarray(log10_free, dtype=float)
+    resid = np.asarray(residual(point))
+    jacobian = np.asarray(jax.jacfwd(residual)(point))
+    dof = max(len(resid) - n_k, 1)
+    s2 = float(resid @ resid) / dof
+    column_scale = np.abs(jacobian).max(axis=0)
+    covariance = s2 * np.linalg.pinv(jacobian.T @ jacobian)
+    stderr = np.sqrt(np.clip(np.diag(covariance), 0.0, np.inf))
+    return stderr, covariance, column_scale
+
+
+def joint_curvature_at(model, prepared_runs, theta, *, mode="co-and-co2"):
+    """Laplace stderr of the joint physical parameters at a given point."""
+    import jax
+    import jax.numpy as jnp
+
+    names = FIT_CHANNELS[mode]
+    observed = [_observations(p, names, "ignore") for p in prepared_runs]
+    *_, iscale = model.slices()
+    free = [i for i in range(model.n_params) if i != iscale]
+    free_idx = jnp.asarray(free)
+
+    def residual(theta_free):
+        full = jnp.zeros(model.n_params).at[free_idx].set(theta_free)
+        parts = []
+        for i, prepared in enumerate(prepared_runs):
+            k = 10.0 ** model.log10_constants(
+                full, prepared.run.temperature_K, model.gas_terms[i])
+            for name in names:
+                trace = prepared.outlet(k, prepared.inlet, prepared.theta0,
+                                        prepared.c0, name)
+                stamps, values, weight, _m, _b = observed[i][name]
+                modelled = jnp.interp(jnp.asarray(stamps),
+                                      jnp.asarray(prepared.times), trace)
+                parts.append(weight * (modelled - jnp.asarray(values)))
+        return jnp.concatenate(parts)
+
+    point = jnp.asarray(np.asarray(theta)[free], dtype=float)
+    resid = np.asarray(residual(point))
+    jacobian = np.asarray(jax.jacfwd(residual)(point))
+    dof = max(len(resid) - len(free), 1)
+    s2 = float(resid @ resid) / dof
+    covariance_free = s2 * np.linalg.pinv(jacobian.T @ jacobian)
+    stderr = np.zeros(model.n_params)
+    stderr[free] = np.sqrt(np.clip(np.diag(covariance_free), 0.0, np.inf))
+    return stderr, covariance_free, np.abs(jacobian).max(axis=0)
