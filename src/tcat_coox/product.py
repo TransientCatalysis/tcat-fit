@@ -387,6 +387,38 @@ def _max_abs_correlation(cov):
     return float(np.max(np.abs(off))) if off.size else 0.0
 
 
+def _reactor_limitation(mech) -> str:
+    """What the reactor treatment means for where this model may be used.
+
+    Conditional on the specification, because the two treatments have genuinely
+    different validity envelopes and a released model that misstates its own is worse
+    than one that says nothing. The gradientless line was previously emitted on every
+    artifact including, once this branch landed, ones where it was false.
+    """
+    from . import mechanism as _mech
+
+    reactor = _mech.spec_reactor(mech)
+    if reactor is None:
+        return ("Gradientless-reactor approximation: the catalyst is assumed to see "
+                "the measured outlet composition, which bounds validity to low "
+                "conversion. The fitted scale factor absorbs the site count and is "
+                "degenerate with the last step's rate constant; only their product "
+                "is determined.")
+    nodes = reactor.get("nodes", "an unstated number of")
+    method = reactor.get("inlet_reconstruction", {}).get("method", "tracer-shift")
+    detail = ""
+    if method == "tracer-shift":
+        detail = (" The reactor inlet is not logged: it is reconstructed from the "
+                  "co-fed inert tracer displaced by one empty-bed residence time, "
+                  "which is exact for plug flow and approximate in a dispersing bed, "
+                  "so a systematic inlet error is possible and is not in the stated "
+                  "intervals.")
+    return (f"One-dimensional axially-dispersed packed bed at {nodes} nodes, "
+            "isothermal, with no radial gradient and no intraparticle resistance. "
+            "The site density is taken from the bed record rather than fitted, so "
+            "every rate constant is conditional on that measurement." + detail)
+
+
 def _limitations(mech, results, log10_scale, max_corr):
     """Assemble the limitations statement from the fit's own recorded caveats.
 
@@ -401,8 +433,7 @@ def _limitations(mech, results, log10_scale, max_corr):
         f"Fitted to CO2 traces only, at {t_lo:.0f}-{t_hi:.0f} C, on data with no "
         "stated measurement uncertainty -- every interval derives from residual "
         "scatter.",
-        "Gradientless-reactor approximation: the catalyst is assumed to see the "
-        "measured outlet composition, which bounds validity to low conversion.",
+        _reactor_limitation(mech),
         "Parameter uncertainties are a Laplace approximation about one optimum; "
         "they describe local curvature, not the posterior.",
     ]
