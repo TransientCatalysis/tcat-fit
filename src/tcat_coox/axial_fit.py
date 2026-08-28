@@ -113,7 +113,35 @@ class Prepared:
     grid: "_ax.AxialGrid"
 
 
-def prepare(mech, reactor: dict, run: AxialRun, dt: float) -> Prepared:
+#: Axial integrator selection, by the tool's hashed `solver` parameter.
+#:
+#: `backward-euler-ift` is the default and the recommendation: Strang split,
+#: CN transport, node-local implicit surface, IFT derivatives. The other two
+#: exist because they were built and MEASURED, and their envelopes are stated:
+#:
+#: `linear-cn-ift` steps gas transport AND reaction together as one linear CN
+#: solve (rates are affine in the gas at fixed coverages), removing the
+#: expansion term's STABILITY bound -- but CN advection is dispersive above
+#: Courant ~2, so its usable step is only ~2x the default's and the dense
+#: per-step solve eats the difference on this problem (0.6-2% of range vs the
+#: default at 21 nodes / <=5 ms; 30%+ once Courant exceeds ~4). Wins only where
+#: fronts are smoother than the grid resolves.
+#:
+#: `qss-gas-ift` eliminates the gas entirely (the cqbax reduction with the
+#: roles swapped). MEASURED VERDICT ON THIS DATA: too crude -- the bed's
+#: 57-100 ms holdup reaches the record as a phase shift the reconstruction
+#: itself uses, and deleting it costs 17% (CO) to 75% (CO2) of range,
+#: dt-independent. Kept as an honest null and for genuinely slowly-forced
+#: regimes; a fit made with it on PRBS data is fitting the wrong reactor.
+AXIAL_SOLVERS = {
+    "backward-euler-ift": _ax.compile_axial_integrator,
+    "linear-cn-ift": _ax.compile_axial_lincn_integrator,
+    "qss-gas-ift": _ax.compile_axial_qss_integrator,
+}
+
+
+def prepare(mech, reactor: dict, run: AxialRun, dt: float,
+            solver: str = "backward-euler-ift") -> Prepared:
     """Compile the integrator for one run and reconstruct its inlet.
 
     The residence time used by the tracer shift is the EMPTY-BED time A*L/Q_T --
@@ -160,11 +188,19 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float) -> Prepared:
         injector_fraction=float(injector_fracs[injector_species]),
         injector_species=injector_species,
     )
-    integrate, outlet = _ax.compile_axial_integrator(
-        mech, run.bed, grid, operators,
-        velocity=reactor.get("velocity", "psu-variable"),
-        rate_basis=reactor.get("rate_basis", "per-catalyst-mass"),
-    )
+    if solver not in AXIAL_SOLVERS:
+        raise ValueError(
+            f"axial solver {solver!r} is not implemented; this spoke implements "
+            f"{sorted(AXIAL_SOLVERS)}"
+        )
+    compiler = AXIAL_SOLVERS[solver]
+    keywords = {"rate_basis": reactor.get("rate_basis", "per-catalyst-mass")}
+    if solver == "backward-euler-ift":
+        # Only the Strang integrator carries the velocity mode; the linear-CN
+        # variant folds the expansion in as a lagged term, and quasi-steady gas
+        # is frozen-velocity by construction.
+        keywords["velocity"] = reactor.get("velocity", "psu-variable")
+    integrate, outlet = compiler(mech, run.bed, grid, operators, **keywords)
 
     stops = [stamps[-1] for name, (stamps, _v) in run.channels.items()]
     times = np.arange(0.0, min(stops) + dt, dt)

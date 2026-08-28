@@ -1337,14 +1337,16 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
             f"got {mode!r}")
     censoring = ctx.parameters.get("censoring", "ignore")
 
+    solver = str(ctx.parameters.get("solver", "backward-euler-ift"))
     prepared = []
     for run in axial_runs:
         try:
-            prepared.append(axial_fit_mod.prepare(mech, reactor, run, dt))
+            prepared.append(axial_fit_mod.prepare(mech, reactor, run, dt,
+                                                  solver=solver))
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         ctx.log(f"{run.label}: {len(prepared[-1].times)} steps of {dt*1e3:.1f} ms, "
-                f"{prepared[-1].grid.n_nodes} nodes")
+                f"{prepared[-1].grid.n_nodes} nodes, solver {solver}")
 
     seeds = None
     if anchor_report is not None:
@@ -1410,11 +1412,13 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
     multistart = int(ctx.parameters.get("multistart", 4))
     max_nfev = int(ctx.parameters.get("max_nfev", 300))
 
+    solver = str(ctx.parameters.get("solver", "backward-euler-ift"))
     model = campaign_mod.build_from_spec(mech, axial_runs)
     prepared = []
     for run in axial_runs:
         try:
-            prepared.append(axial_fit_mod.prepare(mech, reactor, run, dt))
+            prepared.append(axial_fit_mod.prepare(mech, reactor, run, dt,
+                                                  solver=solver))
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
