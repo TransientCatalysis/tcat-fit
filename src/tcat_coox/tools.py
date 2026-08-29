@@ -761,7 +761,10 @@ def _fit_arguments(p: argparse.ArgumentParser) -> None:
     # share an id. Artifacts minted as "backward-euler" carry the old rule in
     # their parameters, truthfully.
     p.add_argument("--solver", default="backward-euler-ift",
-                   help="transient integrator (identity includes the derivative rule)")
+                   help="transient integrator (identity includes the derivative "
+                        "rule). Axial specs also accept collocation-simultaneous: "
+                        "the whole trajectory and the constants solved together "
+                        "as one NLP, conservative bed only")
     p.add_argument("--rtol", type=float, default=1e-8,
                    help="tolerance used when cross-checking the integrator")
     p.add_argument("--dt", type=float, default=0.05,
@@ -846,7 +849,59 @@ def _fit_hashed(args, params: dict) -> dict:
     # re-key every previously minted fit artifact.
     if out.get("channels") == "co2":
         del out["channels"]
+    # `weighting` closes the hash-completeness hole the meeting doc's section 1.9
+    # names: unweighted and range-weighted fits were indistinguishable by id.
+    # There is NO canonicalised default, because today's behavior differs by
+    # path (gradientless unweighted, axial range-weighted) -- absence means
+    # "whatever this path has always done" and every existing id keeps its
+    # meaning; any explicit value hashes.
+    #
+    # `marginalize` follows the channels rule with default spelling "none";
+    # the nuisance set is SORTED so 'a,b' and 'b,a' are one artifact.
+    if out.get("marginalize") in ("none", ""):
+        del out["marginalize"]
+    elif "marginalize" in out:
+        out["marginalize"] = ",".join(
+            sorted(str(out["marginalize"]).split(",")))
+    # The simultaneous transcription's knobs, hashed only when passed, default
+    # spellings canonicalised away (simultaneous.DEFAULT_ELEMENT_S / _NCP).
+    if "element_s" in out and float(out["element_s"]) == 0.15:
+        del out["element_s"]
+    if "ncp" in out and int(out["ncp"]) == 3:
+        del out["ncp"]
     return out
+
+
+#: What each fit path's objective ACTUALLY does with residual weights. The
+#: hashed `weighting` parameter exists so the choice is readable from an
+#: artifact id; the behaviors themselves predate it and differ by path.
+_PATH_WEIGHTING = {"gradientless": "unweighted", "axial": "range"}
+
+
+def _check_weighting(ctx: RunContext, path: str) -> None:
+    """Refuse an explicit `weighting` this path does not implement.
+
+    The parameter is declared and hashed so that unweighted and range-weighted
+    fits stop being indistinguishable by id (the hash-completeness hole the
+    meeting doc's section 1.9 names). Absence means the path's longstanding
+    behavior. An explicit value either states that behavior (allowed -- but
+    hashed, so the stated and unstated spellings are different ids ON PURPOSE:
+    the explicit one certifies the choice) or asks for one this path does not
+    implement, which must be a refusal rather than a silent no-op.
+    `declared_noise_model` is the honest endpoint and needs the counts layer
+    fitted with the calibration inside the forward model (task B0).
+    """
+    asked = ctx.parameters.get("weighting")
+    if asked is None:
+        return
+    actual = _PATH_WEIGHTING[path]
+    if str(asked) != actual:
+        raise ToolError(
+            f"weighting={asked!r} is not implemented on the {path} path, whose "
+            f"objective is {actual!r}. declared_noise_model needs the counts "
+            "layer fitted with the calibration inside the forward model; "
+            "rewiring the objective is task B0, not a flag."
+        )
 
 
 #: Which channel the objective is computed against. Censoring on this one
@@ -987,8 +1042,17 @@ def _fit(ctx: RunContext) -> None:
             "no concentration traces given. Input 0 is the model specification; "
             "pass at least one --in after it."
         )
+    if ctx.parameters.get("marginalize"):
+        raise ToolError(
+            "marginalize is declared and hashed but not yet wired into this "
+            "implementation; the marginalized-Laplace prototype lives in "
+            "tcat_coox.marginalize and runs on a committed fit artifact. "
+            "Refusing rather than minting a conditional interval under a "
+            "marginalized id."
+        )
 
     if reactor_block and thermo_block:
+        _check_weighting(ctx, path="axial")
         _fit_joint_axial(ctx, mech, reactor_block, runs, dataset_documents,
                          anchor_report)
         return
@@ -997,9 +1061,11 @@ def _fit(ctx: RunContext) -> None:
                    anchor_report)
         return
     if thermo_block:
+        _check_weighting(ctx, path="gradientless")
         _fit_joint(ctx, mech, runs, dataset_documents, anchor_report)
         return
 
+    _check_weighting(ctx, path="gradientless")
     seeds = None
     if anchor_report is not None:
         seeds = _embedded_seeds(ctx, mech, runs, anchor_report)
@@ -1336,13 +1402,25 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
             f"channels must be one of {sorted(axial_fit_mod.FIT_CHANNELS)}, "
             f"got {mode!r}")
     censoring = ctx.parameters.get("censoring", "ignore")
+    _check_weighting(ctx, path="axial")
 
     solver = str(ctx.parameters.get("solver", "backward-euler-ift"))
+    simultaneous_options = {}
+    if "element_s" in ctx.parameters:
+        simultaneous_options["element_s"] = float(ctx.parameters["element_s"])
+    if "ncp" in ctx.parameters:
+        simultaneous_options["ncp"] = int(ctx.parameters["ncp"])
+    if "window_s" in ctx.parameters:
+        # The simultaneous path's cost lever: seconds of record to fit.
+        # Hashed whenever passed (fewer data is a different computation);
+        # absence is the full record, which is what every other fit does.
+        simultaneous_options["window_s"] = float(ctx.parameters["window_s"])
     prepared = []
     for run in axial_runs:
         try:
-            prepared.append(axial_fit_mod.prepare(mech, reactor, run, dt,
-                                                  solver=solver))
+            prepared.append(axial_fit_mod.prepare(
+                mech, reactor, run, dt, solver=solver,
+                simultaneous_options=simultaneous_options))
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         ctx.log(f"{run.label}: {len(prepared[-1].times)} steps of {dt*1e3:.1f} ms, "

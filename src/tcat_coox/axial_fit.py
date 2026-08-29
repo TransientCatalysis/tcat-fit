@@ -111,6 +111,19 @@ class Prepared:
     theta0: object
     c0: object
     grid: "_ax.AxialGrid"
+    #: The hashed `solver` value this run was prepared for. `fit_run_axial`
+    #: dispatches on it: the marching solvers run scipy over `outlet`, the
+    #: simultaneous transcription hands the whole problem to an NLP (in which
+    #: case `integrate`/`outlet` here are the DEFAULT shooting integrator,
+    #: kept for warm starts and display, never for the fit's own residual).
+    solver: str = "backward-euler-ift"
+    #: `axial.build_operators` output, stashed because the simultaneous
+    #: transcription rebuilds the spatial operators from it rather than
+    #: consuming the CN propagators.
+    operators: dict | None = None
+    #: Transcription knobs for the simultaneous solver (element_s, ncp),
+    #: hashed by the tool layer only when passed. Empty for marching solvers.
+    simultaneous_options: dict = field(default_factory=dict)
 
 
 #: Axial integrator selection, by the tool's hashed `solver` parameter.
@@ -133,6 +146,15 @@ class Prepared:
 #: itself uses, and deleting it costs 17% (CO) to 75% (CO2) of range,
 #: dt-independent. Kept as an honest null and for genuinely slowly-forced
 #: regimes; a fit made with it on PRBS data is fitting the wrong reactor.
+#: `collocation-simultaneous` (in `simultaneous.py`, not here -- it is not a
+#: marching scheme) transcribes the same semi-discrete equations into one NLP
+#: over states AND constants: radau collocation in time on graded elements,
+#: `axial.py`'s own spatial operators as constraint coefficients, pounce as
+#: the solver, warm-started from a shooting trajectory. It implements ONLY the
+#: conservative bed (convection='centred', outlet='convective') and refuses
+#: everything else: reproducing PSU's discretisation is the marching solvers'
+#: job. Envelope: measured in tests/test_simultaneous.py and the simultaneous
+#: notebook's ledger.
 AXIAL_SOLVERS = {
     "backward-euler-ift": _ax.compile_axial_integrator,
     "linear-cn-ift": _ax.compile_axial_lincn_integrator,
@@ -141,7 +163,8 @@ AXIAL_SOLVERS = {
 
 
 def prepare(mech, reactor: dict, run: AxialRun, dt: float,
-            solver: str = "backward-euler-ift") -> Prepared:
+            solver: str = "backward-euler-ift",
+            simultaneous_options: dict | None = None) -> Prepared:
     """Compile the integrator for one run and reconstruct its inlet.
 
     The residence time used by the tracer shift is the EMPTY-BED time A*L/Q_T --
@@ -149,6 +172,25 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
     reconstructed inlet is an input to every fitted constant.
     """
     import jax.numpy as jnp
+
+    from . import simultaneous as _sim
+
+    # Resolve the solver FIRST, before anything is compiled: an unknown name
+    # or an unsupported reactor configuration should fail naming the contract,
+    # not an attribute of a half-built preparation.
+    if solver == _sim.SOLVER_NAME:
+        # The transcription refuses unsupported reactor settings up front.
+        _sim.check_supported(mech, reactor)
+        # The default shooting integrator supplies warm starts and display
+        # trajectories; the fit itself never evaluates it.
+        compiler = _ax.compile_axial_integrator
+    elif solver in AXIAL_SOLVERS:
+        compiler = AXIAL_SOLVERS[solver]
+    else:
+        raise ValueError(
+            f"axial solver {solver!r} is not implemented; this spoke implements "
+            f"{sorted(AXIAL_SOLVERS) + [_sim.SOLVER_NAME]}"
+        )
 
     grid = _ax.AxialGrid(
         n_nodes=int(reactor.get("nodes", 21)),
@@ -188,14 +230,8 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
         injector_fraction=float(injector_fracs[injector_species]),
         injector_species=injector_species,
     )
-    if solver not in AXIAL_SOLVERS:
-        raise ValueError(
-            f"axial solver {solver!r} is not implemented; this spoke implements "
-            f"{sorted(AXIAL_SOLVERS)}"
-        )
-    compiler = AXIAL_SOLVERS[solver]
     keywords = {"rate_basis": reactor.get("rate_basis", "per-catalyst-mass")}
-    if solver == "backward-euler-ift":
+    if solver in ("backward-euler-ift", _sim.SOLVER_NAME):
         # Only the Strang integrator carries the velocity mode; the linear-CN
         # variant folds the expansion in as a lagged term, and quasi-steady gas
         # is frozen-velocity by construction.
@@ -222,7 +258,9 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
 
     theta0, c0 = _ax.clean_bed(mech, grid)
     return Prepared(run=run, times=times, inlet=inlet, outlet=outlet,
-                    integrate=integrate, theta0=theta0, c0=c0, grid=grid)
+                    integrate=integrate, theta0=theta0, c0=c0, grid=grid,
+                    solver=solver, operators=operators,
+                    simultaneous_options=dict(simultaneous_options or {}))
 
 
 def _observations(prepared: Prepared, channel_names, censoring: str):
@@ -316,6 +354,14 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     import jax
     import jax.numpy as jnp
     from scipy import optimize
+
+    from . import simultaneous as _sim
+
+    if prepared.solver == _sim.SOLVER_NAME:
+        return _sim.fit_run_simultaneous(
+            mech, reactor, prepared, mode=mode, censoring=censoring, x0=x0,
+            n_multistart=n_multistart, max_nfev=max_nfev,
+            seed_label=seed_label, **prepared.simultaneous_options)
 
     run = prepared.run
     names = FIT_CHANNELS[mode]
