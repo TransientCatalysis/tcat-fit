@@ -805,3 +805,25 @@ def joint_curvature_at(model, prepared_runs, theta, *, mode="co-and-co2"):
     stderr = np.zeros(model.n_params)
     stderr[free] = np.sqrt(np.clip(np.diag(covariance_free), 0.0, np.inf))
     return stderr, covariance_free, np.abs(jacobian).max(axis=0)
+
+
+def free_vector_from_named(mech, named: dict) -> np.ndarray:
+    """Free-constant vector in THIS mechanism's slot order, from values by name.
+
+    Exists because the positional trap has now bitten three times in one day:
+    PSU's vectors order (..., k4, k_4, k5, k_5) while a closure mechanism's
+    slots end (k4, k5, k_5, k_4~closure), and a positionally-copied mapping
+    silently hands the desorption constant a closure's 1e-22. Names cannot be
+    mis-ordered. Raises on a missing or surplus name rather than defaulting.
+    """
+    missing = [n for n in mech.constant_names if n not in named]
+    if missing:
+        raise KeyError(f"missing constants for {mech.spec_id}: {missing}")
+    surplus = [n for n in named
+               if n not in mech.constant_names
+               and not any(d.startswith(n) for d in mech.derived_names)]
+    if surplus:
+        raise KeyError(
+            f"{surplus} are not free constants of {mech.spec_id} "
+            f"({list(mech.constant_names)}; derived: {list(mech.derived_names)})")
+    return np.asarray([float(named[n]) for n in mech.constant_names])
