@@ -609,9 +609,22 @@ def fills_from_trajectory(tr: Transcription, times: np.ndarray,
 #: (2026-08-29); under L-BFGS the same solve iterates normally.
 SOLVER_OPTIONS = {
     "hessian_approximation": "limited-memory",
-    "limited_memory_max_history": 25,
     "tol": 1e-6,
+    # Every solve here starts from a marching trajectory that already sits on
+    # the collocation manifold, so tell the interior point method to BELIEVE
+    # the warm start: the default barrier (mu_init ~ 0.1) measurably yanked
+    # the iterate off an excellent start toward the central path, and a
+    # 1000-iteration cap caught it 15x WORSE than where it began
+    # (weighted SSE 0.20 -> 2.98, 2026-08-29).
+    "warm_start_init_point": "yes",
+    "mu_init": 1e-6,
 }
+# History depth deliberately left at pounce's default: the deeper history-25
+# configuration was measured ~4x slower per iteration AND still >1e-5
+# infeasible at a 1000-iteration cap on the real 30 s window, where the
+# default-history probe reached violation 1.4e-10 within 300 iterations.
+# (Changed 2026-08-29, BEFORE any artifact ever minted under this solver
+# name, which is what made the change legal under fragile point 22.)
 
 
 def solve(tr: Transcription, fills: dict, *, solver_options: dict | None = None):
@@ -640,8 +653,16 @@ def solve(tr: Transcription, fills: dict, *, solver_options: dict | None = None)
             np.asarray(result.x[v.name], dtype=float).reshape(-1)
             for v in tr.model._variables])
         violation = _max_constraint_violation(NLPEvaluator(tr.model), x_flat)
-        if violation < 1e-5:
+        # Threshold calibrated against the comparison's own reference: the
+        # MARCHING trajectory (the warm start, and rung 2's validation truth)
+        # satisfies this transcription to ~3.5e-3, so demanding 1e-5 of a
+        # budget iterate while accepting 3.5e-3 from the reference was
+        # backwards. 1e-4 is still ~35x tighter than the trajectory every
+        # comparison here is made against.
+        if violation < 1e-4:
             return f"feasible-at-budget({result.status})", result.x
+        # Errors name the number: a rejected iterate says HOW infeasible.
+        return (f"{result.status}(violation={violation:.3e})", result.x)
     return result.status, result.x
 
 
@@ -907,8 +928,26 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
         if not finite:
             failures.append(f"start {i}: non-finite prediction")
             continue
+        # An interior-point method, unlike least_squares, can END worse than
+        # it STARTED; a budget-capped iterate must beat its own warm start or
+        # it is not a fit at all. The fills are the start's trajectory, so
+        # its cost is the marching prediction's.
+        start_cost = 0.0
+        for name, (stamps, values, weight, _m, _b) in observed.items():
+            column = list(tr.gas_states).index(name)
+            modelled = np.interp(stamps, prepared.times,
+                                 gas[:, -1, column]) / tr.c_total
+            part = weight * (modelled - values)
+            start_cost += float(part @ part)
+        if cost > start_cost:
+            failures.append(
+                f"start {i}: solver ended ABOVE its own warm start "
+                f"(cost {cost:.4g} > {start_cost:.4g}); unconverged -- "
+                "raise max_nfev")
+            continue
         wall = time.perf_counter() - began
-        log(f"start {i}: status {status}, cost {cost:.6g}, {wall:.0f}s")
+        log(f"start {i}: status {status}, cost {cost:.6g} "
+            f"(warm start {start_cost:.6g}), {wall:.0f}s")
         if best is None or cost < best[0]:
             best = (cost, x, tr, i, wall, status)
     if best is None:
