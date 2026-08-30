@@ -1570,6 +1570,8 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         "start_costs": {label: float(a.rss)
                         for (label, _), a in zip(families, attempts)},
         "jacobian_was_finite": bool(result.jacobian_was_finite),
+        "jacobian_source": result.jacobian_source,
+        "derivative_audit": result.derivative_audit,
         "converged": bool(result.converged),
         "message": result.message,
         "elapsed_s": round(elapsed, 1),
@@ -1685,6 +1687,8 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         "start_costs": {label: float(a.rss)
                         for (label, _), a in zip(families, attempts)},
         "jacobian_was_finite": bool(result.jacobian_was_finite),
+        "jacobian_source": result.jacobian_source,
+        "derivative_audit": result.derivative_audit,
         "converged": bool(result.converged),
         "message": result.message,
         # A parameter AT its physical bound is a finding, not a value: the

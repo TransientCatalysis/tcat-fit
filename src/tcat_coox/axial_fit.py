@@ -735,6 +735,8 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
         n_starts_tried=len(starts),
         start_costs=start_costs,
         jacobian_was_finite=bool(finite_columns.all()),
+        jacobian_source=joint_audit.jacobian_source,
+        derivative_audit=joint_audit.as_dict(),
     )
 
 

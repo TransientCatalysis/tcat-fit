@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import derivcheck as _derivcheck
 from . import integrate as _int
 from . import thermo, waveform
 from .fit import LOG10_SCALE_BOUNDS
@@ -444,6 +445,10 @@ class JointFitResult:
     #: attempts should prefer one where this is True over a marginally lower
     #: RSS -- a zeroed TARGET direction cannot be designed for.
     jacobian_was_finite: bool = True
+    #: The mint-time derivative audit (derivcheck.audit_jacobian) on the
+    #: Jacobian the covariance was built from.
+    jacobian_source: str = "unaudited"
+    derivative_audit: dict = None
 
     def stderr(self, tau: float = 1.0) -> np.ndarray:
         """Marginal errors, inflated by the residual autocorrelation time.
@@ -505,29 +510,31 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     if best is None:
         raise RuntimeError(f"all {len(starts)} joint-fit starts failed")
 
+    # Restart at the winner (trust-region re-expansion; the same measured
+    # 5-18% under-convergence as the axial fitters), then the audited
+    # covariance through the shared guard -- see derivcheck.py.
+    polish = optimize.least_squares(residual_np, np.asarray(best.x),
+                                    jac=jac_np,
+                                    bounds=(model.lower, model.upper),
+                                    x_scale="jac",
+                                    max_nfev=max(max_nfev // 2, 50))
+    if np.isfinite(polish.cost) and polish.cost <= best.cost:
+        best = polish
+
     resid = best.fun
     n = len(resid)
     s2 = float(resid @ resid) / max(n - model.n_params, 1)
     jac = np.asarray(best.jac)
     jac_finite = bool(np.isfinite(jac).all())
-    if not jac_finite:
-        # A solution can sit where the integrator's derivative overflows for
-        # some direction (typically a constant at a bound driving a stiff
-        # mode) while the residual itself is finite. A NaN row would poison
-        # every covariance consumer SILENTLY -- pinv propagates NaN into every
-        # entry -- so the bad columns are zeroed and REPORTED: those directions
-        # get zero curvature, i.e. infinite marginal variance under pinv,
-        # which is the honest reading of "the derivative does not exist here".
-        bad = [model.names[j] for j in range(jac.shape[1])
-               if not np.isfinite(jac[:, j]).all()]
-        jac = np.where(np.isfinite(jac), jac, 0.0)
-        import warnings
-
-        warnings.warn(
-            f"non-finite Jacobian columns at the optimum for {bad}; their "
-            "curvature is treated as zero (unbounded marginal variance)",
-            stacklevel=2)
-    cov = s2 * np.linalg.pinv(jac.T @ jac)
+    audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x), jac)
+    cov, _stderr, artifact = _derivcheck.guarded_covariance(
+        audit.jacobian, s2, unusable_extra=audit.unverifiable_columns
+        if audit.verdict != "unverifiable" else range(jac.shape[1]))
+    if artifact.any():
+        cov[artifact, :] = 0.0
+        cov[:, artifact] = 0.0
+        for index in np.where(artifact)[0]:
+            cov[index, index] = np.inf
 
     per_run_r2, pos = [], 0
     for run in model.runs:
@@ -542,6 +549,8 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         converged=bool(best.success), message=str(best.message),
         n_starts_tried=len(starts), start_costs=costs,
         jacobian_was_finite=jac_finite,
+        jacobian_source=audit.jacobian_source,
+        derivative_audit=audit.as_dict(),
     )
 
 
