@@ -24,6 +24,7 @@ import numpy as np
 from tcat_standard import make_artifact_id
 
 from .fit import IDENTIFIABLE_HALF_WIDTH_DECADES
+from .integrate import N_NEWTON
 
 #: Most restrictive first. A model inherits the most restrictive access and
 #: license among its training datasets: derived numbers are not more releasable
@@ -116,7 +117,7 @@ def build_model_document(*, mech, results, log10_scale, dataset_documents,
         "hyperparameters": {
             "solver": str(parameters.get("solver", "backward-euler")),
             "dt_s": float(parameters.get("dt", 0.05)),
-            "n_newton": 4,
+            "n_newton": N_NEWTON,
             "multistart": int(parameters.get("multistart", 8)),
             "max_nfev": int(parameters.get("max_nfev", 600)),
             "parameter_transform": "log10",
@@ -263,7 +264,7 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
         "hyperparameters": {
             "solver": str(parameters.get("solver", "backward-euler")),
             "dt_s": float(parameters.get("dt", 0.05)),
-            "n_newton": 4,
+            "n_newton": N_NEWTON,
             "multistart": int(parameters.get("multistart", 8)),
             "max_nfev": int(parameters.get("max_nfev", 600)),
             "parameter_transform": "mixed",

@@ -31,6 +31,7 @@ import jax.numpy as jnp
 import numpy as np
 from scipy import optimize, stats
 
+from . import derivcheck as _derivcheck
 from . import integrate as _int
 from . import thermo as _thermo
 
@@ -188,6 +189,16 @@ class FitResult:
     constant_names: tuple = ()
     message: str = ""
     identifiable: list[bool] = field(default_factory=list)
+    #: Which Jacobian the covariance was built on, and the evidence: the
+    #: mint-time derivative audit (derivcheck.audit_jacobian). "ad-verified"
+    #: means finite differences corroborated the AD tangents at the optimum;
+    #: "fd" means they contradicted them and the covariance uses FD; "none"
+    #: means neither could be certified and every stderr is infinite.
+    jacobian_source: str = "unaudited"
+    derivative_audit: dict = None
+    #: Worst backward-Euler residual over the fitted trajectory at the optimum
+    #: -- the integrator's convergence certificate.
+    newton_residual_max: float = None
     #: Closure-derived constants, one dict per derived slot (see
     #: thermo.derived_constants_report). Computed, not fitted -- and reported
     #: with BOTH uncertainty contributions, the fit's and the tables', because
@@ -237,6 +248,11 @@ class FitResult:
             "identifiable": [bool(v) for v in self.identifiable],
             "derived_constants": list(self.derived_constants),
             "converged": bool(self.converged),
+            "jacobian_source": self.jacobian_source,
+            "derivative_audit": self.derivative_audit,
+            "newton_residual_max": (float(self.newton_residual_max)
+                                    if self.newton_residual_max is not None
+                                    else None),
             "message": self.message,
         }
 
@@ -344,7 +360,16 @@ def _make_residual(mech, run, censoring="ignore"):
         one_sided = jnp.maximum(predict(log10_params) - bound, 0.0)
         return jnp.where(mask, one_sided, plain)
 
-    return predict, residual
+    def newton_worst(log10_params):
+        # The integrator's convergence certificate at one parameter vector.
+        if cmap is not None:
+            k = cmap.extend_log10(log10_params[:n_k])
+        else:
+            k = 10.0 ** log10_params[:n_k]
+        _traj, worst = _integrate(k, y, run.dt, theta0)
+        return float(worst)
+
+    return predict, residual, newton_worst
 
 
 def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
@@ -362,7 +387,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     free measures a different quantity, and comparing the two would silently
     compare a conditional covariance against a marginal one.
     """
-    _predict, residual_fn = _make_residual(mech, run, censoring)
+    _predict, residual_fn, newton_worst = _make_residual(mech, run, censoring)
     n_k = mech.n_constants
 
     free_scale = fix_log10_scale is None
@@ -447,10 +472,15 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     s2 = float(resid @ resid) / dof
 
     # Laplace / delta-method covariance in log10 space, so intervals are
-    # multiplicative on the constants themselves.
-    jac = best.jac
-    cov = s2 * np.linalg.pinv(jac.T @ jac)
-    stderr = np.sqrt(np.clip(np.diag(cov), 0.0, np.inf))
+    # multiplicative on the constants themselves -- built on an AUDITED
+    # Jacobian, never on whatever the optimiser happened to be holding. The
+    # audit costs 4p residual evaluations; the alternative cost two orders of
+    # magnitude on every soft interval, silently (measured 2026-08-29).
+    audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
+                                       np.asarray(best.jac))
+    cov, stderr, _artifact = _derivcheck.guarded_covariance(
+        audit.jacobian, s2, unusable_extra=audit.unverifiable_columns
+        if audit.verdict != "unverifiable" else range(p_count))
 
     denom = np.outer(stderr, stderr)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -506,6 +536,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         constant_names=mech.constant_names,
         message=str(best.message),
         identifiable=[bool(h < IDENTIFIABLE_HALF_WIDTH_DECADES) for h in half_width],
+        jacobian_source=audit.jacobian_source,
+        derivative_audit=audit.as_dict(),
+        newton_residual_max=newton_worst(pack(best.x)),
     )
     if mech.derived_names:
         result.derived_constants = _thermo.derived_constants_report(mech, result)

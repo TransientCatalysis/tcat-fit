@@ -573,7 +573,7 @@ def forward_trajectory(prepared, log10_free: np.ndarray, extend=None):
 
     log10_full = extend(jnp.asarray(log10_free)) if extend else jnp.asarray(log10_free)
     k = 10.0 ** np.asarray(log10_full)
-    gas, theta = prepared.integrate(jnp.asarray(k), prepared.inlet,
+    gas, theta, _worst = prepared.integrate(jnp.asarray(k), prepared.inlet,
                                     prepared.theta0, prepared.c0)
     return (np.nan_to_num(np.asarray(gas)),       # (n_t, n_unk, n_gas)
             np.nan_to_num(np.asarray(theta)))     # (n_t, n_nodes, n_ads)

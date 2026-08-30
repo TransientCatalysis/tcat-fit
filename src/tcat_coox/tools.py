@@ -751,7 +751,7 @@ def _fit_arguments(p: argparse.ArgumentParser) -> None:
                         "mechanism is fitted comes from input 0, not from here")
     p.add_argument("--method", default="laplace",
                    help="uncertainty method from the hub's registry")
-    # backward-euler-ift: same primal (fixed-iteration Newton, bit-identical
+    # backward-euler-damped: same primal (fixed-iteration Newton, bit-identical
     # trajectories); derivatives by the implicit function theorem at the solved
     # step rather than through the unrolled iterations. Renamed BECAUSE it is
     # hashed: the unrolled tangent recursion has its own stability boundary,
@@ -760,7 +760,7 @@ def _fit_arguments(p: argparse.ArgumentParser) -> None:
     # under the two derivative rules are different computations and must not
     # share an id. Artifacts minted as "backward-euler" carry the old rule in
     # their parameters, truthfully.
-    p.add_argument("--solver", default="backward-euler-ift",
+    p.add_argument("--solver", default="backward-euler-damped",
                    help="transient integrator (identity includes the derivative "
                         "rule). Axial specs also accept collocation-simultaneous: "
                         "the whole trajectory and the constants solved together "
@@ -1404,7 +1404,7 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
     censoring = ctx.parameters.get("censoring", "ignore")
     _check_weighting(ctx, path="axial")
 
-    solver = str(ctx.parameters.get("solver", "backward-euler-ift"))
+    solver = str(ctx.parameters.get("solver", "backward-euler-damped"))
     simultaneous_options = {}
     if "element_s" in ctx.parameters:
         simultaneous_options["element_s"] = float(ctx.parameters["element_s"])
@@ -1457,6 +1457,9 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
     report["reactor"] = dict(reactor)
     report["channels_fitted"] = list(axial_fit_mod.FIT_CHANNELS[mode])
     report["elapsed_s"] = round(elapsed, 1)
+    report["derivative_audit_verdicts"] = {
+        run_entry.get("label", str(i)): run_entry.get("jacobian_source")
+        for i, run_entry in enumerate(report.get("runs", []))}
     report["scale_note"] = (
         "shared_log10_scale is the BED-COMPUTED physical coupling "
         "log10(N_sites / n_dot_total), reported in the slot the gradientless "
@@ -1490,7 +1493,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
     multistart = int(ctx.parameters.get("multistart", 4))
     max_nfev = int(ctx.parameters.get("max_nfev", 300))
 
-    solver = str(ctx.parameters.get("solver", "backward-euler-ift"))
+    solver = str(ctx.parameters.get("solver", "backward-euler-damped"))
     model = campaign_mod.build_from_spec(mech, axial_runs)
     prepared = []
     for run in axial_runs:
@@ -1977,6 +1980,15 @@ def _write_ensemble(ctx, mech, results, log10_scale):
         convergence={
             "converged": all(r.converged for r in results),
             "r_squared": {r.label: float(r.r_squared) for r in results},
+            # Derivative provenance: which Jacobian each run's covariance was
+            # built on, per the mint-time audit (derivcheck.audit_jacobian).
+            # "ad-verified" or "fd" are usable; "none" means every stderr in
+            # that run is infinite because nothing could be certified.
+            "jacobian_source": {r.label: r.jacobian_source for r in results},
+            "newton_residual_max": {
+                r.label: (float(r.newton_residual_max)
+                          if r.newton_residual_max is not None else None)
+                for r in results},
         },
         notes=(
             "Samples are drawn from the FULL Laplace covariance, not from its "

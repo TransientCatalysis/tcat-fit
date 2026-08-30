@@ -40,6 +40,7 @@ import numpy as np
 from . import axial as _ax
 from . import campaign as _campaign
 from . import data as _data
+from . import derivcheck as _derivcheck
 from . import fit as _fit
 from . import inlet as _inlet
 from . import thermo as _thermo
@@ -116,7 +117,7 @@ class Prepared:
     #: simultaneous transcription hands the whole problem to an NLP (in which
     #: case `integrate`/`outlet` here are the DEFAULT shooting integrator,
     #: kept for warm starts and display, never for the fit's own residual).
-    solver: str = "backward-euler-ift"
+    solver: str = "backward-euler-damped"
     #: `axial.build_operators` output, stashed because the simultaneous
     #: transcription rebuilds the spatial operators from it rather than
     #: consuming the CN propagators.
@@ -128,11 +129,21 @@ class Prepared:
 
 #: Axial integrator selection, by the tool's hashed `solver` parameter.
 #:
-#: `backward-euler-ift` is the default and the recommendation: Strang split,
-#: CN transport, node-local implicit surface, IFT derivatives. The other two
-#: exist because they were built and MEASURED, and their envelopes are stated:
+#: `backward-euler-damped` is the default and the recommendation: Strang split,
+#: CN transport, node-local implicit surface solved by CONVERGED damped Newton
+#: (no in-loop projection; smooth trust limiter; the worst per-step residual is
+#: carried out of the scan as a certificate), IFT derivatives. The `-damped`
+#: suffix replaced `-ift` on 2026-08-29 because the PRIMAL changed: the old
+#: step returned the 4th projected Newton iterate, which is not a root of the
+#: residual the IFT tangent linearises -- the audited consequence was an AD
+#: Jacobian with ~3e-2 absolute error at saturated optima (soft columns
+#: 270-660% wrong) and a micro-discontinuous primal (FD growing like 1/h).
+#: Same rule as ever: fits under different step semantics are different
+#: computations, so the hashed name moved. The other two solvers inherit the
+#: same converged step and were renamed with it; they exist because they were
+#: built and MEASURED, and their envelopes are stated:
 #:
-#: `linear-cn-ift` steps gas transport AND reaction together as one linear CN
+#: `linear-cn-damped` steps gas transport AND reaction together as one linear CN
 #: solve (rates are affine in the gas at fixed coverages), removing the
 #: expansion term's STABILITY bound -- but CN advection is dispersive above
 #: Courant ~2, so its usable step is only ~2x the default's and the dense
@@ -140,7 +151,7 @@ class Prepared:
 #: default at 21 nodes / <=5 ms; 30%+ once Courant exceeds ~4). Wins only where
 #: fronts are smoother than the grid resolves.
 #:
-#: `qss-gas-ift` eliminates the gas entirely (the cqbax reduction with the
+#: `qss-gas-damped` eliminates the gas entirely (the cqbax reduction with the
 #: roles swapped). MEASURED VERDICT ON THIS DATA: too crude -- the bed's
 #: 57-100 ms holdup reaches the record as a phase shift the reconstruction
 #: itself uses, and deleting it costs 17% (CO) to 75% (CO2) of range,
@@ -156,14 +167,14 @@ class Prepared:
 #: job. Envelope: measured in tests/test_simultaneous.py and the simultaneous
 #: notebook's ledger.
 AXIAL_SOLVERS = {
-    "backward-euler-ift": _ax.compile_axial_integrator,
-    "linear-cn-ift": _ax.compile_axial_lincn_integrator,
-    "qss-gas-ift": _ax.compile_axial_qss_integrator,
+    "backward-euler-damped": _ax.compile_axial_integrator,
+    "linear-cn-damped": _ax.compile_axial_lincn_integrator,
+    "qss-gas-damped": _ax.compile_axial_qss_integrator,
 }
 
 
 def prepare(mech, reactor: dict, run: AxialRun, dt: float,
-            solver: str = "backward-euler-ift",
+            solver: str = "backward-euler-damped",
             simultaneous_options: dict | None = None) -> Prepared:
     """Compile the integrator for one run and reconstruct its inlet.
 
@@ -231,7 +242,7 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
         injector_species=injector_species,
     )
     keywords = {"rate_basis": reactor.get("rate_basis", "per-catalyst-mass")}
-    if solver in ("backward-euler-ift", _sim.SOLVER_NAME):
+    if solver in ("backward-euler-damped", _sim.SOLVER_NAME):
         # Only the Strang integrator carries the velocity mode; the linear-CN
         # variant folds the expansion in as a lagged term, and quasi-steady gas
         # is frozen-velocity by construction.
@@ -431,36 +442,33 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         raise RuntimeError(
             f"every start failed for {run.label}:\n" + "\n".join(failures))
 
+    # Restart at the winner: least_squares' trust region shrinks on the way in
+    # and an xtol stop at a shrunken radius is a stall, not a minimum -- the
+    # measured cost of skipping this was a base fit sitting 5-18% above points
+    # a pinned re-optimisation found a fraction of a decade away (2026-08-29).
+    polish = optimize.least_squares(
+        residual_np, np.asarray(best.x, dtype=float), jac=jac_np,
+        bounds=(bounds[:, 0], bounds[:, 1]), x_scale="jac",
+        max_nfev=max(max_nfev // 2, 50))
+    if np.isfinite(polish.cost) and polish.cost <= best.cost:
+        best = polish
+
     # Laplace covariance from the weighted residual's Jacobian; the weights are
     # part of the objective, so s2 is in weighted units and the covariance is of
-    # the parameters, which carry no weight -- same recipe as fit.py.
+    # the parameters, which carry no weight -- same recipe as fit.py: audited
+    # Jacobian, shared artifact guard (see derivcheck.py for the measured
+    # failures both defend against).
     resid = best.fun
     dof = max(len(resid) - n_k, 1)
     s2 = float(resid @ resid) / dof
-    jacobian = np.asarray(best.jac)
-    # A stiff corner poisons the curvature silently: with a constant pinned at
-    # its 10^9 bound the forward-mode sensitivities can overflow, JtJ reaches
-    # 1e300, and pinv returns ~1e-308 -- which reports as a ZERO-width interval
-    # and flips `identifiable` to a confident lie. Columns whose curvature is
-    # non-finite or absurd get an INFINITE stderr instead: "the local curvature
-    # is unusable here" is the true statement, arrhenius() already drops
-    # non-finite entries, and identifiable stays False.
-    column_scale = np.abs(jacobian).max(axis=0)
-    unusable = (~np.isfinite(jacobian).all(axis=0)) | (column_scale > 1e100)
-    if unusable.any():
-        jacobian = np.where(np.isfinite(jacobian), jacobian, 0.0)
-        jacobian[:, unusable] = 0.0
-    cov_free = s2 * np.linalg.pinv(jacobian.T @ jacobian)
-    stderr_free = np.sqrt(np.clip(np.diag(cov_free), 0.0, np.inf))
-    # The same lie arrives more quietly when the pinv collapses without a
-    # non-finite entry: an interval narrower than 1e-8 decades from a transient
-    # this noisy is a numerical artifact, not a measurement.
-    artifact_columns = unusable | (stderr_free < 1e-8)
+    audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
+                                       np.asarray(best.jac))
+    cov_free, stderr_free, artifact_columns = _derivcheck.guarded_covariance(
+        audit.jacobian, s2, unusable_extra=audit.unverifiable_columns
+        if audit.verdict != "unverifiable" else range(n_k))
     if artifact_columns.any():
         cov_free[artifact_columns, :] = 0.0
         cov_free[:, artifact_columns] = 0.0
-        stderr_free = stderr_free.copy()
-        stderr_free[artifact_columns] = np.inf
 
     # Per-channel plain R2 -- never from the censored objective.
     traces = predict(jnp.asarray(best.x))
@@ -471,6 +479,11 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         ss_res = float(((modelled - values) ** 2).sum())
         ss_tot = float(((values - values.mean()) ** 2).sum())
         per_channel_r2[name] = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+
+    # The integrator's convergence certificate at the optimum.
+    log10_best_full = extend(jnp.asarray(best.x)) if extend else jnp.asarray(best.x)
+    _gas, _theta, newton_worst = prepared.integrate(
+        10.0 ** log10_best_full, prepared.inlet, prepared.theta0, prepared.c0)
 
     # The bed-computed physical coupling, reported in the scale slot the result
     # shape reserves. Not fitted; its stderr is zero and says so.
@@ -514,6 +527,9 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         censoring=censoring,
         identifiable=[bool(h < _fit.IDENTIFIABLE_HALF_WIDTH_DECADES)
                       for h in half_width],
+        jacobian_source=audit.jacobian_source,
+        derivative_audit=audit.as_dict(),
+        newton_residual_max=float(newton_worst),
         converged=bool(best.status > 0),
         message=(f"per-channel R2: "
                  + ", ".join(f"{n}={v:.4f}" for n, v in per_channel_r2.items())
@@ -654,23 +670,26 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
     if best is None:
         raise RuntimeError("every joint start failed:\n" + "\n".join(failures))
 
-    jacobian = np.asarray(best.jac)
-    finite_columns = np.isfinite(jacobian).all(axis=0)
-    if not finite_columns.all():
-        jacobian = np.where(np.isfinite(jacobian), jacobian, 0.0)
+    # Restart at the winner (trust-region re-expansion; measured 5-18% RSS
+    # left on the table without it), then the audited covariance with the
+    # shared artifact guard -- see derivcheck.py for the measured failures.
+    polish = optimize.least_squares(residual_np, np.asarray(best.x),
+                                    jac=jac_np, bounds=(lower, upper),
+                                    x_scale="jac",
+                                    max_nfev=max(max_nfev // 2, 50))
+    if np.isfinite(polish.cost) and polish.cost <= best.cost:
+        best = polish
+
+    finite_columns = np.isfinite(np.asarray(best.jac)).all(axis=0)
     resid = best.fun
     dof = max(len(resid) - n_free, 1)
     s2 = float(resid @ resid) / dof
-    # Same curvature-artifact guard as the per-run fitter, for the same reason:
-    # near a stiff optimum the sensitivities reach 1e10-1e20, JtJ overflows
-    # toward 1e40, and pinv reports ~1e-21 intervals on every parameter -- a
-    # confident lie. Unusable columns report INFINITE stderr instead.
-    column_scale = np.abs(jacobian).max(axis=0)
-    unusable_free = (~finite_columns) | (column_scale > 1e100)
-    jacobian[:, unusable_free] = 0.0
-    cov_free = s2 * np.linalg.pinv(jacobian.T @ jacobian)
-    stderr_probe = np.sqrt(np.clip(np.diag(cov_free), 0.0, np.inf))
-    unusable_free = unusable_free | (stderr_probe < 1e-8)
+    joint_audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
+                                             np.asarray(best.jac))
+    cov_free, _stderr_free, unusable_free = _derivcheck.guarded_covariance(
+        joint_audit.jacobian, s2,
+        unusable_extra=joint_audit.unverifiable_columns
+        if joint_audit.verdict != "unverifiable" else range(n_free))
     if unusable_free.any():
         cov_free[unusable_free, :] = 0.0
         cov_free[:, unusable_free] = 0.0
