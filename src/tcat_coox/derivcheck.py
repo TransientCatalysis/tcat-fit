@@ -1,37 +1,28 @@
-"""Mint-time derivative audit: no uncertainty product on an unverified Jacobian.
+"""Mint-time derivative audit, and a covariance that knows its own null space.
 
-Why this module exists, in one measured sentence: on 2026-08-29 the axial
-path's AD Jacobian was found to carry ~3e-2 absolute error at a saturated
-optimum -- soft columns 270-660% wrong, the smallest singular value fabricated
-40x too small, linearized half-widths wrong by two orders of magnitude -- and
-nothing in the tree noticed, because the covariance recipe trusted whatever
-Jacobian the optimiser happened to be holding. The failure was silent, and
-silent failures need standing detection, not one-time fixes (the same argument
-as fragile point 2 in this repo's CLAUDE.md, applied to derivatives).
+Two silent failure modes sit between a converged fit and a reported interval,
+and this module is the standing detection for both.
 
-`audit_jacobian` compares the AD Jacobian against central finite differences at
-two step sizes, at the optimum, in the residual's own units. Three verdicts:
+**An unverified tangent.** A covariance is a Jacobian statement, so the
+Jacobian is checked where it is used -- at the optimum, in the residual's own
+units -- by asking whether central finite differences CONVERGE TOWARD it as
+the step shrinks. Verdicts: ``verified`` (use AD), ``fd-fallback`` (the
+finite differences converge somewhere else; the covariance is built on them,
+and the report says so), ``unverifiable`` (the finite differences are noise at
+both steps, so neither rule can be certified). The test is never FD against
+FD: two secants over different intervals of a curved function differ from each
+other by the curvature, which is a fact about the objective and not about the
+tangent between them.
 
-- ``verified``      -- FD is step-stable and agrees with AD; use AD.
-- ``fd-fallback``   -- FD is step-stable and DISAGREES with AD; the covariance
-                       is built on the FD Jacobian, and the report says so.
-- ``unverifiable``  -- FD is not step-stable either (a rough or discontinuous
-                       objective); nothing can certify a derivative here, and
-                       every column is treated as an artifact (stderr = inf).
+**A pseudo-inverse's silent projection.** ``pinv`` reports variance ZERO along
+directions it drops, so on a ridged problem the least determined parameter can
+come back with the tightest interval. `guarded_covariance` therefore works in
+the singular basis, keeps only directions the data resolves, and reports any
+parameter with weight on the rest as ``inf`` -- undetermined, stated as such.
+`determined_directions` returns the constructive half: the combinations that
+ARE resolved, with their widths.
 
-The verdict is global; per-column exceptions ride along as
-``unverifiable_columns`` (columns whose FD is not step-stable while others
-are), which downstream guards turn into infinite stderr rather than a number
-nobody can defend.
-
-Cost: 4p residual evaluations at the optimum -- seconds on a windowed problem,
-a couple of minutes per run on a full-record axial fit. Both are cheap against
-intervals that were wrong by two orders of magnitude without them.
-
-`guarded_covariance` is the ONE implementation of the artifact-column guard
-that previously existed as three near-identical copies (axial_fit.py twice,
-simultaneous.py once) plus a missing fourth (fit.py had no guard at all, so a
-collapsed pseudo-inverse there reported zero-width intervals as identifiable).
+Cost: 4p residual evaluations at the optimum.
 """
 
 from __future__ import annotations
@@ -44,17 +35,40 @@ import numpy as np
 #: log10 constants sit near zero often enough that a relative rule degenerates.
 AUDIT_STEPS = (0.01, 0.03)
 
-#: A column whose two FD estimates differ by more than this is not measurable
-#: by finite differences at these steps (curvature or roughness dominates).
-FD_STABLE_TOL = 0.10
-
-#: A stable FD column disagreeing with AD by more than this flips the verdict.
-#: Post-rework agreement is ~1e-4; the historical defect was 0.25-6.6.
+#: A column whose fine-step FD agrees with AD to better than this is
+#: certified outright.
 AGREE_TOL = 0.02
+
+#: Refining the step must SHRINK the FD-vs-AD gap if the tangent is right:
+#: central-difference truncation falls like h^2, so a 3x refinement should buy
+#: ~9x. Requiring only this factor leaves generous room for the h^4 term.
+#: The comparison that matters is FD-toward-AD, never FD-against-FD: two
+#: secants over different intervals of a curved function differ from each
+#: OTHER by the curvature, which says nothing about the tangent between them.
+CONVERGENCE_FACTOR = 0.5
+
+#: A gap that GROWS as the step shrinks is finite-difference noise, not a
+#: derivative error -- nothing can be certified from such a column.
+DIVERGENCE_FACTOR = 2.0
+
+#: A column whose sensitivity is below this fraction of the largest column's
+#: carries no measurable signal; rank, not the audit, is what speaks to it.
+ABSENT_COLUMN_FRACTION = 1e-12
 
 #: The artifact-column thresholds shared by every covariance in this package.
 COLUMN_SCALE_LIMIT = 1e100
-STDERR_COLLAPSE = 1e-8
+
+#: A DIRECTION whose own 95% half-width exceeds this many decades is not
+#: determined by the data. This is a physical cutoff, not a numerical one: it
+#: says what the data can resolve, and anything beyond it is reported as
+#: undetermined rather than as a very large or -- through a pseudo-inverse's
+#: silent projection -- a very small number.
+DETERMINED_HALF_WIDTH_DECADES = 3.0
+
+#: Squared weight of a parameter's own axis on the undetermined subspace above
+#: which its marginal variance is unbounded. Any nonzero weight is unbounded
+#: in exact arithmetic; this is the numerical threshold for "nonzero".
+NULL_LEAK_TOL = 1e-6
 
 
 @dataclass
@@ -66,6 +80,8 @@ class DerivativeAudit:
     max_column_error: float
     fd_step_instability: float
     unverifiable_columns: list[int] = field(default_factory=list)
+    disagreeing_columns: list[int] = field(default_factory=list)
+    absent_columns: list[int] = field(default_factory=list)
     steps: tuple[float, float] = AUDIT_STEPS
 
     def as_dict(self) -> dict:
@@ -75,6 +91,8 @@ class DerivativeAudit:
             "max_column_error": float(self.max_column_error),
             "fd_step_instability": float(self.fd_step_instability),
             "unverifiable_columns": [int(i) for i in self.unverifiable_columns],
+            "disagreeing_columns": [int(i) for i in self.disagreeing_columns],
+            "absent_columns": [int(i) for i in self.absent_columns],
             "steps": [float(h) for h in self.steps],
         }
 
@@ -97,13 +115,20 @@ def _fd_jacobian(residual, x, h):
 
 
 def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
-                   fd_stable_tol=FD_STABLE_TOL,
                    agree_tol=AGREE_TOL) -> DerivativeAudit:
     """Audit an AD Jacobian against central finite differences at ``x_hat``.
 
     ``residual`` maps a parameter vector to the residual vector, in the SAME
     parameterisation and units the covariance will be built in -- hand it the
     optimiser's own residual closure, nothing re-derived.
+
+    The test is CONVERGENCE TOWARD the analytic tangent, per column: a correct
+    tangent is approached like h^2 as the step shrinks, so the fine-step gap
+    must be either small outright or clearly smaller than the coarse-step gap.
+    A gap that stays the same size under refinement means the finite
+    differences are converging somewhere else -- the tangent is wrong. A gap
+    that GROWS under refinement means the finite differences have hit their own
+    noise floor and certify nothing either way.
     """
     j_ad = np.asarray(j_ad, dtype=float)
     h_fine, h_coarse = sorted(steps)
@@ -111,41 +136,70 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
     fd_coarse = _fd_jacobian(residual, x_hat, h_coarse)
 
     norm_fine = np.linalg.norm(fd_fine, axis=0)
-    tiny = max(float(norm_fine.max()), 1e-300) * 1e-12
-    instability = (np.linalg.norm(fd_fine - fd_coarse, axis=0)
-                   / np.maximum(norm_fine, tiny))
-    stable = instability <= fd_stable_tol
+    norm_ad = np.linalg.norm(j_ad, axis=0)
+    biggest = max(float(norm_fine.max(initial=0.0)),
+                  float(norm_ad.max(initial=0.0)), 1e-300)
+    scale = np.maximum(np.maximum(norm_fine, norm_ad),
+                       biggest * ABSENT_COLUMN_FRACTION)
 
-    error = (np.linalg.norm(j_ad - fd_fine, axis=0)
-             / np.maximum(norm_fine, tiny))
-    unverifiable = [int(i) for i in np.where(~stable)[0]]
+    gap_fine = np.linalg.norm(j_ad - fd_fine, axis=0) / scale
+    gap_coarse = np.linalg.norm(j_ad - fd_coarse, axis=0) / scale
+    # Reported as a diagnostic only. It is the curvature of the objective over
+    # the step, not evidence about the tangent, and it gates nothing.
+    instability = (np.linalg.norm(fd_fine - fd_coarse, axis=0) / scale)
 
-    if not stable.any():
-        return DerivativeAudit("unverifiable", j_ad,
-                               float(error.max()) if len(error) else 0.0,
-                               float(instability.max()),
-                               unverifiable, (h_fine, h_coarse))
-    worst_stable_error = float(error[stable].max())
-    if worst_stable_error <= agree_tol:
-        return DerivativeAudit("verified", j_ad, worst_stable_error,
-                               float(instability.max()),
-                               unverifiable, (h_fine, h_coarse))
-    return DerivativeAudit("fd-fallback", fd_fine, worst_stable_error,
-                           float(instability.max()),
-                           unverifiable, (h_fine, h_coarse))
+    absent = np.maximum(norm_fine, norm_ad) <= biggest * ABSENT_COLUMN_FRACTION
+    agrees = gap_fine <= agree_tol
+    converging = gap_fine <= CONVERGENCE_FACTOR * gap_coarse
+    diverging = gap_fine > DIVERGENCE_FACTOR * gap_coarse
+
+    live = ~absent
+    certified = (agrees | converging) & live
+    unverifiable = diverging & live & ~agrees
+    disagreeing = live & ~certified & ~unverifiable
+
+    max_error = float(gap_fine[live].max()) if live.any() else 0.0
+    max_instability = float(instability[live].max()) if live.any() else 0.0
+    columns = dict(unverifiable_columns=[int(i) for i in np.where(unverifiable)[0]],
+                   disagreeing_columns=[int(i) for i in np.where(disagreeing)[0]],
+                   absent_columns=[int(i) for i in np.where(absent)[0]],
+                   steps=(h_fine, h_coarse))
+
+    if live.any() and unverifiable.sum() == live.sum():
+        # Nothing measurable anywhere: the objective's own noise exceeds the
+        # signal at both steps, so neither derivative rule can be certified.
+        return DerivativeAudit("unverifiable", j_ad, max_error,
+                               max_instability, **columns)
+    if disagreeing.any():
+        return DerivativeAudit("fd-fallback", fd_fine, max_error,
+                               max_instability, **columns)
+    return DerivativeAudit("verified", j_ad, max_error, max_instability,
+                           **columns)
 
 
-def guarded_covariance(jacobian, s2, *, unusable_extra=()):
-    """The shared Laplace covariance with the artifact-column guard.
+def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=(),
+                       determined_half_width=DETERMINED_HALF_WIDTH_DECADES):
+    """Laplace covariance restricted to the subspace the data determines.
 
-    Returns ``(cov, stderr, artifact_mask)``. Guarded against, in order: a
-    non-finite or absurdly scaled column (an integrator blow-up frozen into
-    the Jacobian), a collapsed pseudo-inverse reporting zero width along a
-    direction it actually knows nothing about, and any column the derivative
-    audit could not certify. Guarded columns report ``stderr = inf`` -- an
-    interval nobody can defend is reported as no interval, never as a number.
+    Returns ``(cov, stderr, undetermined_mask)``.
+
+    A least-squares covariance is a pseudo-inverse, and a pseudo-inverse is
+    silent about its own null space: it projects undetermined directions away
+    and returns a variance of zero along them, so the parameter that is
+    determined LEAST can be reported as the tightest. The guard therefore works
+    in the singular basis. Each singular direction carries its own 95%
+    half-width ``1.96 sqrt(s2)/sigma_i``; a direction whose half-width exceeds
+    ``determined_half_width`` decades is not determined by this data, and any
+    parameter with weight on it has unbounded marginal variance -- which is
+    reported as ``inf``, never as a very large or a very small number.
+
+    Parameters listed in ``at_bounds`` are reported ``inf`` as well: at an
+    active constraint the unconstrained quadratic is not the local shape of the
+    objective, so a symmetric interval around the estimate has no meaning. A
+    profile bound is the statement to make there.
     """
     jacobian = np.asarray(jacobian, dtype=float)
+    n_params = jacobian.shape[1]
     column_scale = np.abs(jacobian).max(axis=0, initial=0.0)
     unusable = (~np.isfinite(jacobian).all(axis=0)) | \
         (column_scale > COLUMN_SCALE_LIMIT)
@@ -153,9 +207,57 @@ def guarded_covariance(jacobian, s2, *, unusable_extra=()):
         unusable[int(i)] = True
 
     safe = np.where(unusable[None, :], 0.0, jacobian)
-    cov = s2 * np.linalg.pinv(safe.T @ safe)
+    _u, sigma, vt = np.linalg.svd(safe, full_matrices=False)
+    if len(sigma) < n_params:                     # fewer rows than parameters
+        sigma = np.concatenate([sigma, np.zeros(n_params - len(sigma))])
+        vt = np.vstack([vt, np.zeros((n_params - vt.shape[0], n_params))])
+
+    with np.errstate(divide="ignore"):
+        direction_half_width = 1.96 * np.sqrt(max(s2, 0.0)) / sigma
+    determined = np.isfinite(direction_half_width) & \
+        (direction_half_width <= determined_half_width)
+
+    cov = np.zeros((n_params, n_params))
+    if determined.any():
+        vd = vt[determined]
+        cov = s2 * (vd.T * (1.0 / sigma[determined] ** 2)) @ vd
+
+    # Weight of each parameter's own axis on the undetermined subspace. In
+    # exact arithmetic any nonzero weight makes the marginal variance
+    # unbounded; NULL_LEAK_TOL is where "nonzero" starts numerically.
+    leak = (vt[~determined] ** 2).sum(axis=0) if (~determined).any() \
+        else np.zeros(n_params)
+    undetermined = unusable | (leak > NULL_LEAK_TOL)
+    for i in at_bounds:
+        undetermined[int(i)] = True
+
     stderr = np.sqrt(np.clip(np.diag(cov), 0.0, np.inf))
-    artifact = unusable | (stderr < STDERR_COLLAPSE)
-    stderr = stderr.copy()
-    stderr[artifact] = np.inf
-    return cov, stderr, artifact
+    stderr[undetermined] = np.inf
+    return cov, stderr, undetermined
+
+
+def determined_directions(jacobian, s2, names,
+                          determined_half_width=DETERMINED_HALF_WIDTH_DECADES):
+    """The combinations the data DOES determine, widest-first.
+
+    A ridged fit determines few individual constants and several combinations
+    of them. Reporting only per-parameter intervals hides that entirely; this
+    returns, per determined singular direction, its 95% half-width and the
+    parameters that make it up, which is the constructive half of the same
+    linear algebra.
+    """
+    jacobian = np.asarray(jacobian, dtype=float)
+    _u, sigma, vt = np.linalg.svd(jacobian, full_matrices=False)
+    out = []
+    for i, s in enumerate(sigma):
+        half = 1.96 * np.sqrt(max(s2, 0.0)) / s if s > 0 else np.inf
+        if not np.isfinite(half) or half > determined_half_width:
+            continue
+        weights = vt[i] ** 2
+        order = np.argsort(weights)[::-1]
+        out.append({
+            "half_width_decades": float(half),
+            "loading": [(str(names[j]), float(vt[i][j])) for j in order
+                        if weights[j] > 0.02],
+        })
+    return sorted(out, key=lambda d: -d["half_width_decades"])

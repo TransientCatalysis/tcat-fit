@@ -478,8 +478,12 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     # magnitude on every soft interval, silently (measured 2026-08-29).
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
                                        np.asarray(best.jac))
-    cov, stderr, _artifact = _derivcheck.guarded_covariance(
-        audit.jacobian, s2, unusable_extra=audit.unverifiable_columns
+    lo_f, hi_f = lo[free_positions], hi[free_positions]
+    active = [i for i in range(p_count)
+              if min(abs(best.x[i] - lo_f[i]), abs(hi_f[i] - best.x[i])) < 1e-3]
+    cov, stderr, _undetermined = _derivcheck.guarded_covariance(
+        audit.jacobian, s2, at_bounds=active,
+        unusable_extra=audit.unverifiable_columns
         if audit.verdict != "unverifiable" else range(p_count))
 
     denom = np.outer(stderr, stderr)

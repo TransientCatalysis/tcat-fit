@@ -463,8 +463,12 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     s2 = float(resid @ resid) / dof
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
                                        np.asarray(best.jac))
+    active = [i for i in range(n_k)
+              if min(abs(best.x[i] - bounds[i, 0]),
+                     abs(bounds[i, 1] - best.x[i])) < 1e-3]
     cov_free, stderr_free, artifact_columns = _derivcheck.guarded_covariance(
-        audit.jacobian, s2, unusable_extra=audit.unverifiable_columns
+        audit.jacobian, s2, at_bounds=active,
+        unusable_extra=audit.unverifiable_columns
         if audit.verdict != "unverifiable" else range(n_k))
     if artifact_columns.any():
         cov_free[artifact_columns, :] = 0.0
@@ -686,8 +690,11 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
     s2 = float(resid @ resid) / dof
     joint_audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
                                              np.asarray(best.jac))
+    active_j = [i for i in range(n_free)
+                if min(abs(best.x[i] - lower[i]),
+                       abs(upper[i] - best.x[i])) < 1e-3]
     cov_free, _stderr_free, unusable_free = _derivcheck.guarded_covariance(
-        joint_audit.jacobian, s2,
+        joint_audit.jacobian, s2, at_bounds=active_j,
         unusable_extra=joint_audit.unverifiable_columns
         if joint_audit.verdict != "unverifiable" else range(n_free))
     if unusable_free.any():

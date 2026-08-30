@@ -527,8 +527,12 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     jac = np.asarray(best.jac)
     jac_finite = bool(np.isfinite(jac).all())
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x), jac)
+    active = [i for i in range(len(best.x))
+              if min(abs(best.x[i] - model.lower[free][i]),
+                     abs(model.upper[free][i] - best.x[i])) < 1e-3]
     cov, _stderr, artifact = _derivcheck.guarded_covariance(
-        audit.jacobian, s2, unusable_extra=audit.unverifiable_columns
+        audit.jacobian, s2, at_bounds=active,
+        unusable_extra=audit.unverifiable_columns
         if audit.verdict != "unverifiable" else range(jac.shape[1]))
     if artifact.any():
         cov[artifact, :] = 0.0
