@@ -58,12 +58,20 @@ ABSENT_COLUMN_FRACTION = 1e-12
 #: The artifact-column thresholds shared by every covariance in this package.
 COLUMN_SCALE_LIMIT = 1e100
 
-#: A DIRECTION whose own 95% half-width exceeds this many decades is not
-#: determined by the data. This is a physical cutoff, not a numerical one: it
-#: says what the data can resolve, and anything beyond it is reported as
-#: undetermined rather than as a very large or -- through a pseudo-inverse's
-#: silent projection -- a very small number.
+#: A direction whose own 95% half-width exceeds this many decades tells us
+#: nothing useful about a rate constant. This is a REPORTING threshold, used to
+#: classify and to list the combinations worth quoting -- it never nulls a
+#: number. A poorly determined direction still contributes a finite variance,
+#: and discarding it would turn "large" into "infinite", which is a different
+#: and false claim.
 DETERMINED_HALF_WIDTH_DECADES = 3.0
+
+#: What counts as numerically null: the standard rank tolerance. A direction
+#: below it carries no information at any precision, so a parameter with weight
+#: on it genuinely has unbounded variance -- and a pseudo-inverse would instead
+#: report ZERO variance there, which is how the least determined parameter ends
+#: up looking like the tightest.
+RANK_RTOL = 1e-12
 
 #: Squared weight of a parameter's own axis on the undetermined subspace above
 #: which its marginal variance is unbounded. Any nonzero weight is unbounded
@@ -212,20 +220,18 @@ def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=(),
         sigma = np.concatenate([sigma, np.zeros(n_params - len(sigma))])
         vt = np.vstack([vt, np.zeros((n_params - vt.shape[0], n_params))])
 
-    with np.errstate(divide="ignore"):
-        direction_half_width = 1.96 * np.sqrt(max(s2, 0.0)) / sigma
-    determined = np.isfinite(direction_half_width) & \
-        (direction_half_width <= determined_half_width)
-
+    # Numerically null directions carry no information at any precision; a
+    # parameter with weight on one has unbounded variance. Every OTHER
+    # direction contributes its finite variance, however large -- excluding
+    # the merely poorly-determined ones would report "infinite" where the
+    # truth is "enormous", and those are different claims.
+    live = sigma > RANK_RTOL * max(float(sigma.max(initial=0.0)), 1e-300)
     cov = np.zeros((n_params, n_params))
-    if determined.any():
-        vd = vt[determined]
-        cov = s2 * (vd.T * (1.0 / sigma[determined] ** 2)) @ vd
+    if live.any():
+        vd = vt[live]
+        cov = s2 * (vd.T * (1.0 / sigma[live] ** 2)) @ vd
 
-    # Weight of each parameter's own axis on the undetermined subspace. In
-    # exact arithmetic any nonzero weight makes the marginal variance
-    # unbounded; NULL_LEAK_TOL is where "nonzero" starts numerically.
-    leak = (vt[~determined] ** 2).sum(axis=0) if (~determined).any() \
+    leak = (vt[~live] ** 2).sum(axis=0) if (~live).any() \
         else np.zeros(n_params)
     undetermined = unusable | (leak > NULL_LEAK_TOL)
     for i in at_bounds:

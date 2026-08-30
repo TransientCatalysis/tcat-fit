@@ -92,12 +92,21 @@ def test_a_direction_the_data_cannot_resolve_reports_infinite_error():
     assert naive[2] < 1e-8            # what pinv alone would have claimed
 
 
-def test_a_nearly_null_direction_is_undetermined_not_enormous():
-    """The same failure with a small-but-nonzero singular value: pinv gives a
-    huge finite number, which reads as an interval and is not one."""
-    J = np.column_stack([A[:, 0], A[:, 1], 1e-7 * A[:, 2]])
+def test_a_nearly_null_direction_reports_an_enormous_interval_not_a_tiny_one():
+    """A small-but-nonzero singular value is poorly determined, not
+    undetermined: its variance is finite and enormous, and reporting it as
+    such is the honest answer. What must never happen is the pseudo-inverse's
+    answer -- squaring the Jacobian pushes that direction under the default
+    rank tolerance, it is truncated away, and the least determined parameter
+    comes back with the TIGHTEST interval in the table."""
+    # Scaled so that squaring the Jacobian pushes this direction under
+    # pinv's own rank tolerance -- which is how the failure actually arises.
+    J = np.column_stack([A[:, 0], A[:, 1], 1e-9 * A[:, 2]])
     _cov, stderr, undetermined = dc.guarded_covariance(J, s2=1e-4)
-    assert np.isinf(stderr[2]) and undetermined[2]
+    assert np.isfinite(stderr[2]) and not undetermined[2]
+    assert stderr[2] > 1e4 * max(stderr[0], stderr[1])
+    naive = np.sqrt(1e-4 * np.diag(np.linalg.pinv(J.T @ J)))
+    assert naive[2] < stderr[0], (naive[2], stderr[2])   # the guarded failure
 
 
 def test_a_parameter_at_an_active_bound_reports_no_symmetric_interval():
@@ -108,12 +117,14 @@ def test_a_parameter_at_an_active_bound_reports_no_symmetric_interval():
 
 
 def test_the_determined_combinations_are_reported_with_their_widths():
-    """The constructive half: a ridged fit determines combinations even where
-    it determines no single parameter."""
+    """The constructive half: a ridged fit can determine a COMBINATION tightly
+    while determining neither parameter in it, and the per-parameter numbers
+    alone would hide that entirely."""
     J = np.column_stack([A[:, 0], A[:, 0] + 1e-6 * A[:, 1]])
     _cov, stderr, _u = dc.guarded_covariance(J, s2=1e-6)
     dirs = dc.determined_directions(J, 1e-6, ["a", "b"])
-    assert not np.isfinite(stderr).all()      # neither parameter alone
-    assert dirs                                # but a combination is resolved
+    assert dirs, "a resolved combination must be reported"
     assert dirs[0]["half_width_decades"] < dc.DETERMINED_HALF_WIDTH_DECADES
     assert {n for n, _w in dirs[0]["loading"]} <= {"a", "b"}
+    # ... and each parameter on its own is orders of magnitude looser.
+    assert min(stderr) > 1e3 * dirs[0]["half_width_decades"]

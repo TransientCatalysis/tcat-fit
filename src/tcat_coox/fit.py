@@ -38,7 +38,12 @@ from . import thermo as _thermo
 #: Fallback log10 bounds for a rate constant whose specification declares none.
 #: Wide enough not to shape the answer, narrow enough to keep the optimiser out
 #: of regions where the ODE stops being integrable.
-DEFAULT_LOG10_BOUNDS = (-6.0, 9.0)
+#: Fallback box for a constant whose specification declares no bounds. A
+#: numerical guardrail only -- see the bounds note in the standard's
+#: make_examples.py: binding at the optimum makes it an undeclared prior and
+#: voids the interval in that direction. 1e14 clears kT/h (~1e13) and the
+#: collision limit (~10^8.4 on the mole-fraction basis).
+DEFAULT_LOG10_BOUNDS = (-8.0, 14.0)
 
 
 def constant_bounds(mech):
