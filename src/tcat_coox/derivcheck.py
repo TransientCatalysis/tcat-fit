@@ -213,12 +213,29 @@ def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=(),
         (column_scale > COLUMN_SCALE_LIMIT)
     for i in unusable_extra:
         unusable[int(i)] = True
+    held = np.zeros(n_params, dtype=bool)
+    for i in at_bounds:
+        held[int(i)] = True
 
-    safe = np.where(unusable[None, :], 0.0, jacobian)
-    _u, sigma, vt = np.linalg.svd(safe, full_matrices=False)
-    if len(sigma) < n_params:                     # fewer rows than parameters
-        sigma = np.concatenate([sigma, np.zeros(n_params - len(sigma))])
-        vt = np.vstack([vt, np.zeros((n_params - vt.shape[0], n_params))])
+    # A held parameter is NOT part of the parameter space, and zeroing its
+    # column is not the same as removing it: the column stays in the
+    # factorisation, and a near-null one drags the whole inverse with it.
+    # Measured on the pinned B29 fit -- k5's column norm is 1e-3 against ~4
+    # for the others, and leaving it in inflated k4's marginal interval by
+    # 104x and the condition number by 19x. So the covariance is formed on
+    # the FREE columns and scattered back.
+    excluded = unusable | held
+    keep_cols = np.where(~excluded)[0]
+    if len(keep_cols) == 0:
+        cov = np.zeros((n_params, n_params))
+        return cov, np.full(n_params, np.inf), np.ones(n_params, dtype=bool)
+    free_j = jacobian[:, keep_cols]
+    n_free = len(keep_cols)
+
+    _u, sigma, vt = np.linalg.svd(free_j, full_matrices=False)
+    if len(sigma) < n_free:                       # fewer rows than parameters
+        sigma = np.concatenate([sigma, np.zeros(n_free - len(sigma))])
+        vt = np.vstack([vt, np.zeros((n_free - vt.shape[0], n_free))])
 
     # Numerically null directions carry no information at any precision; a
     # parameter with weight on one has unbounded variance. Every OTHER
@@ -226,19 +243,22 @@ def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=(),
     # the merely poorly-determined ones would report "infinite" where the
     # truth is "enormous", and those are different claims.
     live = sigma > RANK_RTOL * max(float(sigma.max(initial=0.0)), 1e-300)
-    cov = np.zeros((n_params, n_params))
+    cov_free = np.zeros((n_free, n_free))
     if live.any():
         vd = vt[live]
-        cov = s2 * (vd.T * (1.0 / sigma[live] ** 2)) @ vd
+        cov_free = s2 * (vd.T * (1.0 / sigma[live] ** 2)) @ vd
 
-    leak = (vt[~live] ** 2).sum(axis=0) if (~live).any() \
-        else np.zeros(n_params)
-    undetermined = unusable | (leak > NULL_LEAK_TOL)
-    for i in at_bounds:
-        undetermined[int(i)] = True
+    leak_free = (vt[~live] ** 2).sum(axis=0) if (~live).any() \
+        else np.zeros(n_free)
+    stderr_free = np.sqrt(np.clip(np.diag(cov_free), 0.0, np.inf))
+    stderr_free[leak_free > NULL_LEAK_TOL] = np.inf
 
-    stderr = np.sqrt(np.clip(np.diag(cov), 0.0, np.inf))
-    stderr[undetermined] = np.inf
+    cov = np.zeros((n_params, n_params))
+    cov[np.ix_(keep_cols, keep_cols)] = cov_free
+    stderr = np.full(n_params, np.inf)
+    stderr[keep_cols] = stderr_free
+    undetermined = np.ones(n_params, dtype=bool)
+    undetermined[keep_cols] = ~np.isfinite(stderr_free)
     return cov, stderr, undetermined
 
 

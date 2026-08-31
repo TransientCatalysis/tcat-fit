@@ -128,3 +128,29 @@ def test_the_determined_combinations_are_reported_with_their_widths():
     assert {n for n, _w in dirs[0]["loading"]} <= {"a", "b"}
     # ... and each parameter on its own is orders of magnitude looser.
     assert min(stderr) > 1e3 * dirs[0]["half_width_decades"]
+
+
+def test_a_held_parameter_is_removed_from_the_parameter_space():
+    """Zeroing a held column is NOT the same as removing it: the column stays
+    in the factorisation, and a near-null one drags the whole inverse with it.
+    Measured on the pinned B29 fit -- a held constant whose column norm was
+    1e-3 against ~4 for the others inflated a free parameter's interval 104x
+    and the condition number 19x."""
+    rng = np.random.default_rng(5)
+    good = rng.normal(size=(40, 3))
+    # The held column is nearly PARALLEL to one of the free ones, which is
+    # what makes J^T J singular -- a merely small independent column is
+    # harmless, and it was the near-parallelism that cost 104x on real data.
+    nearly_null = 1e-4 * good[:, [0]] + 1e-9 * rng.normal(size=(40, 1))
+    J = np.hstack([good, nearly_null])          # column 3 is the held one
+
+    _cov, stderr, undetermined = dc.guarded_covariance(J, s2=1e-3, at_bounds=[3])
+    assert np.isinf(stderr[3]) and undetermined[3]
+
+    # The free three must match a fit that never had the held column at all.
+    _c2, reference, _u2 = dc.guarded_covariance(good, s2=1e-3)
+    assert np.allclose(stderr[:3], reference, rtol=1e-10)
+
+    # ... and leaving it in would have inflated them, which is the bug.
+    _c3, contaminated, _u3 = dc.guarded_covariance(J, s2=1e-3)
+    assert contaminated[:3].max() > 10 * reference.max()
