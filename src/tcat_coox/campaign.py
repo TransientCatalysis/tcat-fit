@@ -799,12 +799,25 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     jac = np.asarray(best.jac)
     jac_finite = bool(np.isfinite(jac).all())
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x), jac)
+    # `fit_joint` optimises the FULL parameter vector -- there is no free-set
+    # indirection here, unlike `axial_fit.fit_joint_axial`, and an earlier edit
+    # copied that function's `[free]` subscript across. It was a NameError
+    # sitting in a branch nothing had executed since: every joint fit in the
+    # project since this covariance block was added has gone through the axial
+    # fitter, so the first call that reached it was the gradientless twin, weeks
+    # later.
     active = [i for i in range(len(best.x))
-              if min(abs(best.x[i] - model.lower[free][i]),
-                     abs(model.upper[free][i] - best.x[i])) < 1e-3]
+              if min(abs(best.x[i] - model.lower[i]),
+                     abs(model.upper[i] - best.x[i])) < 1e-3]
+    # `unusable_columns`, not `unverifiable_columns`: on `fd-fallback` the
+    # Jacobian in use IS the finite-difference one, so a column whose own
+    # secants disagree between the two steps has to go too (derivcheck rule 23).
+    # Free to correct here, unlike in the other fitters: this branch has raised
+    # a NameError since it was written, so no artifact has ever been minted
+    # through it and there is nothing to re-hash.
     cov, _stderr, artifact = _derivcheck.guarded_covariance(
         audit.jacobian, s2, at_bounds=active,
-        unusable_extra=audit.unverifiable_columns
+        unusable_extra=audit.unusable_columns
         if audit.verdict != "unverifiable" else range(jac.shape[1]))
     if artifact.any():
         cov[artifact, :] = 0.0
