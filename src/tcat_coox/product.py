@@ -221,7 +221,7 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
         _LICENSE_ORDER, "license")
 
     temps = [float(r.temperature_K) for r in model.runs]
-    # The gradientless joint fit reports one R2 per run; the axial joint fit
+    # The differential joint fit reports one R2 per run; the axial joint fit
     # reports one per run per CHANNEL (a dict), because fitting the CO outlet is
     # its point. The model document's metric is the mean over whatever was
     # fitted; per-channel detail stays in the report.
@@ -407,14 +407,14 @@ def _reactor_limitation(mech) -> str:
 
     Conditional on the specification, because the two treatments have genuinely
     different validity envelopes and a released model that misstates its own is worse
-    than one that says nothing. The gradientless line was previously emitted on every
+    than one that says nothing. The differential line was previously emitted on every
     artifact including, once this branch landed, ones where it was false.
     """
     from . import mechanism as _mech
 
     reactor = _mech.spec_reactor(mech)
     if reactor is None:
-        return ("Gradientless-reactor approximation: the catalyst is assumed to see "
+        return ("Differential-reactor approximation: the catalyst is assumed to see "
                 "the measured outlet composition, which bounds validity to low "
                 "conversion. The fitted scale factor absorbs the site count and is "
                 "degenerate with the last step's rate constant; only their product "
@@ -441,7 +441,7 @@ def _limitations(mech, results, log10_scale, max_corr):
     this pipeline computed or declared. The DMSP requires limitations on
     appropriate use, and a model released without stated limits will be applied
     outside them. Clauses that are only true of one reactor treatment are
-    CONDITIONAL on it -- the gradientless scale-factor caveats were briefly
+    CONDITIONAL on it -- the differential scale-factor caveats were briefly
     emitted on axial artifacts, where they were false, which is exactly the
     failure a limitations block exists to prevent.
     """

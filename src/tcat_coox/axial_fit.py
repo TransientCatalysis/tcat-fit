@@ -15,7 +15,7 @@ PARAMETERISATION rather than the reactor:
   any integrator. Only the residual and the autocorrelation measurement are
   axial-specific. The joint model's scale parameter is pinned here too.
 
-What is genuinely different from the gradientless fitters, and why:
+What is genuinely different from the differential fitters, and why:
 
 - **Channels are never resampled onto a shared grid.** The quadrupole timestamps
   each mass separately; the model is evaluated at each channel's own stamps
@@ -24,10 +24,10 @@ What is genuinely different from the gradientless fitters, and why:
   implementation weights them, because under a bed the CO outlet is a prediction
   rather than the forcing. Which channels are fitted is an argument, not a
   constant: the irreversible A/B arm fits CO2 only (one variable changed against
-  the gradientless baseline), the PSU arm and the joint fit CO and CO2.
+  the differential baseline), the PSU arm and the joint fit CO and CO2.
 - **The forward model is expensive** (seconds, not milliseconds), so multistart
   counts are small and deterministic starts do the work. Every effort knob is
-  hashed by the tool layer exactly as for the gradientless path.
+  hashed by the tool layer exactly as for the differential path.
 """
 
 from __future__ import annotations
@@ -359,7 +359,7 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
 
     Returns a `fit.FitResult` whose scale slot is PINNED at the bed-computed
     physical value log10(N_sites / n_dot_total) -- informational, zero variance,
-    `scale_was_free=False` -- so every downstream consumer of the gradientless
+    `scale_was_free=False` -- so every downstream consumer of the differential
     result shape keeps working without learning about reactors.
 
     `pins` holds constants at stated log10 values, keyed by NAME (see
@@ -682,7 +682,7 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
     The model's scale parameter is pinned: the residual never reads it, and the
     optimiser never sees it -- reporting carries it at zero with a note rather
     than dropping the slot, so the parameter names stay aligned with the
-    gradientless joint fit's.
+    differential joint fit's.
     """
     import jax
     import jax.numpy as jnp

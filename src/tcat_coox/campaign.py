@@ -804,7 +804,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     # copied that function's `[free]` subscript across. It was a NameError
     # sitting in a branch nothing had executed since: every joint fit in the
     # project since this covariance block was added has gone through the axial
-    # fitter, so the first call that reached it was the gradientless twin, weeks
+    # fitter, so the first call that reached it was the differential twin, weeks
     # later.
     active = [i for i in range(len(best.x))
               if min(abs(best.x[i] - model.lower[i]),

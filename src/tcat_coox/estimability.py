@@ -64,7 +64,7 @@ had.
 
 Nothing here knows what a rate constant is or how to integrate anything: the
 caller supplies a Jacobian and a ``fit_k`` closure, so the same module ranks a
-gradientless fit, an axial bed, or a joint thermodynamic model.
+differential fit, an axial bed, or a joint thermodynamic model.
 
 References
 ----------

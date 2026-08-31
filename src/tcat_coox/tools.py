@@ -222,7 +222,7 @@ def _design(ctx: RunContext) -> None:
         raise ToolError(
             "this fit was made under an axially-dispersed reactor "
             f"({report['reactor'].get('kind')}), and the design candidate "
-            "simulator is gradientless. Designing against an axial posterior "
+            "simulator is differential. Designing against an axial posterior "
             "needs an axial score_candidate, which is not implemented -- see "
             "AFFILIATED-TOOLS.md and the September agenda."
         )
@@ -852,7 +852,7 @@ def _fit_hashed(args, params: dict) -> dict:
     # `weighting` closes the hash-completeness hole the meeting doc's section 1.9
     # names: unweighted and range-weighted fits were indistinguishable by id.
     # There is NO canonicalised default, because today's behavior differs by
-    # path (gradientless unweighted, axial range-weighted) -- absence means
+    # path (differential unweighted, axial range-weighted) -- absence means
     # "whatever this path has always done" and every existing id keeps its
     # meaning; any explicit value hashes.
     #
@@ -875,7 +875,7 @@ def _fit_hashed(args, params: dict) -> dict:
 #: What each fit path's objective ACTUALLY does with residual weights. The
 #: hashed `weighting` parameter exists so the choice is readable from an
 #: artifact id; the behaviors themselves predate it and differ by path.
-_PATH_WEIGHTING = {"gradientless": "unweighted", "axial": "range"}
+_PATH_WEIGHTING = {"differential": "unweighted", "axial": "range"}
 
 
 def _check_weighting(ctx: RunContext, path: str) -> None:
@@ -1061,11 +1061,11 @@ def _fit(ctx: RunContext) -> None:
                    anchor_report)
         return
     if thermo_block:
-        _check_weighting(ctx, path="gradientless")
+        _check_weighting(ctx, path="differential")
         _fit_joint(ctx, mech, runs, dataset_documents, anchor_report)
         return
 
-    _check_weighting(ctx, path="gradientless")
+    _check_weighting(ctx, path="differential")
     seeds = None
     if anchor_report is not None:
         seeds = _embedded_seeds(ctx, mech, runs, anchor_report)
@@ -1385,7 +1385,7 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
                anchor_report):
     """The per-temperature campaign, in the bed.
 
-    Reuses the gradientless result plumbing whole: `fit_campaign_axial` returns
+    Reuses the differential result plumbing whole: `fit_campaign_axial` returns
     `fit.FitResult`s (scale slot pinned at the bed-computed physical value), so
     `_write_ensemble` and `_write_model` run unchanged and the report keeps the
     per-temperature shape every reader already knows -- plus a `reactor` key, a
@@ -1432,7 +1432,7 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
         # has no scale slot, so the seed is the constants alone. Mapping is by
         # NAME, so this only makes sense when the anchor's units match this
         # spec's -- which the per-site mole-fraction axial variants guarantee
-        # against the gradientless baseline, and nothing guarantees otherwise.
+        # against the differential baseline, and nothing guarantees otherwise.
         seeds = [seed[:mech.n_constants] for seed in _embedded_seeds(
             ctx, mech, [p.run for p in prepared], anchor_report)]
         ctx.log("seeding every run from the anchor's optimum by constant name")
@@ -1462,10 +1462,10 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
         for i, run_entry in enumerate(report.get("runs", []))}
     report["scale_note"] = (
         "shared_log10_scale is the BED-COMPUTED physical coupling "
-        "log10(N_sites / n_dot_total), reported in the slot the gradientless "
+        "log10(N_sites / n_dot_total), reported in the slot the differential "
         "result shape reserves. It was not fitted: under the axial reactor the "
         "measured site density supplies it, which is what removes the "
-        "gradientless treatment's scale/k5 degeneracy.")
+        "differential treatment's scale/k5 degeneracy.")
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
@@ -1476,7 +1476,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
     The parameterisation is `campaign.JointThermoModel`, verbatim -- physical
     (log10A, Ea, dH, dS) parameters, detailed balance, spec-supplied bounds.
     Only the forward model changed, which is the entire point: the (dH, dS)
-    this reports MEAN the same thing as the gradientless joint fit's, so the
+    this reports MEAN the same thing as the differential joint fit's, so the
     two posteriors are comparable parameter by parameter. The model's scale
     parameter is pinned (the bed supplies the coupling); it stays in the
     reported vector at zero so the parameter names still line up.
@@ -1515,7 +1515,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         x0 = campaign_mod.default_start(model)
 
     start_choice = str(ctx.parameters.get("start", "best"))
-    # The gradientless joint fit's second family brackets the SCALE degeneracy;
+    # The differential joint fit's second family brackets the SCALE degeneracy;
     # the axial model has no fitted scale, so the second deterministic family
     # here is the parameterisation's own default start instead.
     families = (("anchored", x0), ("default", campaign_mod.default_start(model)))
@@ -1579,7 +1579,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
                       if entry["parameter"] != "log10_scale"],
         "scale_note": (
             "log10_scale appears in `parameters` for alignment with the "
-            "gradientless joint fit and was PINNED at zero, never fitted: "
+            "differential joint fit and was PINNED at zero, never fitted: "
             "the bed's measured site density supplies the coupling."),
         "caveats": (
             "Local Laplace covariance on a ridged landscape; "
