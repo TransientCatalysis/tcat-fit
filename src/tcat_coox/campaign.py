@@ -60,6 +60,37 @@ DEFAULT_BOUNDS = {
     "dS_J": (-250.0, 0.0),
 }
 
+#: Bounds for the TST parameterisation's activation parameters.
+#:
+#: These are the point of that parameterisation and they should be argued about
+#: rather than inherited. The reparameterisation on its own does NOT decorrelate
+#: the (intercept, slope) pair -- dS# and dH# are still the intercept and slope
+#: of log k against 1/T, so over this campaign's 34 K span that block stays
+#: nearly singular and the barriers stay weakly determined. What it buys is that
+#: the prior becomes STATABLE: a box on dS# is a physical claim, where a box on
+#: log10A was 14 decades of nothing.
+#:
+#: `dH_act_kJ`: a barrier is non-negative, and 250 clears anything relevant here.
+#:
+#: `dS_act_J_adsorption`: capped at ZERO because a transition state formed from a
+#: free gas molecule cannot be more disordered than the gas -- the constraint the
+#: Arrhenius form could not express, and the one the 2026-08-31 pulse fit
+#: violated by parking log10A_k2 on its numerical ceiling at an implied
+#: dS# = +72 J/mol/K. The floor is roughly a diatomic's whole translational plus
+#: rotational entropy: losing more than that is not an adsorption step.
+#:
+#: `dS_act_J_surface`: a surface transition state differs modestly from its
+#: reactant state. The upper edge stays at zero so the prefactor cannot exceed
+#: kT/h, which keeps this parameterisation strictly inside the ceiling the
+#: project's bounds work already argued for; a LOOSE transition state (mobile
+#: desorption) genuinely justifies a positive dS#, and a specification that
+#: wants one declares it per parameter rather than getting it by default.
+ACTIVATION_BOUNDS = {
+    "dH_act_kJ": (0.0, 250.0),
+    "dS_act_J_adsorption": (-200.0, 0.0),
+    "dS_act_J_surface": (-120.0, 0.0),
+}
+
 
 def _validate_parents(mech, gas_parents):
     """Every adsorbate needs a parent whose elements balance its composition.
@@ -125,6 +156,28 @@ class JointThermoModel:
     delta_nu: np.ndarray            # (n_steps,) gas mole change per step
     fwd_slot: np.ndarray
     rev_slot: np.ndarray
+    #: Which coordinates the forward constants are fitted in. The default
+    #: fits (log10A, Ea) per step. `tst-detailed-balance` instead ANCHORS the
+    #: prefactor at its transition-state value and fits (dH#, dS#) -- see
+    #: `prefactor_log10` and the module note on why that is a different
+    #: hypothesis rather than a different solver setting.
+    parameterisation: str = "arrhenius-detailed-balance"
+    #: (n_runs, n_steps) log10 of the anchored prefactor, for the TST
+    #: parameterisation only. Per run because both anchors are
+    #: temperature-dependent -- kT/h as T, the collision limit as T^-1/2 --
+    #: which is exactly the content an Arrhenius prefactor cannot carry.
+    prefactor_log10: np.ndarray = None
+    #: Per step: the gas species whose impingement sets the anchor, or None for
+    #: a surface step anchored at kT/h. Recorded because the classification
+    #: (does the FORWARD side consume a gas molecule?) is a modelling statement
+    #: -- desorption is a surface step, re-adsorption is not.
+    anchor_species: tuple = ()
+    #: The conditions the anchors were computed at, carried so `anchors_at` can
+    #: reproduce them at a new temperature. Without these a spec that declared
+    #: its own site area would get the module default back at design time, and
+    #: the designed prefactor would not be the fitted one.
+    anchor_pressure_Pa: float = None
+    anchor_site_area_m2: float = None
 
     @property
     def n_steps(self):
@@ -144,13 +197,57 @@ class JointThermoModel:
                 slice(2 * s, 2 * s + a), slice(2 * s + a, 2 * s + 2 * a),
                 2 * s + 2 * a)
 
-    def log10_constants(self, theta, temperature_K, gas_term):
-        """The full slot vector at one temperature. JAX-traceable in theta."""
+    def anchors_at(self, temperature_K, *, pressure_Pa=None, site_area_m2=None):
+        """Per-step log10 prefactor anchors at ANY temperature.
+
+        Recomputed rather than interpolated: both anchors are exact functions of
+        temperature, so there is nothing to approximate, and a design question
+        at an unvisited temperature needs the right one.
+        """
+        if self.parameterisation != "tst-detailed-balance":
+            raise ValueError(
+                f"{self.parameterisation!r} fits prefactors rather than "
+                f"anchoring them; there are no anchors to report")
+        pressure = (self.anchor_pressure_Pa if pressure_Pa is None
+                    else pressure_Pa)
+        area = (self.anchor_site_area_m2 if site_area_m2 is None
+                else site_area_m2)
+        return np.array([
+            thermo.eyring_prefactor_log10(temperature_K) if species is None
+            else thermo.collision_prefactor_log10(
+                species, temperature_K, pressure_Pa=pressure, site_area_m2=area)
+            for species in self.anchor_species])
+
+    def log10_constants(self, theta, temperature_K, gas_term,
+                        prefactor_log10=None):
+        """The full slot vector at one temperature. JAX-traceable in theta.
+
+        Under `tst-detailed-balance` the first block is the activation ENTROPY
+        rather than a prefactor, and `prefactor_log10` supplies the anchor for
+        this temperature (defaulting to the row matching `temperature_K`). The
+        reverse constants are unchanged in either parameterisation: detailed
+        balance against the fitted adsorbate thermochemistry.
+        """
         import jax.numpy as jnp
 
         ia, ie, ih, is_, _ = self.slices()
         rt_ln10 = self.mech.gas_constant * temperature_K * LN10
-        log10_kf = theta[ia] - theta[ie] * 1000.0 / rt_ln10
+        if self.parameterisation == "tst-detailed-balance":
+            if prefactor_log10 is None:
+                # COMPUTED at this temperature, never borrowed from the nearest
+                # run. Under this parameterisation temperature is a design
+                # variable -- the whole point of the joint model is asking about
+                # an UNVISITED temperature -- and both anchors move with it
+                # (kT/h as T, impingement as T^-1/2). Reusing a stored row
+                # would quietly design against the wrong prefactor.
+                prefactor_log10 = self.anchors_at(temperature_K)
+            # dS# enters as exp(dS#/R), i.e. dS#/(R ln10) in decades; dH# is
+            # the barrier. dS# = 0 is textbook transition-state theory.
+            log10_kf = (jnp.asarray(prefactor_log10)
+                        + theta[ia] / (self.mech.gas_constant * LN10)
+                        - theta[ie] * 1000.0 / rt_ln10)
+        else:
+            log10_kf = theta[ia] - theta[ie] * 1000.0 / rt_ln10
         dg_step = (jnp.asarray(self.ads_stoich)
                    @ (theta[ih] * 1000.0 - temperature_K * theta[is_])
                    + jnp.asarray(gas_term))
@@ -204,7 +301,12 @@ def build_from_spec(mech, runs) -> JointThermoModel:
             f"{mech.spec_id} declares pressure_Pa={pressure}; this "
             f"implementation supports ambient ({thermo.AMBIENT_PRESSURE_PA}) only"
         )
-    model = build(mech, runs, block["gas_parents"])
+    parameterisation = block["parameterisation"]
+    model = build(mech, runs, block["gas_parents"],
+                  parameterisation=parameterisation,
+                  pressure_Pa=pressure,
+                  site_area_m2=float(block.get("site_area_m2",
+                                               thermo.SITE_AREA_M2)))
     declared = {p["name"]: p.get("bounds")
                 for p in mech.document.get("free_parameters", [])}
     lower, upper = model.lower.copy(), model.upper.copy()
@@ -218,10 +320,18 @@ def build_from_spec(mech, runs) -> JointThermoModel:
         ads_stoich=model.ads_stoich, gas_terms=model.gas_terms,
         delta_nu=model.delta_nu, fwd_slot=model.fwd_slot,
         rev_slot=model.rev_slot,
+        parameterisation=model.parameterisation,
+        prefactor_log10=model.prefactor_log10,
+        anchor_species=model.anchor_species,
+        anchor_pressure_Pa=model.anchor_pressure_Pa,
+        anchor_site_area_m2=model.anchor_site_area_m2,
     )
 
 
-def build(mech, runs, gas_parents) -> JointThermoModel:
+def build(mech, runs, gas_parents, *,
+          parameterisation="arrhenius-detailed-balance",
+          pressure_Pa=thermo.AMBIENT_PRESSURE_PA,
+          site_area_m2=thermo.SITE_AREA_M2) -> JointThermoModel:
     """Assemble the joint model for one mechanism over one campaign.
 
     Requires every step reversible with a fitted or derived slot -- detailed
@@ -268,24 +378,69 @@ def build(mech, runs, gas_parents) -> JointThermoModel:
                       for name in mech.gas])
         gas_terms[r] = effective_gas @ g
 
-    names = ([f"log10A_{mech.constant_names[s['forward_index']]}" for s in mech.steps]
-             + [f"Ea_{mech.constant_names[s['forward_index']]}" for s in mech.steps]
-             + [f"dH_{a}" for a in mech.adsorbates]
-             + [f"dS_{a}" for a in mech.adsorbates]
-             + ["log10_scale"])
     n_steps = len(mech.steps)
-    lower = np.concatenate([
-        np.full(n_steps, DEFAULT_BOUNDS["log10A"][0]),
-        np.full(n_steps, DEFAULT_BOUNDS["Ea_kJ"][0]),
-        np.full(n_ads, DEFAULT_BOUNDS["dH_kJ"][0]),
-        np.full(n_ads, DEFAULT_BOUNDS["dS_J"][0]),
-        [LOG10_SCALE_BOUNDS[0]]])
-    upper = np.concatenate([
-        np.full(n_steps, DEFAULT_BOUNDS["log10A"][1]),
-        np.full(n_steps, DEFAULT_BOUNDS["Ea_kJ"][1]),
-        np.full(n_ads, DEFAULT_BOUNDS["dH_kJ"][1]),
-        np.full(n_ads, DEFAULT_BOUNDS["dS_J"][1]),
-        [LOG10_SCALE_BOUNDS[1]]])
+    forwards = [mech.constant_names[s["forward_index"]] for s in mech.steps]
+
+    # Which anchor each forward step gets, under the TST parameterisation. The
+    # test is whether the FORWARD side consumes a gas molecule: adsorption is
+    # collision-limited, everything else -- including DESORPTION, whose product
+    # is a gas -- is a surface process at kT/h. Reading it off `gas_reactant` is
+    # the same rule the mole-fraction/partial-pressure conversion already uses.
+    anchor_species = tuple(step["gas_reactant"] for step in mech.steps)
+
+    if parameterisation == "tst-detailed-balance":
+        names = ([f"dSact_{n}" for n in forwards]
+                 + [f"dHact_{n}" for n in forwards]
+                 + [f"dH_{a}" for a in mech.adsorbates]
+                 + [f"dS_{a}" for a in mech.adsorbates]
+                 + ["log10_scale"])
+        ds_lower = np.array([
+            ACTIVATION_BOUNDS["dS_act_J_adsorption" if s is not None
+                              else "dS_act_J_surface"][0]
+            for s in anchor_species])
+        ds_upper = np.array([
+            ACTIVATION_BOUNDS["dS_act_J_adsorption" if s is not None
+                              else "dS_act_J_surface"][1]
+            for s in anchor_species])
+        lower = np.concatenate([
+            ds_lower, np.full(n_steps, ACTIVATION_BOUNDS["dH_act_kJ"][0]),
+            np.full(n_ads, DEFAULT_BOUNDS["dH_kJ"][0]),
+            np.full(n_ads, DEFAULT_BOUNDS["dS_J"][0]),
+            [LOG10_SCALE_BOUNDS[0]]])
+        upper = np.concatenate([
+            ds_upper, np.full(n_steps, ACTIVATION_BOUNDS["dH_act_kJ"][1]),
+            np.full(n_ads, DEFAULT_BOUNDS["dH_kJ"][1]),
+            np.full(n_ads, DEFAULT_BOUNDS["dS_J"][1]),
+            [LOG10_SCALE_BOUNDS[1]]])
+        prefactor = np.zeros((len(runs), n_steps))
+        for r, run in enumerate(runs):
+            for s, species in enumerate(anchor_species):
+                prefactor[r, s] = (
+                    thermo.eyring_prefactor_log10(run.temperature_K)
+                    if species is None else
+                    thermo.collision_prefactor_log10(
+                        species, run.temperature_K, pressure_Pa=pressure_Pa,
+                        site_area_m2=site_area_m2))
+    else:
+        names = ([f"log10A_{n}" for n in forwards]
+                 + [f"Ea_{n}" for n in forwards]
+                 + [f"dH_{a}" for a in mech.adsorbates]
+                 + [f"dS_{a}" for a in mech.adsorbates]
+                 + ["log10_scale"])
+        lower = np.concatenate([
+            np.full(n_steps, DEFAULT_BOUNDS["log10A"][0]),
+            np.full(n_steps, DEFAULT_BOUNDS["Ea_kJ"][0]),
+            np.full(n_ads, DEFAULT_BOUNDS["dH_kJ"][0]),
+            np.full(n_ads, DEFAULT_BOUNDS["dS_J"][0]),
+            [LOG10_SCALE_BOUNDS[0]]])
+        upper = np.concatenate([
+            np.full(n_steps, DEFAULT_BOUNDS["log10A"][1]),
+            np.full(n_steps, DEFAULT_BOUNDS["Ea_kJ"][1]),
+            np.full(n_ads, DEFAULT_BOUNDS["dH_kJ"][1]),
+            np.full(n_ads, DEFAULT_BOUNDS["dS_J"][1]),
+            [LOG10_SCALE_BOUNDS[1]]])
+        prefactor = None
+        anchor_species = ()
 
     return JointThermoModel(
         mech=mech, runs=tuple(runs), gas_parents=dict(gas_parents),
@@ -294,6 +449,11 @@ def build(mech, runs, gas_parents) -> JointThermoModel:
         delta_nu=np.asarray(delta_nu),
         fwd_slot=np.asarray([s["forward_index"] for s in mech.steps]),
         rev_slot=np.asarray([s["reverse_index"] for s in mech.steps]),
+        parameterisation=parameterisation,
+        prefactor_log10=prefactor,
+        anchor_species=anchor_species,
+        anchor_pressure_Pa=float(pressure_Pa),
+        anchor_site_area_m2=float(site_area_m2),
     )
 
 
@@ -371,6 +531,117 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     # Interior by a SMALL margin -- enough to be off a corner where the scaled
     # gradient vanishes, small enough not to move the anchor. An earlier margin
     # of five units silently shifted the fastest forward constants by decades.
+    margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
+    return np.clip(theta, model.lower + margin, model.upper - margin)
+
+
+def natural_scales(model, temperature_K: float) -> np.ndarray:
+    """Per-parameter step that moves a rate constant by ONE DECADE.
+
+    The joint parameter vector is not in one unit -- decades, kJ/mol and
+    J/mol/K sit side by side -- and three tools downstream assume it is:
+
+    * `estimability.rank_parameters` compares column norms, and its own
+      docstring names this case as the one needing `scales`;
+    * `derivcheck.audit_jacobian` probes with an ABSOLUTE finite-difference step
+      documented as being in the parameter's own log10 units, so 0.01 applied to
+      an entropy in J/mol/K is a 5e-4-decade nudge, far below the integrator's
+      noise -- measured, that made every column of a joint fit "unverifiable"
+      and suppressed every interval;
+    * `derivcheck.determined_directions` takes an SVD across the parameters and
+      labels the result in decades, which is meaningless if they are not
+      commensurate.
+
+    Scaling by this vector makes them commensurate on a physical basis rather
+    than an arbitrary one: one unit of scaled parameter is one decade of rate
+    constant at `temperature_K`, for every parameter. Prior widths would also
+    work but are a convention; this is a measurement.
+    """
+    ia, ie, ih, is_, iscale = model.slices()
+    r_ln10 = model.mech.gas_constant * LN10           # J/mol/K per decade
+    rt_ln10_kJ = r_ln10 * temperature_K / 1000.0      # kJ/mol per decade
+    scales = np.ones(model.n_params)
+    if model.parameterisation == "tst-detailed-balance":
+        scales[ia] = r_ln10          # dS# (J/mol/K)
+    else:
+        scales[ia] = 1.0             # log10A (decades)
+    scales[ie] = rt_ln10_kJ          # Ea or dH# (kJ/mol)
+    scales[ih] = rt_ln10_kJ          # dH_ads (kJ/mol)
+    scales[is_] = r_ln10             # dS_ads (J/mol/K)
+    scales[iscale] = 1.0             # log10_scale (decades)
+    return scales
+
+
+def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
+                   barrier_fraction: float = 0.5,
+                   log10_scale: float = -3.5) -> np.ndarray:
+    """`warm_start` for the TST parameterisation, matching the same anchor.
+
+    The adsorbate ladder is reused verbatim from `warm_start` (via an Arrhenius
+    twin of this model) so the two starts cannot drift apart; only the forward
+    block is computed here.
+
+    **The barrier cannot be one number for every step, and that is physics
+    rather than convenience.** With ``dS# <= 0`` and ``dH# >= 0`` the rate is
+    capped at its anchor, so matching a fitted constant leaves each step a HEAD
+    ROOM of ``(log10 A_anchor - log10 k) * R T ln10`` for its barrier -- and on
+    this campaign that spans 3 kJ/mol for CO adsorption (which the fit puts a
+    third of a decade below the collision limit) to 80 kJ/mol for the surface
+    reaction. A single global barrier would be capped by the tightest step and
+    hand every other step a barrier of nearly zero. So each step takes
+    `barrier_fraction` of its own head room, and the entropy takes the rest:
+
+        dH#_s  = fraction * head_room_s
+        dS#_s  = (log10 k_s - A_s + dH#_s/(R T ln10)) * R ln10   <= 0
+
+    A step whose fitted constant EXCEEDS its anchor has negative head room --
+    the data wants it faster than transition-state theory allows -- and that is
+    raised rather than clipped, because it is exactly the finding the
+    parameterisation exists to surface.
+    """
+    if model.parameterisation != "tst-detailed-balance":
+        raise ValueError(
+            f"this model is parameterised {model.parameterisation!r}; use "
+            f"warm_start for it")
+    ia, ie, ih, is_, iscale = model.slices()
+    mech = model.mech
+    rt_ln10 = mech.gas_constant * temperature_K * LN10
+    r_ln10 = mech.gas_constant * LN10
+
+    twin = build(mech, model.runs, model.gas_parents,
+                 parameterisation="arrhenius-detailed-balance")
+    borrowed = warm_start(twin, fitted_log10k, temperature_K,
+                          log10_scale=log10_scale)
+
+    index = int(np.argmin([abs(r.temperature_K - temperature_K)
+                           for r in model.runs]))
+    anchors = np.asarray(model.prefactor_log10)[index]
+    forwards = [mech.constant_names[s["forward_index"]] for s in mech.steps]
+    missing = [n for n in forwards if n not in fitted_log10k]
+    if missing:
+        raise KeyError(f"the anchor carries no {missing}")
+
+    theta = np.zeros(model.n_params)
+    theta[ih] = borrowed[ih]
+    theta[is_] = borrowed[is_]
+    theta[iscale] = log10_scale
+
+    head_room = np.array([(anchors[s] - float(fitted_log10k[n])) * rt_ln10 / 1000.0
+                          for s, n in enumerate(forwards)])
+    over = {n: float(head_room[s]) for s, n in enumerate(forwards)
+            if head_room[s] < 0.0}
+    if over:
+        raise ValueError(
+            f"these steps are fitted FASTER than their transition-state anchor, "
+            f"so no non-negative barrier with dS# <= 0 reproduces them: {over} "
+            f"(kJ/mol of head room). That is a finding about the mechanism, not "
+            f"a start to be clipped into range.")
+    barrier = float(barrier_fraction) * head_room
+    theta[ie] = barrier
+    theta[ia] = np.array(
+        [(float(fitted_log10k[n]) - anchors[s] + barrier[s] * 1000.0 / rt_ln10)
+         * r_ln10 for s, n in enumerate(forwards)])
+
     margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
     return np.clip(theta, model.lower + margin, model.upper - margin)
 

@@ -672,7 +672,7 @@ def fit_campaign_axial(mech, reactor, prepared_runs, *, mode="co-and-co2",
 
 def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
                     n_multistart=2, max_nfev=300, seed_label="joint-axial",
-                    log=lambda s: None):
+                    pins=None, log=lambda s: None):
     """`campaign.fit_joint`'s shape with the axial forward model.
 
     `model` is a `campaign.JointThermoModel` built by `campaign.build_from_spec`
@@ -689,12 +689,37 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
     names = FIT_CHANNELS[mode]
     observed = [_observations(p, names, "ignore") for p in prepared_runs]
     *_, iscale = model.slices()
-    free = [i for i in range(model.n_params) if i != iscale]
+
+    # Holds, by joint-parameter NAME (log10A_*, Ea_*, dH_*, dS_*). Same
+    # discipline as the per-temperature path: a held parameter is REMOVED from
+    # the optimisation vector, not boxed in, so its column never enters the
+    # factorisation. With pins=None the free set is what it always was.
+    order = {str(n): i for i, n in enumerate(model.names)}
+    held_at = {}
+    for key, value in dict(pins or {}).items():
+        if key not in order:
+            raise KeyError(f"{key!r} is not a parameter of this joint model; "
+                           f"it carries {list(model.names)}")
+        if order[key] == iscale:
+            raise KeyError(f"{key!r} is pinned by construction here -- the bed "
+                           f"supplies the coupling, so the residual never "
+                           f"reads it")
+        held_at[order[key]] = float(value)
+    free = [i for i in range(model.n_params)
+            if i != iscale and i not in held_at]
+    if not free:
+        raise ValueError("every joint parameter is pinned; nothing to fit")
     free_idx = jnp.asarray(free)
     n_free = len(free)
+    # Zeros everywhere but the holds, so an unpinned fit is bit-identical to
+    # what this function did before pins existed.
+    base = np.zeros(model.n_params)
+    for i, v in held_at.items():
+        base[i] = v
+    base_arr = jnp.asarray(base)
 
     def unpack(theta_free):
-        return jnp.zeros(model.n_params).at[free_idx].set(theta_free)
+        return base_arr.at[free_idx].set(theta_free)
 
     stamp_arrays = [{n: jnp.asarray(obs[n][0]) for n in names} for obs in observed]
     value_arrays = [{n: jnp.asarray(obs[n][1]) for n in names} for obs in observed]
@@ -775,6 +800,8 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
             cov_free[index, index] = np.inf
 
     theta = np.zeros(model.n_params)
+    for i, v in held_at.items():
+        theta[i] = v
     theta[free] = best.x
     covariance = np.zeros((model.n_params, model.n_params))
     covariance[np.ix_(free, free)] = cov_free
