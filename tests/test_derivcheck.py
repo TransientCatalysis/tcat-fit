@@ -200,11 +200,17 @@ def test_a_certified_tangent_survives_a_wobbling_secant():
 
 
 def test_a_blown_up_column_does_not_make_ordinary_columns_look_absent():
-    """Measured 2026-08-31: seven runaway columns near 1e11 pushed two ordinary
+    """Measured 2026-08-31: eight runaway columns near 1e11 pushed two ordinary
     columns (norms 0.02 and 2.8) below 1e-12 of the reference, which classed
     them ABSENT -- and `live = ~absent` then exempted them from the audit
     altogether, so they reached the covariance unchecked and minted half-widths
-    of 6922 and 6.2e4."""
+    of 6922 and 6.2e4.
+
+    The reference is the RESIDUAL's norm, which is why this works when the
+    runaways are a MAJORITY of the columns -- as they were on the real fit (8 of
+    13). A first version compared each column to the column-norm median, which
+    a majority moves.
+    """
     x = np.array([0.0, 0.0, 0.0])
 
     def with_a_cliff(v):
@@ -222,3 +228,29 @@ def test_a_blown_up_column_does_not_make_ordinary_columns_look_absent():
     # And having stayed live, they were actually audited.
     live = set(range(3)) - set(audit.absent_columns)
     assert {0, 1} <= live
+
+
+def test_the_runaway_reference_survives_a_majority_of_blown_up_columns():
+    """The real fit had 8 of 13 columns near 1e11, so any reference computed
+    FROM the columns -- max, median, any quantile below the majority -- is
+    itself inflated and flags nothing. The residual's norm is the one scale in
+    the problem a blown-up derivative cannot move."""
+    x = np.zeros(9)
+    huge = np.full(9, 2e9)
+    huge[:3] = [1.0, 0.02, 2.8]          # the ordinary minority
+
+    def blowing_up(v):
+        v = np.asarray(v, dtype=float)
+        return np.concatenate([huge * v, [0.5]])   # residual norm ~0.5
+
+    j_ad = np.zeros((10, 9))
+    j_ad[:9, :] = np.diag(huge)
+    audit = dc.audit_jacobian(blowing_up, x, j_ad)
+
+    for i, norm in enumerate(huge[:3]):
+        assert i not in audit.absent_columns, (
+            f"column {i} (norm {norm}) must stay live: it is small only "
+            f"relative to columns that blew up")
+    assert set(range(3, 9)) <= set(
+        i for i in range(9)
+        if np.linalg.norm(audit.jacobian[:, i]) > dc.RUNAWAY_RESIDUAL_FACTOR)

@@ -55,11 +55,21 @@ DIVERGENCE_FACTOR = 2.0
 #: carries no measurable signal; rank, not the audit, is what speaks to it.
 ABSENT_COLUMN_FRACTION = 1e-12
 
-#: How far above the column-norm median a column must sit to be disqualified as
-#: the REFERENCE for the absent test. Sensitivities across a stiff mechanism
-#: genuinely span several decades, so this is deliberately far out: it is
-#: catching trajectories that blew up under the probe, not stiff parameters.
-RUNAWAY_COLUMN_FACTOR = 1e6
+#: How many times the RESIDUAL's own norm a column may reach before it is
+#: disqualified as the reference for the absent test. A column is d(residual)/
+#: d(parameter) over a step of one natural unit, so on any sensibly scaled
+#: problem it is the same order as the residual it differentiates; a thousand
+#: times larger is a trajectory that blew up under the probe, not a stiff
+#: parameter.
+#:
+#: The residual is the reference because it is the only scale in the problem
+#: that cannot be captured. An earlier version compared each column to the
+#: column-norm MEDIAN, on the reasoning that no minority of blown-up columns
+#: can move a median -- true, and useless here, because on the joint pulse fit
+#: the runaways were a MAJORITY (8 of 13), so the median was itself ~1e11 and
+#: nothing was flagged. Sensitivities span decades legitimately; residual norms
+#: do not.
+RUNAWAY_RESIDUAL_FACTOR = 1e3
 
 #: The artifact-column thresholds shared by every covariance in this package.
 COLUMN_SCALE_LIMIT = 1e100
@@ -149,6 +159,12 @@ class DerivativeAudit:
 
 
 def _fd_jacobian(residual, x, h):
+    """Central differences at `x`, and the residual there.
+
+    `r0` is returned because the runaway test needs the RESIDUAL's scale
+    and this function has already paid for it -- the alternative is another
+    solve, on a path that is already the expensive part of a mint.
+    """
     x = np.asarray(x, dtype=float)
     r0 = np.asarray(residual(x))
     J = np.zeros((len(r0), len(x)))
@@ -156,7 +172,7 @@ def _fd_jacobian(residual, x, h):
         e = np.zeros(len(x)); e[j] = 1.0
         J[:, j] = (np.asarray(residual(x + h * e))
                    - np.asarray(residual(x - h * e))) / (2 * h)
-    return J
+    return J, r0
 
 
 def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
@@ -177,27 +193,23 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
     """
     j_ad = np.asarray(j_ad, dtype=float)
     h_fine, h_coarse = sorted(steps)
-    fd_fine = _fd_jacobian(residual, x_hat, h_fine)
-    fd_coarse = _fd_jacobian(residual, x_hat, h_coarse)
+    fd_fine, r0_fine = _fd_jacobian(residual, x_hat, h_fine)
+    fd_coarse, _r0_coarse = _fd_jacobian(residual, x_hat, h_coarse)
 
     norm_fine = np.linalg.norm(fd_fine, axis=0)
     norm_ad = np.linalg.norm(j_ad, axis=0)
 
     # "Absent" is relative to the biggest column, so the reference must not be
-    # a RUNAWAY one. Measured 2026-08-31 on the joint pulse fit: seven columns
+    # a RUNAWAY one. Measured 2026-08-31 on the joint pulse fit: eight columns
     # came back near 1e11 (a hundredth of a decade in an adsorption enthalpy
     # sends the trajectory off), and against that reference two perfectly
     # ordinary columns of norm 0.02 and 2.8 fell below 1e-12 of it and were
     # classed absent -- which EXEMPTED them from the audit entirely, since
     # `live = ~absent`, and let them through to mint 95% half-widths of 6922
     # and 6.2e4. A silent hole in the audit is worse than a wrong number.
-    # The test cannot be circular, so the runaway flag is computed against the
-    # column-norm MEDIAN, which no minority of blown-up columns can move.
     per_column = np.maximum(norm_fine, norm_ad)
-    positive = per_column[per_column > 0]
-    typical = float(np.median(positive)) if positive.size else 0.0
-    runaway = (per_column > RUNAWAY_COLUMN_FACTOR * typical) if typical > 0 \
-        else np.zeros(len(per_column), dtype=bool)
+    residual_norm = float(np.linalg.norm(r0_fine))
+    runaway = per_column > RUNAWAY_RESIDUAL_FACTOR * max(residual_norm, 1e-300)
     reference = per_column[~runaway]
     biggest = max(float(reference.max(initial=0.0)),
                   float(per_column.max(initial=0.0)) if runaway.all() else 0.0,
