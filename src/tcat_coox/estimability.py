@@ -109,6 +109,11 @@ REFIT_FAILURES = (ValueError, FloatingPointError, RuntimeError,
 
 #: An extra-sum-of-squares ratio below this is no cost at all. Every subset
 #: scoring below it means the bias term is identically zero -- see
+#: Relative change in the objective below which a sweep row counts as a STALL
+#: rather than as an improvement. Loose enough to catch an optimiser returning
+#: its own start, tight enough that a real fourth-decimal improvement survives.
+STALL_TOLERANCE = 1e-9
+
 #: `SelectionResult.degenerate_nominals`.
 DEGENERATE_RATIO = 1e-8
 
@@ -176,6 +181,22 @@ class SelectionResult:
     #: than raised because the same signature, on a well-posed problem, means
     #: no parameter matters; the caller knows which it is looking at.
     degenerate_nominals: bool = False
+    #: The smallest k from which the objective stops moving AND never moves
+    #: again, or None. `search_regressed` catches a sweep whose objective goes
+    #: UP; this catches one that goes exactly FLAT, which is the same defect
+    #: wearing a plausible face -- freeing a parameter cannot raise the
+    #: objective, so a stall reads as "this parameter carries no information"
+    #: when it may equally mean "the search could not use it". Measured
+    #: 2026-08-31 on the TST bed sweep: eight consecutive additions returned
+    #: rss 1.43612 to six figures while the fitter's own derivative audit
+    #: reported `none` at every one of them, so the flat rows were a stalled
+    #: optimiser on unusable tangents, not a statement about the data.
+    stalled_from: int = None
+
+    @property
+    def stalled_rows(self) -> int:
+        return (0 if self.stalled_from is None
+                else sum(1 for r in self.rows if r["k"] >= self.stalled_from))
 
     def as_dict(self) -> dict:
         return {
@@ -194,6 +215,9 @@ class SelectionResult:
             "conditional_statement": self.conditional_statement,
             "failed": [dict(f) for f in self.failed],
             "degenerate_nominals": bool(self.degenerate_nominals),
+            "stalled_from": (None if self.stalled_from is None
+                             else int(self.stalled_from)),
+            "stalled_rows": int(self.stalled_rows),
         }
 
 
@@ -401,9 +425,22 @@ def select_subset(fit_k, ranking: RankResult, *, rss_full=None, n=None,
             log(f"k={k} ({ranked[k - 1]}): rss {rss:.6g} EXCEEDS the k={k - 1} "
                 f"value {sweep[-1]['rss']:.6g}; the larger search did not "
                 f"converge, and its row is evidence about the optimiser")
+        # Exactly flat is the other half of the same defect. Freeing a parameter
+        # cannot RAISE the objective, so a stall is indistinguishable from "no
+        # information here" by the objective alone -- and the criterion happily
+        # reads it as the latter. Flagged per row; the run of them is what
+        # `stalled_from` reports.
+        stalled = bool(sweep and abs(rss - sweep[-1]["rss"])
+                       <= STALL_TOLERANCE * max(abs(rss), 1e-300))
+        if stalled:
+            log(f"k={k} ({ranked[k - 1]}): rss unchanged from k={k - 1}; "
+                f"freeing it bought nothing, which is either no information or "
+                f"a search that could not move -- check the fit's derivative "
+                f"verdict before reading it as the first")
         sweep.append({"k": k, "added": ranked[k - 1], "estimated": list(subset),
                       "rss": float(rss), "n_points": float(n_pts),
-                      "cached": bool(cached), "search_regressed": regressed})
+                      "cached": bool(cached), "search_regressed": regressed,
+                      "search_stalled": stalled})
         log(f"k={k} ({ranked[k - 1]}): rss {rss:.6g}"
             + (" [cached]" if cached else ""))
     if not sweep:
@@ -458,6 +495,21 @@ def select_subset(fit_k, ranking: RankResult, *, rss_full=None, n=None,
             "no parameter matters, or the nominals came from the full fit and "
             "the bias term is identically zero")
 
+    # The tail stall: the smallest k from which the objective never moves again.
+    # Read from the end so an isolated flat row mid-sweep -- which happens on a
+    # genuinely uninformative parameter -- is not mistaken for a stalled search.
+    stalled_from = None
+    for row in reversed(sweep):
+        if row.get("search_stalled"):
+            stalled_from = int(row["k"])
+        else:
+            break
+    if stalled_from is not None:
+        log(f"the objective stops moving at k={stalled_from} and never moves "
+            f"again ({sum(1 for r in sweep if r['k'] >= stalled_from)} rows). "
+            f"Every r_C above it is zero by construction, so the criterion's "
+            f"choice there is a statement about the search, not the data.")
+
     candidates = [r for r in rows if r["in_argmin"]]
     if not candidates:                       # only the truncated row survived
         candidates = rows
@@ -489,4 +541,5 @@ def select_subset(fit_k, ranking: RankResult, *, rss_full=None, n=None,
         reference_moved=float(moved), n=n_obs,
         n_eff_used=None if n_eff is None else float(n_eff),
         conditional_statement=statement, failed=failed,
-        degenerate_nominals=bool(degenerate))
+        degenerate_nominals=bool(degenerate),
+        stalled_from=stalled_from)

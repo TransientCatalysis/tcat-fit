@@ -323,3 +323,64 @@ def test_an_empty_ranking_is_a_named_error():
                            unrankable=["a"])
     with pytest.raises(ValueError, match="ranking has no ranked parameters"):
         est.select_subset(lambda names_: (1.0, 10), empty)
+
+
+def test_a_sweep_that_stops_moving_is_flagged_rather_than_believed():
+    """Freeing a parameter cannot RAISE the objective, so `search_regressed`
+    only catches half the defect. A run of exactly-FLAT rows makes every r_C
+    above it zero by construction, and the criterion then prefers the largest
+    such k for a reason that has nothing to do with the data.
+
+    Measured 2026-08-31 on the TST bed sweep: eight consecutive additions
+    returned rss 1.43612 to six figures while the fitter's own derivative audit
+    reported `none` at each one -- a stalled search on unusable tangents, which
+    the objective alone cannot tell apart from "no information here".
+    """
+    names = [f"p{i}" for i in range(8)]
+    jac = np.zeros((80, 8))
+    rng = np.random.default_rng(11)
+    for j in range(8):
+        jac[:, j] = rng.normal(size=80) * (10.0 ** -j)
+    ranking = est.rank_parameters(jac, names)
+
+    # Improves to k=3, then stops dead -- the shape of a stalled optimiser.
+    plateau = 1.43612
+
+    def fit_k(estimated):
+        k = len(estimated)
+        return (max(plateau, 3.0 - 0.5 * k), 80)
+
+    chosen = est.select_subset(fit_k, ranking, rss_full=plateau, n=80, n_eff=80,
+                              nominal_values={n: 0.0 for n in names},
+                              cache={})
+    assert chosen.stalled_from is not None, "the flat tail must be detected"
+    # k=4 is the last that MOVED (3.0 - 0.5*4 = 1.0, floored at the
+    # plateau), so k=5 is the first row whose objective matches its
+    # predecessor -- that is where the stall run begins.
+    assert chosen.stalled_from == 5, chosen.stalled_from
+    assert chosen.stalled_rows == 4
+    assert all(r["search_stalled"] for r in chosen.rows
+               if r["k"] >= chosen.stalled_from)
+    assert not any(r["search_stalled"] for r in chosen.rows
+                   if r["k"] < chosen.stalled_from)
+
+
+def test_a_single_flat_row_mid_sweep_is_not_a_stalled_search():
+    """One uninformative parameter in the middle of a working sweep is an
+    ordinary result, not an optimiser failure. `stalled_from` is read from the
+    END for exactly this reason."""
+    names = [f"p{i}" for i in range(6)]
+    rng = np.random.default_rng(5)
+    jac = np.column_stack([rng.normal(size=60) * (10.0 ** -j) for j in range(6)])
+    ranking = est.rank_parameters(jac, names)
+
+    steps = {1: 3.0, 2: 2.0, 3: 2.0, 4: 1.5, 5: 1.2, 6: 1.0}
+
+    def fit_k(estimated):
+        return (steps[len(estimated)], 60)
+
+    chosen = est.select_subset(fit_k, ranking, rss_full=1.0, n=60, n_eff=60,
+                              nominal_values={n: 0.0 for n in names}, cache={})
+    assert chosen.stalled_from is None, \
+        "a sweep still moving at the top is not stalled"
+    assert sum(1 for r in chosen.rows if r["search_stalled"]) == 1
