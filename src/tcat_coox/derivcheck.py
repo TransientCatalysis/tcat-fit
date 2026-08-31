@@ -55,6 +55,12 @@ DIVERGENCE_FACTOR = 2.0
 #: carries no measurable signal; rank, not the audit, is what speaks to it.
 ABSENT_COLUMN_FRACTION = 1e-12
 
+#: How far above the column-norm median a column must sit to be disqualified as
+#: the REFERENCE for the absent test. Sensitivities across a stiff mechanism
+#: genuinely span several decades, so this is deliberately far out: it is
+#: catching trajectories that blew up under the probe, not stiff parameters.
+RUNAWAY_COLUMN_FACTOR = 1e6
+
 #: The artifact-column thresholds shared by every covariance in this package.
 COLUMN_SCALE_LIMIT = 1e100
 
@@ -90,7 +96,36 @@ class DerivativeAudit:
     unverifiable_columns: list[int] = field(default_factory=list)
     disagreeing_columns: list[int] = field(default_factory=list)
     absent_columns: list[int] = field(default_factory=list)
+    #: Columns whose OWN finite differences move between the two steps by more
+    #: than `AGREE_TOL`. Diagnostic when the AD Jacobian is the one in use;
+    #: disqualifying when the FD Jacobian is (see `unusable_columns`).
+    unstable_columns: list[int] = field(default_factory=list)
     steps: tuple[float, float] = AUDIT_STEPS
+
+    @property
+    def unusable_columns(self) -> list[int]:
+        """Columns no covariance may be built on, given the verdict.
+
+        The audit's job is to judge the AD tangent, and for that FD's own
+        step-to-step movement is only a curvature diagnostic -- a certified AD
+        column stays good next to a wobbling secant. But on `fd-fallback` the
+        returned Jacobian IS the fine-step FD one, and then that wobble is
+        evidence about the numbers being used: a column that moves by 1e10
+        between two steps has no value at either.
+
+        Measured 2026-08-31, the joint one-pulse fit at 13 free parameters:
+        seven columns came back with scaled norms near 1e11 -- a hundredth of a
+        decade in an adsorption enthalpy sends the trajectory off -- and their
+        `fd_step_instability` was 2.4e10. Passed through unchecked they minted
+        95% half-widths of 1e-8 to 1e-12 decades, which read as the tightest
+        numbers in the report and were the least real. Absent columns are NOT
+        included: a genuinely zero column is null, and the covariance's own
+        rank test already reports its parameter unbounded.
+        """
+        bad = set(int(i) for i in self.unverifiable_columns)
+        if self.verdict == "fd-fallback":
+            bad |= set(int(i) for i in self.unstable_columns)
+        return sorted(bad)
 
     def as_dict(self) -> dict:
         return {
@@ -101,6 +136,8 @@ class DerivativeAudit:
             "unverifiable_columns": [int(i) for i in self.unverifiable_columns],
             "disagreeing_columns": [int(i) for i in self.disagreeing_columns],
             "absent_columns": [int(i) for i in self.absent_columns],
+            "unstable_columns": [int(i) for i in self.unstable_columns],
+            "unusable_columns": list(self.unusable_columns),
             "steps": [float(h) for h in self.steps],
         }
 
@@ -145,15 +182,35 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
 
     norm_fine = np.linalg.norm(fd_fine, axis=0)
     norm_ad = np.linalg.norm(j_ad, axis=0)
-    biggest = max(float(norm_fine.max(initial=0.0)),
-                  float(norm_ad.max(initial=0.0)), 1e-300)
+
+    # "Absent" is relative to the biggest column, so the reference must not be
+    # a RUNAWAY one. Measured 2026-08-31 on the joint pulse fit: seven columns
+    # came back near 1e11 (a hundredth of a decade in an adsorption enthalpy
+    # sends the trajectory off), and against that reference two perfectly
+    # ordinary columns of norm 0.02 and 2.8 fell below 1e-12 of it and were
+    # classed absent -- which EXEMPTED them from the audit entirely, since
+    # `live = ~absent`, and let them through to mint 95% half-widths of 6922
+    # and 6.2e4. A silent hole in the audit is worse than a wrong number.
+    # The test cannot be circular, so the runaway flag is computed against the
+    # column-norm MEDIAN, which no minority of blown-up columns can move.
+    per_column = np.maximum(norm_fine, norm_ad)
+    positive = per_column[per_column > 0]
+    typical = float(np.median(positive)) if positive.size else 0.0
+    runaway = (per_column > RUNAWAY_COLUMN_FACTOR * typical) if typical > 0 \
+        else np.zeros(len(per_column), dtype=bool)
+    reference = per_column[~runaway]
+    biggest = max(float(reference.max(initial=0.0)),
+                  float(per_column.max(initial=0.0)) if runaway.all() else 0.0,
+                  1e-300)
     scale = np.maximum(np.maximum(norm_fine, norm_ad),
                        biggest * ABSENT_COLUMN_FRACTION)
 
     gap_fine = np.linalg.norm(j_ad - fd_fine, axis=0) / scale
     gap_coarse = np.linalg.norm(j_ad - fd_coarse, axis=0) / scale
-    # Reported as a diagnostic only. It is the curvature of the objective over
-    # the step, not evidence about the tangent, and it gates nothing.
+    # Not evidence about the TANGENT -- two secants over different intervals of
+    # a curved function differ by the curvature -- so this never condemns a
+    # certified AD column. It is evidence about the SECANTS, which matters only
+    # when they are the numbers in use: see `unusable_columns`.
     instability = (np.linalg.norm(fd_fine - fd_coarse, axis=0) / scale)
 
     absent = np.maximum(norm_fine, norm_ad) <= biggest * ABSENT_COLUMN_FRACTION
@@ -166,11 +223,14 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
     unverifiable = diverging & live & ~agrees
     disagreeing = live & ~certified & ~unverifiable
 
+    unstable = live & (instability > agree_tol)
+
     max_error = float(gap_fine[live].max()) if live.any() else 0.0
     max_instability = float(instability[live].max()) if live.any() else 0.0
     columns = dict(unverifiable_columns=[int(i) for i in np.where(unverifiable)[0]],
                    disagreeing_columns=[int(i) for i in np.where(disagreeing)[0]],
                    absent_columns=[int(i) for i in np.where(absent)[0]],
+                   unstable_columns=[int(i) for i in np.where(unstable)[0]],
                    steps=(h_fine, h_coarse))
 
     if live.any() and unverifiable.sum() == live.sum():

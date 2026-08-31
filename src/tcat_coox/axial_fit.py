@@ -491,11 +491,12 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     # and an xtol stop at a shrunken radius is a stall, not a minimum -- the
     # measured cost of skipping this was a base fit sitting 5-18% above points
     # a pinned re-optimisation found a fraction of a decade away (2026-08-29).
-    polish = optimize.least_squares(
-        residual_np, np.asarray(best.x, dtype=float), jac=jac_np,
-        bounds=(free_bounds[:, 0], free_bounds[:, 1]), x_scale="jac",
-        max_nfev=max(max_nfev // 2, 50))
-    if np.isfinite(polish.cost) and polish.cost <= best.cost:
+    declines = []
+    polish = _fit.restart_at_winner(
+        residual_np, best.x, jac_np,
+        (free_bounds[:, 0], free_bounds[:, 1]),
+        max(max_nfev // 2, 50), log=declines.append)
+    if polish is not None and polish.cost <= best.cost:
         best = polish
 
     # Laplace covariance from the weighted residual's Jacobian; the weights are
@@ -600,6 +601,7 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         message=(f"per-channel R2: "
                  + ", ".join(f"{n}={v:.4f}" for n, v in per_channel_r2.items())
                  + (f"; {len(failures)} start(s) failed" if failures else "")
+                 + ("; " + "; ".join(declines) if declines else "")
                  + f"; {len(starts)} start(s) tried"
                  + ((f"; curvature unusable for "
                      + ",".join(np.asarray(mech.constant_names)[artifact_columns]))
@@ -773,11 +775,10 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
     # Restart at the winner (trust-region re-expansion; measured 5-18% RSS
     # left on the table without it), then the audited covariance with the
     # shared artifact guard -- see derivcheck.py for the measured failures.
-    polish = optimize.least_squares(residual_np, np.asarray(best.x),
-                                    jac=jac_np, bounds=(lower, upper),
-                                    x_scale="jac",
-                                    max_nfev=max(max_nfev // 2, 50))
-    if np.isfinite(polish.cost) and polish.cost <= best.cost:
+    polish = _fit.restart_at_winner(residual_np, best.x, jac_np,
+                                    (lower, upper),
+                                    max(max_nfev // 2, 50), log=log)
+    if polish is not None and polish.cost <= best.cost:
         best = polish
 
     finite_columns = np.isfinite(np.asarray(best.jac)).all(axis=0)

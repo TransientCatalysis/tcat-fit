@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import derivcheck as _derivcheck
+from . import fit as _fit
 from . import integrate as _int
 from . import thermo, waveform
 from .fit import LOG10_SCALE_BOUNDS
@@ -784,12 +785,12 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     # Restart at the winner (trust-region re-expansion; the same measured
     # 5-18% under-convergence as the axial fitters), then the audited
     # covariance through the shared guard -- see derivcheck.py.
-    polish = optimize.least_squares(residual_np, np.asarray(best.x),
-                                    jac=jac_np,
-                                    bounds=(model.lower, model.upper),
-                                    x_scale="jac",
-                                    max_nfev=max(max_nfev // 2, 50))
-    if np.isfinite(polish.cost) and polish.cost <= best.cost:
+    declines = []
+    polish = _fit.restart_at_winner(residual_np, best.x, jac_np,
+                                    (model.lower, model.upper),
+                                    max(max_nfev // 2, 50),
+                                    log=declines.append)
+    if polish is not None and polish.cost <= best.cost:
         best = polish
 
     resid = best.fun
@@ -821,7 +822,8 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     return JointFitResult(
         theta=best.x, covariance=cov, names=model.names,
         per_run_r2=per_run_r2, rss=float(resid @ resid), n_points=n,
-        converged=bool(best.success), message=str(best.message),
+        converged=bool(best.success),
+        message="; ".join([str(best.message)] + declines),
         n_starts_tried=len(starts), start_costs=costs,
         jacobian_was_finite=jac_finite,
         jacobian_source=audit.jacobian_source,

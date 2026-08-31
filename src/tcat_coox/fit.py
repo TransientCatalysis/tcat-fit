@@ -97,6 +97,46 @@ IDENTIFIABLE_HALF_WIDTH_DECADES = 0.5
 #: The name the site-count scale factor answers to in a `pins` mapping.
 SCALE_PIN_NAME = "log10_scale"
 
+#: The failures a solve in this package is allowed to have. `least_squares`
+#: raises `ValueError` out of its own SVD when the Jacobian carries a non-finite
+#: entry, which is a property of the point it was handed, not a bug in the
+#: caller.
+SOLVE_FAILURES = (ValueError, FloatingPointError, np.linalg.LinAlgError)
+
+
+def restart_at_winner(residual, x, jac, bounds, max_nfev, log=None):
+    """Re-run `least_squares` from the winning multistart, or decline to.
+
+    Every multistart loop here already tolerates a start that blows up, because
+    a random start in a stiff box regularly does. The restart that follows was
+    NOT guarded, and it is handed the one point most likely to sit against a
+    cliff -- the best fit found. Measured 2026-08-31: the TST joint pulse fit
+    reached a winner whose AD Jacobian holds a non-finite column, and the
+    unguarded restart took the whole nine-minute run down inside scipy's SVD
+    with a `ValueError` that named nothing.
+
+    Declining costs the trust-region re-expansion (5-18% RSS, per the callers'
+    own notes) on the runs that hit it, and the winner is still returned. That
+    is strictly better than losing the fit, and the caller logs which happened
+    so it is never silent.
+
+    Returns the improved solution, or None if the restart failed or did not
+    improve on the point it started from.
+    """
+    try:
+        polish = optimize.least_squares(residual, np.asarray(x, dtype=float),
+                                        jac=jac, bounds=bounds,
+                                        x_scale="jac", max_nfev=max_nfev)
+    except SOLVE_FAILURES as exc:
+        if log is not None:
+            log(f"winner restart declined: {type(exc).__name__}: {exc}")
+        return None
+    if not np.isfinite(polish.cost):
+        if log is not None:
+            log("winner restart declined: non-finite cost")
+        return None
+    return polish
+
 
 def resolve_pins(mech, pins, *, scale_position=None):
     """Map a `pins` mapping onto parameter POSITIONS, refusing what cannot hold.

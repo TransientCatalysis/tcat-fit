@@ -154,3 +154,71 @@ def test_a_held_parameter_is_removed_from_the_parameter_space():
     # ... and leaving it in would have inflated them, which is the bug.
     _c3, contaminated, _u3 = dc.guarded_covariance(J, s2=1e-3)
     assert contaminated[:3].max() > 10 * reference.max()
+
+
+def test_a_wobbling_finite_difference_column_is_refused_when_fd_is_in_use():
+    """The measured 2026-08-31 failure: on `fd-fallback` the FD Jacobian is what
+    the covariance is built from, so a column whose own secants disagree between
+    the two steps carries no usable number -- and unchecked it mints the
+    TIGHTEST interval in the report."""
+    x = np.array([0.0, -0.2, 1.1])
+
+    def cliff(v):
+        # Column 1 is smooth at the coarse step and explodes at the fine one,
+        # which is what a stiff trajectory losing its Newton solve looks like.
+        out = _curved_residual(v)
+        return out + np.sign(v[1] + 0.2) * 1e6 * abs(v[1] + 0.2) ** 0.25
+
+    lying = _curved_jacobian(x)
+    lying[:, 2] *= 3.0                      # force the fd-fallback verdict
+    audit = dc.audit_jacobian(cliff, x, lying)
+    assert audit.verdict == "fd-fallback"
+    assert 1 in audit.unstable_columns
+    assert 1 in audit.unusable_columns, "an FD column in use must be refused"
+
+    # And the whole point: refusing it is what keeps the fabricated interval out.
+    s2 = 1e-3
+    _cov, kept, _u = dc.guarded_covariance(audit.jacobian, s2,
+                                           unusable_extra=audit.unusable_columns)
+    _cov2, passed, _u2 = dc.guarded_covariance(audit.jacobian, s2)
+    assert not np.isfinite(kept[1])
+    others = [passed[i] for i in (0, 2) if np.isfinite(passed[i])]
+    assert np.isfinite(passed[1]) and passed[1] < 1e-3 * min(others), \
+        ("unrefused, the exploding column reports the TIGHTEST error in the "
+         "table -- which is how it gets quoted")
+
+
+def test_a_certified_tangent_survives_a_wobbling_secant():
+    """The instability diagnostic must NOT condemn an AD column that agreed:
+    two secants over different intervals of a curved function differ by the
+    curvature, which is not evidence about the tangent between them."""
+    x = np.array([0.4, -0.7, 0.9])
+    audit = dc.audit_jacobian(_curved_residual, x, _curved_jacobian(x))
+    assert audit.verdict == "verified"
+    assert audit.unusable_columns == [], \
+        "a verified AD Jacobian is not disqualified by FD's own movement"
+
+
+def test_a_blown_up_column_does_not_make_ordinary_columns_look_absent():
+    """Measured 2026-08-31: seven runaway columns near 1e11 pushed two ordinary
+    columns (norms 0.02 and 2.8) below 1e-12 of the reference, which classed
+    them ABSENT -- and `live = ~absent` then exempted them from the audit
+    altogether, so they reached the covariance unchecked and minted half-widths
+    of 6922 and 6.2e4."""
+    x = np.array([0.0, 0.0, 0.0])
+
+    def with_a_cliff(v):
+        base = np.asarray([v[0] * 1.0, v[1] * 0.02, 0.0])
+        # Column 2's secant explodes: a blow-up under the probe, not a stiff
+        # parameter.
+        return base + np.asarray([0.0, 0.0, np.sign(v[2]) * 2e9 * abs(v[2])])
+
+    j_ad = np.array([[1.0, 0.0, 0.0], [0.0, 0.02, 0.0], [0.0, 0.0, 2e9]])
+    audit = dc.audit_jacobian(with_a_cliff, x, j_ad)
+    assert 0 not in audit.absent_columns, \
+        "a unit-sensitivity column is not absent"
+    assert 1 not in audit.absent_columns, \
+        "a 0.02-sensitivity column is small, not absent"
+    # And having stayed live, they were actually audited.
+    live = set(range(3)) - set(audit.absent_columns)
+    assert {0, 1} <= live
