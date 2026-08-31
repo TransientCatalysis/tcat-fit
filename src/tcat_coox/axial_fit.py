@@ -354,13 +354,31 @@ def _pp_closure_extend(mech, temperature_K: float, pressure_Pa: float):
 
 def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
                   censoring="ignore", x0=None, n_multistart=3, max_nfev=150,
-                  seed_label=None):
+                  seed_label=None, pins=None):
     """Fit one run's outlet channels. Mirrors `fit.fit_run`; no scale factor.
 
     Returns a `fit.FitResult` whose scale slot is PINNED at the bed-computed
     physical value log10(N_sites / n_dot_total) -- informational, zero variance,
     `scale_was_free=False` -- so every downstream consumer of the gradientless
     result shape keeps working without learning about reactors.
+
+    `pins` holds constants at stated log10 values, keyed by NAME (see
+    `fit.resolve_pins`; the positional trap this avoids is the same one
+    `free_vector_from_named` documents further down). A held constant is
+    REMOVED from the optimisation vector rather than boxed in by near-degenerate
+    bounds: an interval computed around a constrained optimum is not a
+    statement about data, and a near-null column left in the factorisation
+    drags the whole inverse with it (measured -- see derivcheck.py).
+
+    Holding is a fit-time decision, not a specification change. Which
+    parameters this experiment can support is the subject of
+    `estimability.select_subset`; the specification keeps its published
+    physical bounds either way, and the result records the held set by name so
+    the conditionality travels with the numbers.
+
+    Pins do NOT enter the multistart seed. The contract is determinism per
+    seed label, and the random starts are drawn in the free subspace, so two
+    fits with different held sets are different searches by construction.
     """
     import jax
     import jax.numpy as jnp
@@ -369,6 +387,11 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     from . import simultaneous as _sim
 
     if prepared.solver == _sim.SOLVER_NAME:
+        if pins:
+            raise NotImplementedError(
+                "the simultaneous transcription does not carry pins yet; the "
+                "held constants would have to leave the NLP's variable set, "
+                "not merely be fixed in it")
         return _sim.fit_run_simultaneous(
             mech, reactor, prepared, mode=mode, censoring=censoring, x0=x0,
             n_multistart=n_multistart, max_nfev=max_nfev,
@@ -379,6 +402,22 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     observed = _observations(prepared, names, censoring)
     n_k = mech.n_constants
     bounds = _fit.constant_bounds(mech)
+
+    held_at = _fit.resolve_pins(mech, pins)
+    if any(i < 0 or i >= n_k for i in held_at):
+        raise KeyError(f"pinned position outside 0..{n_k - 1}: {sorted(held_at)}")
+    free_positions = [i for i in range(n_k) if i not in held_at]
+    if not free_positions:
+        raise ValueError(
+            f"every constant of {mech.spec_id} is pinned; there is nothing to fit")
+    held_vector = jnp.asarray([held_at.get(i, 0.0) for i in range(n_k)])
+    free_slots = jnp.asarray(free_positions)
+    free_bounds = bounds[free_positions]
+    n_free = len(free_positions)
+
+    def pack(free):
+        """Free vector -> full constant vector, pins in their own slots."""
+        return held_vector.at[free_slots].set(jnp.asarray(free))
 
     extend = None
     if mech.derived_names:
@@ -391,14 +430,14 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     value_arrays = {name: jnp.asarray(obs[1]) for name, obs in observed.items()}
     times = jnp.asarray(prepared.times)
 
-    def predict(log10_free):
-        log10_full = extend(log10_free) if extend else log10_free
+    def predict(log10_constants):
+        log10_full = extend(log10_constants) if extend else log10_constants
         k = 10.0 ** log10_full
         return {name: prepared.outlet(k, prepared.inlet, prepared.theta0,
                                       prepared.c0, name) for name in names}
 
     def residual(log10_free):
-        traces = predict(log10_free)
+        traces = predict(pack(log10_free))
         parts = []
         for name in names:
             stamps, values, weight, mask, bound = observed[name]
@@ -414,21 +453,27 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     jac = jax.jit(jax.jacfwd(residual))
     jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
 
-    starts = list(x0) if x0 else []
+    # Starts may be given full-length (the natural thing to write, and what a
+    # warm start from an unpinned fit produces); they are cut down to the free
+    # subspace here rather than at every call site.
+    starts = [np.asarray(s, dtype=float)[free_positions]
+              if len(np.asarray(s)) == n_k else np.asarray(s, dtype=float)
+              for s in (x0 or [])]
     label = seed_label or f"{mech.spec_id}:{run.label}:{mode}"
     rng = np.random.default_rng(zlib.crc32(label.encode()))
-    centre = starts[0] if starts else 0.5 * (bounds[:, 0] + bounds[:, 1])
+    centre = starts[0] if starts else 0.5 * (free_bounds[:, 0] + free_bounds[:, 1])
     while len(starts) < n_multistart:
-        jitter = rng.uniform(-0.5, 0.5, size=n_k)
+        jitter = rng.uniform(-0.5, 0.5, size=n_free)
         starts.append(np.clip(np.asarray(centre) + jitter,
-                              bounds[:, 0], bounds[:, 1]))
+                              free_bounds[:, 0], free_bounds[:, 1]))
+    starts = [np.clip(s, free_bounds[:, 0], free_bounds[:, 1]) for s in starts]
 
     best, failures = None, []
     for i, start in enumerate(starts):
         try:
             sol = optimize.least_squares(
                 residual_np, np.asarray(start, dtype=float),
-                jac=jac_np, bounds=(bounds[:, 0], bounds[:, 1]),
+                jac=jac_np, bounds=(free_bounds[:, 0], free_bounds[:, 1]),
                 x_scale="jac", max_nfev=max_nfev)
         except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
             failures.append(f"start {i}: {type(exc).__name__}: {exc}")
@@ -448,7 +493,7 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     # a pinned re-optimisation found a fraction of a decade away (2026-08-29).
     polish = optimize.least_squares(
         residual_np, np.asarray(best.x, dtype=float), jac=jac_np,
-        bounds=(bounds[:, 0], bounds[:, 1]), x_scale="jac",
+        bounds=(free_bounds[:, 0], free_bounds[:, 1]), x_scale="jac",
         max_nfev=max(max_nfev // 2, 50))
     if np.isfinite(polish.cost) and polish.cost <= best.cost:
         best = polish
@@ -459,23 +504,33 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     # Jacobian, shared artifact guard (see derivcheck.py for the measured
     # failures both defend against).
     resid = best.fun
-    dof = max(len(resid) - n_k, 1)
+    dof = max(len(resid) - n_free, 1)
     s2 = float(resid @ resid) / dof
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
                                        np.asarray(best.jac))
-    active = [i for i in range(n_k)
-              if min(abs(best.x[i] - bounds[i, 0]),
-                     abs(bounds[i, 1] - best.x[i])) < 1e-3]
-    cov_free, stderr_free, artifact_columns = _derivcheck.guarded_covariance(
+    active = [i for i in range(n_free)
+              if min(abs(best.x[i] - free_bounds[i, 0]),
+                     abs(free_bounds[i, 1] - best.x[i])) < 1e-3]
+    cov_reduced, stderr_reduced, artifact_reduced = _derivcheck.guarded_covariance(
         audit.jacobian, s2, at_bounds=active,
         unusable_extra=audit.unverifiable_columns
-        if audit.verdict != "unverifiable" else range(n_k))
-    if artifact_columns.any():
-        cov_free[artifact_columns, :] = 0.0
-        cov_free[:, artifact_columns] = 0.0
+        if audit.verdict != "unverifiable" else range(n_free))
+    if artifact_reduced.any():
+        cov_reduced[artifact_reduced, :] = 0.0
+        cov_reduced[:, artifact_reduced] = 0.0
+
+    # Scatter back to full length, so a pinned fit reports the same shape as an
+    # unpinned one: a held constant carries its value with zero uncertainty --
+    # an assumption, stated as one -- rather than going missing.
+    cov_free = np.zeros((n_k, n_k))
+    cov_free[np.ix_(free_positions, free_positions)] = cov_reduced
+    stderr_free = np.zeros(n_k)
+    stderr_free[free_positions] = stderr_reduced
+    artifact_columns = np.zeros(n_k, dtype=bool)
+    artifact_columns[free_positions] = artifact_reduced
 
     # Per-channel plain R2 -- never from the censored objective.
-    traces = predict(jnp.asarray(best.x))
+    traces = predict(pack(best.x))
     per_channel_r2 = {}
     for name in names:
         stamps, values, _w, _m, _b = observed[name]
@@ -485,7 +540,8 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         per_channel_r2[name] = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
 
     # The integrator's convergence certificate at the optimum.
-    log10_best_full = extend(jnp.asarray(best.x)) if extend else jnp.asarray(best.x)
+    packed = pack(best.x)
+    log10_best_full = extend(packed) if extend else packed
     _gas, _theta, newton_worst = prepared.integrate(
         10.0 ** log10_best_full, prepared.inlet, prepared.theta0, prepared.c0)
 
@@ -511,11 +567,12 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         plain_parts.append(weight * (modelled - values))
     plain = np.concatenate(plain_parts)
 
+    pinned_names = {mech.constant_names[i]: held_at[i] for i in sorted(held_at)}
     return _fit.FitResult(
         spec_id=mech.spec_id,
         label=run.label,
         temperature_K=run.temperature_K,
-        log10_k=np.asarray(best.x, dtype=float),
+        log10_k=np.asarray(pack(best.x), dtype=float),
         log10_k_stderr=stderr_free,
         log10_scale=physical_scale,
         log10_scale_stderr=0.0,
@@ -523,14 +580,19 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         correlation=correlation,
         covariance=full_cov,
         constant_names=tuple(mech.constant_names),
-        pinned_indices=[n_k],
+        pinned_indices=sorted(held_at) + [n_k],
+        pinned={**pinned_names, _fit.SCALE_PIN_NAME: physical_scale},
         r_squared=per_channel_r2.get("CO2", next(iter(per_channel_r2.values()))),
         n_points=len(resid),
         residual_sum_of_squares=float(plain @ plain),
         objective_sum_of_squares=float(resid @ resid),
         censoring=censoring,
+        # A held constant is not identifiable: its stderr is zero because it
+        # was never estimated. Reading that as a tight interval reports an
+        # assumption as a measurement.
         identifiable=[bool(h < _fit.IDENTIFIABLE_HALF_WIDTH_DECADES)
-                      for h in half_width],
+                      and i not in held_at
+                      for i, h in enumerate(half_width)],
         jacobian_source=audit.jacobian_source,
         derivative_audit=audit.as_dict(),
         newton_residual_max=float(newton_worst),
@@ -541,7 +603,10 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
                  + f"; {len(starts)} start(s) tried"
                  + ((f"; curvature unusable for "
                      + ",".join(np.asarray(mech.constant_names)[artifact_columns]))
-                    if artifact_columns.any() else "")),
+                    if artifact_columns.any() else "")
+                 + ("; pinned: " + ", ".join(f"{n}={v:.2f}"
+                                             for n, v in pinned_names.items())
+                    if pinned_names else "")),
     )
 
 
@@ -559,12 +624,17 @@ def _make_mf_extend(mech, temperature_K):
 
 def fit_campaign_axial(mech, reactor, prepared_runs, *, mode="co-and-co2",
                        censoring="ignore", n_multistart=3, max_nfev=150,
-                       seeds=None, log=lambda s: None):
+                       seeds=None, pins=None, log=lambda s: None):
     """Every run, hottest-anchor + nearest-temperature warm-start chain.
 
     `fit.fit_campaign`'s ordering, minus its scale-sharing mechanics: the bed
     supplies the coupling at every temperature, so there is nothing to hold
     fixed and the runs are coupled only through the warm starts.
+
+    `pins` applies the SAME held set at every temperature. Holding different
+    constants at different temperatures would make the per-run results
+    incomparable -- each would be conditional on a different assumption -- so
+    there is one mapping, not one per run.
     """
     if not prepared_runs:
         raise ValueError("no runs to fit")
@@ -573,7 +643,7 @@ def fit_campaign_axial(mech, reactor, prepared_runs, *, mode="co-and-co2",
     anchor = fit_run_axial(
         mech, reactor, prepared_runs[anchor_index], mode=mode,
         censoring=censoring, n_multistart=n_multistart, max_nfev=max_nfev,
-        x0=None if seeds is None else [seeds[anchor_index]])
+        x0=None if seeds is None else [seeds[anchor_index]], pins=pins)
     results = {anchor_index: anchor}
 
     order = sorted(range(len(prepared_runs)),
@@ -590,7 +660,8 @@ def fit_campaign_axial(mech, reactor, prepared_runs, *, mode="co-and-co2",
             x0.append(seeds[i])
         results[i] = fit_run_axial(
             mech, reactor, prepared_runs[i], mode=mode, censoring=censoring,
-            n_multistart=max(2, n_multistart // 2), max_nfev=max_nfev, x0=x0)
+            n_multistart=max(2, n_multistart // 2), max_nfev=max_nfev, x0=x0,
+            pins=pins)
         log(f"{results[i].label}: {results[i].message}")
     return [results[i] for i in range(len(prepared_runs))]
 

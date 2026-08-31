@@ -94,6 +94,51 @@ def physical_log10_scale(catalyst_mass_g, site_density_umol_per_g, total_flow_sc
 #: determine the constant. The reference analysis uses the same criterion.
 IDENTIFIABLE_HALF_WIDTH_DECADES = 0.5
 
+#: The name the site-count scale factor answers to in a `pins` mapping.
+SCALE_PIN_NAME = "log10_scale"
+
+
+def resolve_pins(mech, pins, *, scale_position=None):
+    """Map a `pins` mapping onto parameter POSITIONS, refusing what cannot hold.
+
+    Keys are constant names, `SCALE_PIN_NAME`, or integer positions. Names are
+    what callers should write: a position means something only against one
+    mechanism's constant ordering, and it is the ordering, not the names, that
+    changes between two specifications of the same chemistry -- so an integer
+    key is a silent mis-hold waiting for the next spec revision. Integers stay
+    supported because the design loop already speaks them.
+
+    A DERIVED constant is refused. It is computed from the free ones through
+    detailed balance every time the residual is evaluated, so a hold on it
+    would be overwritten rather than honoured -- and the failure would be
+    invisible in the result, which would faithfully report the value that was
+    never used.
+    """
+    positions = {}
+    order = {name: i for i, name in enumerate(mech.constant_names)}
+    for key, value in dict(pins or {}).items():
+        if isinstance(key, (int, np.integer)):
+            positions[int(key)] = float(value)
+            continue
+        if key == SCALE_PIN_NAME:
+            if scale_position is None:
+                raise KeyError(
+                    f"{key!r} cannot be pinned here: this fit has no scale "
+                    f"parameter (the bed supplies the coupling)")
+            positions[int(scale_position)] = float(value)
+            continue
+        if key in getattr(mech, "derived_names", ()):
+            raise KeyError(
+                f"{key!r} is a derived constant, closed by detailed balance "
+                f"from the free ones; holding it would have no effect on the "
+                f"residual. Pin its parents instead.")
+        if key not in order:
+            raise KeyError(
+                f"{key!r} is not a constant of {mech.spec_id}; it carries "
+                f"{list(mech.constant_names)}")
+        positions[order[key]] = float(value)
+    return positions
+
 
 #: How to score a residual at a point whose observation is a BOUND rather than a
 #: measurement. Not a style choice: on this corpus 18.4% of the fitted channel is
@@ -180,6 +225,11 @@ class FitResult:
     #: value with zero uncertainty, which is what it is: an assumption, not a
     #: measurement.
     pinned_indices: list = field(default_factory=list)
+    #: The same holds, by NAME and value. Positions are an internal convention
+    #: and a reader of the artifact has no way to resolve them; the name is what
+    #: makes the fit self-describing, which is what stands in for a hashed
+    #: parameter until pins reach the tool interface.
+    pinned: dict = field(default_factory=dict)
     #: Sum of squares of the PLAIN residual (predicted - observed). Comparable
     #: across censoring treatments, and what R^2 is computed from.
     residual_sum_of_squares: float = 0.0
@@ -239,6 +289,7 @@ class FitResult:
             "scale_was_free": bool(self.scale_was_free),
             "free_parameters": list(self.free_parameter_names),
             "pinned_indices": list(self.pinned_indices),
+            "pinned": {str(k): float(v) for k, v in self.pinned.items()},
             "r_squared": float(self.r_squared),
             "n_points": int(self.n_points),
             "residual_sum_of_squares": float(self.residual_sum_of_squares),
@@ -386,11 +437,24 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     factor held, which is what makes the constants comparable across
     temperatures.
 
-    `pins` maps parameter INDEX (into constants + scale) to a held log10 value.
-    It exists so a refit can honour the same fix-and-design pins the design was
-    computed under: designing on a pinned subspace and then refitting everything
-    free measures a different quantity, and comparing the two would silently
-    compare a conditional covariance against a marginal one.
+    `pins` holds a parameter at a stated log10 value, keyed by CONSTANT NAME
+    (or `SCALE_PIN_NAME`, or a position -- see `resolve_pins`). It exists for
+    two purposes that must not be confused. A refit can honour the same
+    fix-and-design pins the design was computed under: designing on a pinned
+    subspace and then refitting everything free measures a different quantity,
+    and comparing the two would silently compare a conditional covariance
+    against a marginal one. And a subset-selection result (see
+    `estimability.select_subset`) is applied here, at fit time, rather than by
+    narrowing a specification's bounds -- the bounds belong to the hypothesis,
+    the held set belongs to this fit, and the artifact records which parameters
+    were held so the conditionality travels with the numbers.
+
+    NOTE for the tool integration: these fits are driven from pipeline and
+    notebook scripts, not from the hashed CLI. A pin changes the fitted
+    quantity, so when `tools.py` grows a pins parameter it must be HASHED like
+    any other -- see fragile point 2. Until then the FitResult carries
+    `pinned` by name and value, which keeps the provenance visible even though
+    it is not yet in the artifact id.
     """
     _predict, residual_fn, newton_worst = _make_residual(mech, run, censoring)
     n_k = mech.n_constants
@@ -400,9 +464,12 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     lo = np.concatenate([kb[:, 0], [LOG10_SCALE_BOUNDS[0]]])
     hi = np.concatenate([kb[:, 1], [LOG10_SCALE_BOUNDS[1]]])
 
-    pins = dict(pins or {})
+    pins = resolve_pins(mech, pins, scale_position=n_k)
     if not free_scale:
         pins[n_k] = float(fix_log10_scale)
+    slot_names = list(mech.constant_names) + [SCALE_PIN_NAME]
+    if any(i < 0 or i > n_k for i in pins):
+        raise KeyError(f"pinned position outside 0..{n_k}: {sorted(pins)}")
     held = jnp.asarray([pins.get(i, 0.0) for i in range(n_k + 1)])
     free_positions = [i for i in range(n_k + 1) if i not in pins]
 
@@ -539,12 +606,18 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         log10_scale_stderr=float(full_stderr[n_k]),
         scale_was_free=bool(n_k not in pins),
         pinned_indices=sorted(pins),
+        pinned={slot_names[i]: pins[i] for i in sorted(pins)},
         residual_sum_of_squares=ss_res,
         objective_sum_of_squares=objective_ss,
         censoring=censoring,
         constant_names=mech.constant_names,
         message=str(best.message),
-        identifiable=[bool(h < IDENTIFIABLE_HALF_WIDTH_DECADES) for h in half_width],
+        # A held parameter is never identifiable: its stderr is zero because it
+        # was not estimated, and reading that zero as a tight interval reports
+        # an assumption as a measurement -- which is precisely the claim the
+        # M9 milestone is counted in.
+        identifiable=[bool(h < IDENTIFIABLE_HALF_WIDTH_DECADES) and i not in pins
+                      for i, h in enumerate(half_width)],
         jacobian_source=audit.jacobian_source,
         derivative_audit=audit.as_dict(),
         newton_residual_max=newton_worst(pack(best.x)),
