@@ -55,6 +55,21 @@ DIVERGENCE_FACTOR = 2.0
 #: carries no measurable signal; rank, not the audit, is what speaks to it.
 ABSENT_COLUMN_FRACTION = 1e-12
 
+#: Instability above which the FINE-STEP finite differences are not usable as
+#: numbers. Central differences truncate at O(h^2 C), and fd(h) - fd(3h) = -8h^2C,
+#: so a column's implied FD error is about `instability / 8`; this limit is
+#: therefore roughly a 25% error on that column, and hence on any interval read
+#: from it.
+#:
+#: It is NOT `AGREE_TOL`. That is a tangent test -- how far AD sits from FD --
+#: and this is a curvature measure. Using one constant for both was a measured
+#: mistake (2026-08-31): at 0.02 it condemned every column of a perfectly
+#: ordinary fit whose instability was 0.28-1.5, reporting zero determined
+#: parameters for a parameterisation that is an affine image of one reporting
+#: three. This module's own fixture has instability 0.42 on a CORRECT tangent,
+#: which is what a curved objective looks like and must never be disqualifying.
+FD_INSTABILITY_LIMIT = 2.0
+
 #: How many times the RESIDUAL's own norm a column may reach before it is
 #: disqualified as the reference for the absent test. A column is d(residual)/
 #: d(parameter) over a step of one natural unit, so on any sensibly scaled
@@ -109,7 +124,20 @@ class DerivativeAudit:
     #: Columns whose OWN finite differences move between the two steps by more
     #: than `AGREE_TOL`. Diagnostic when the AD Jacobian is the one in use;
     #: disqualifying when the FD Jacobian is (see `unusable_columns`).
+    #: Per-column evidence, so a borderline refusal can be argued with rather
+    #: than taken on trust: the finite-difference and analytic column norms, the
+    #: residual norm they are judged against, and each column's instability.
+    #: Small, and it is the difference between "the audit refused it" and
+    #: "the audit refused it because its FD norm was 6e8 against a residual
+    #: of 1.09".
+    column_evidence: dict = field(default_factory=dict)
     unstable_columns: list[int] = field(default_factory=list)
+    #: Columns whose norm is so far above the residual's that they cannot be a
+    #: derivative of it -- a blown-up trajectory, not a sensitivity. Unusable
+    #: under EVERY verdict, and the only class that separates those cleanly:
+    #: their `instability` saturates near 1 (both secants are huge and differ
+    #: by their own size), so the instability test alone lets them through.
+    runaway_columns: list[int] = field(default_factory=list)
     steps: tuple[float, float] = AUDIT_STEPS
 
     @property
@@ -132,9 +160,17 @@ class DerivativeAudit:
         included: a genuinely zero column is null, and the covariance's own
         rank test already reports its parameter unbounded.
         """
-        bad = set(int(i) for i in self.unverifiable_columns)
+        bad = set(int(i) for i in self.runaway_columns)
         if self.verdict == "fd-fallback":
+            # The FD Jacobian is what will be used, so what disqualifies a
+            # column is ITS OWN instability. `unverifiable` is a verdict about
+            # the AD tangent, which is not the Jacobian in play -- refusing on
+            # it here was the second half of the same 2026-08-31 mistake, and it
+            # is what took a fit from six usable columns to two.
             bad |= set(int(i) for i in self.unstable_columns)
+        else:
+            # AD is in use, so a column it could not certify is refused.
+            bad |= set(int(i) for i in self.unverifiable_columns)
         return sorted(bad)
 
     def as_dict(self) -> dict:
@@ -147,6 +183,8 @@ class DerivativeAudit:
             "disagreeing_columns": [int(i) for i in self.disagreeing_columns],
             "absent_columns": [int(i) for i in self.absent_columns],
             "unstable_columns": [int(i) for i in self.unstable_columns],
+            "runaway_columns": [int(i) for i in self.runaway_columns],
+            "column_evidence": self.column_evidence,
             "unusable_columns": list(self.unusable_columns),
             "steps": [float(h) for h in self.steps],
         }
@@ -209,7 +247,17 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
     # and 6.2e4. A silent hole in the audit is worse than a wrong number.
     per_column = np.maximum(norm_fine, norm_ad)
     residual_norm = float(np.linalg.norm(r0_fine))
-    runaway = per_column > RUNAWAY_RESIDUAL_FACTOR * max(residual_norm, 1e-300)
+    ceiling = RUNAWAY_RESIDUAL_FACTOR * max(residual_norm, 1e-300)
+    # Judged per Jacobian, because only one of them will be USED. A broken AD
+    # column sitting beside a healthy finite-difference one must not disqualify
+    # the finite-difference one: measured 2026-08-31, that cost three good
+    # columns (norms 8.1, 9.7, 8.1 against a residual of 1.09) whose AD tangents
+    # had run away to 1e8 and whose own secants were stable to 1%.
+    runaway_ad = norm_ad > ceiling
+    runaway_fd = norm_fine > ceiling
+    # The ABSENT reference is a structural question -- what does a normal column
+    # look like here -- so it discounts a column blown up by either measure.
+    runaway = runaway_ad | runaway_fd
     reference = per_column[~runaway]
     biggest = max(float(reference.max(initial=0.0)),
                   float(per_column.max(initial=0.0)) if runaway.all() else 0.0,
@@ -235,7 +283,7 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
     unverifiable = diverging & live & ~agrees
     disagreeing = live & ~certified & ~unverifiable
 
-    unstable = live & (instability > agree_tol)
+    unstable = live & (instability > FD_INSTABILITY_LIMIT)
 
     max_error = float(gap_fine[live].max()) if live.any() else 0.0
     max_instability = float(instability[live].max()) if live.any() else 0.0
@@ -245,16 +293,35 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
                    unstable_columns=[int(i) for i in np.where(unstable)[0]],
                    steps=(h_fine, h_coarse))
 
+    evidence = {
+        "residual_norm": float(residual_norm),
+        "runaway_ceiling": float(ceiling),
+        "norm_fd": [float(v) for v in norm_fine],
+        "norm_ad": [float(v) for v in norm_ad],
+        "instability": [float(v) for v in instability],
+        "ad_fd_gap": [float(v) for v in gap_fine],
+    }
+    columns["column_evidence"] = evidence
+
+    def _runaway_for(verdict):
+        """Runaway in the Jacobian that verdict actually returns."""
+        mask = runaway_fd if verdict == "fd-fallback" else runaway_ad
+        return [int(i) for i in np.where(mask)[0]]
+
     if live.any() and unverifiable.sum() == live.sum():
         # Nothing measurable anywhere: the objective's own noise exceeds the
         # signal at both steps, so neither derivative rule can be certified.
         return DerivativeAudit("unverifiable", j_ad, max_error,
-                               max_instability, **columns)
+                               max_instability,
+                               runaway_columns=_runaway_for("unverifiable"),
+                               **columns)
     if disagreeing.any():
         return DerivativeAudit("fd-fallback", fd_fine, max_error,
-                               max_instability, **columns)
+                               max_instability,
+                               runaway_columns=_runaway_for("fd-fallback"),
+                               **columns)
     return DerivativeAudit("verified", j_ad, max_error, max_instability,
-                           **columns)
+                           runaway_columns=_runaway_for("verified"), **columns)
 
 
 def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=(),

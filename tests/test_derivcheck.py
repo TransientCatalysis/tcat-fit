@@ -173,7 +173,11 @@ def test_a_wobbling_finite_difference_column_is_refused_when_fd_is_in_use():
     lying[:, 2] *= 3.0                      # force the fd-fallback verdict
     audit = dc.audit_jacobian(cliff, x, lying)
     assert audit.verdict == "fd-fallback"
-    assert 1 in audit.unstable_columns
+    # Caught as a RUNAWAY rather than as merely unstable: the cliff makes the
+    # column enormous against the residual, which is the sharper signal. What
+    # the test pins is the outcome -- an FD column in use that carries no
+    # usable number must be refused, by whichever class sees it first.
+    assert 1 in audit.runaway_columns
     assert 1 in audit.unusable_columns, "an FD column in use must be refused"
 
     # And the whole point: refusing it is what keeps the fabricated interval out.
@@ -254,3 +258,64 @@ def test_the_runaway_reference_survives_a_majority_of_blown_up_columns():
     assert set(range(3, 9)) <= set(
         i for i in range(9)
         if np.linalg.norm(audit.jacobian[:, i]) > dc.RUNAWAY_RESIDUAL_FACTOR)
+
+
+def test_a_curved_objective_is_not_condemned_by_its_own_curvature():
+    """The 2026-08-31 regression this pins down. `AGREE_TOL` is a TANGENT test
+    (how far AD sits from FD); instability is a CURVATURE measure (how far two
+    secants sit from each other). Using the tangent constant as the stability
+    threshold condemned every column of a fit whose instability was 0.28-1.5 --
+    reporting ZERO determined parameters for a parameterisation that is an
+    affine image of one reporting three.
+
+    This fixture is strongly curved and its tangent is exactly right.
+    """
+    x = np.array([0.0, -0.2, 1.1])
+    audit = dc.audit_jacobian(_curved_residual, x, _curved_jacobian(x))
+    assert audit.fd_step_instability > 0.20, audit.fd_step_instability
+    assert audit.unstable_columns == [], \
+        "curvature at the audit's own steps is not instability"
+    assert audit.unusable_columns == []
+
+
+def test_a_column_too_large_to_be_a_derivative_is_refused_under_every_verdict():
+    """Runaway columns need their own class because the instability test cannot
+    see them: when both secants are huge and differ by their own size, the
+    RATIO saturates near 1 and looks ordinary. Measured on the real fit --
+    columns of norm 1e7 to 1e10 against a residual of 1.09, every one of them
+    reporting instability ~1 and an implied FD error of 0.125."""
+    x = np.zeros(3)
+
+    def blowing_up(v):
+        v = np.asarray(v, dtype=float)
+        return np.asarray([v[0], 0.5 * v[1], 4e9 * v[2], 0.7])
+
+    j_ad = np.diag([1.0, 0.5, 4e9])
+    j_ad = np.vstack([j_ad, np.zeros((1, 3))])
+    audit = dc.audit_jacobian(blowing_up, x, j_ad)
+    assert 2 in audit.runaway_columns, "a 4e9 column against a 0.7 residual"
+    assert 2 in audit.unusable_columns
+    assert 0 not in audit.unusable_columns and 1 not in audit.unusable_columns
+
+
+def test_a_broken_ad_column_does_not_disqualify_a_healthy_fd_one():
+    """On `fd-fallback` the finite differences are what gets used, so a column
+    is judged by ITS OWN magnitude in that Jacobian. Measured 2026-08-31: three
+    columns of FD norm ~8-10 against a residual of 1.09, whose AD tangents had
+    run away to 1e8, were refused for the AD's sake and took three determined
+    parameters with them."""
+    x = np.zeros(3)
+
+    def residual(v):
+        v = np.asarray(v, dtype=float)
+        return np.asarray([8.0 * v[0], 9.0 * v[1], 3.0 * v[2], 0.6])
+
+    # Column 0's AD tangent has run away; its finite differences are healthy.
+    j_ad = np.zeros((4, 3))
+    j_ad[0, 0], j_ad[1, 1], j_ad[2, 2] = 5e8, 9.0, 3.0
+    audit = dc.audit_jacobian(residual, x, j_ad)
+
+    assert audit.verdict == "fd-fallback", audit.verdict
+    assert 0 not in audit.unusable_columns, (
+        "the FD column is healthy and it is the one in use")
+    assert np.linalg.norm(audit.jacobian[:, 0]) < 100
