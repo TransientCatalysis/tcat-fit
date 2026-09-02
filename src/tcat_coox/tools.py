@@ -24,6 +24,15 @@ from pathlib import Path
 
 import numpy as np
 
+#: This spoke's identity, hashed into every artifact these tools mint.
+#: Bump `__version__` in `tcat_coox/__init__.py` whenever a change here
+#: alters what a tool OUTPUTS -- that is what makes older artifacts stale
+#: instead of silently reused. `tcat-spoke fingerprint --check` enforces it.
+SPOKE = "tcat-analysis-coox"
+
+from tcat_coox import __version__  # noqa: E402
+
+
 from tcat_analysis.sdk.contract import RunContext, Tool, ToolError, entry_point
 from tcat_analysis.sdk.ensemble import Ensemble
 
@@ -2095,6 +2104,8 @@ def _write_table(path: Path, table: dict) -> None:
 # ------------------------------------------------------------------ tools
 
 DESIGN = Tool(
+    spoke=SPOKE,
+    version=__version__,
     name="tcat-design",
     prefix="design",
     help="Rank candidate PRBS experiments against the current posterior.",
@@ -2114,6 +2125,8 @@ DESIGN = Tool(
 )
 
 SPEC = Tool(
+    spoke=SPOKE,
+    version=__version__,
     name="tcat-spec",
     prefix="spec",
     help="Register a model specification -- a mechanism -- as an artifact.",
@@ -2131,6 +2144,8 @@ SPEC = Tool(
 )
 
 INGEST = Tool(
+    spoke=SPOKE,
+    version=__version__,
     name="tcat-ingest",
     prefix="canon",
     help="Convert a PSU CO-oxidation MS workbook export into a canonical artifact.",
@@ -2218,6 +2233,8 @@ def _report(ctx: RunContext) -> None:
 
 
 REPORT = Tool(
+    spoke=SPOKE,
+    version=__version__,
     name="tcat-report",
     prefix="report",
     help="Fill the pinned TRACE-AI checklist from accumulated provenance.",
@@ -2235,6 +2252,8 @@ REPORT = Tool(
 
 
 CALIBRATE = Tool(
+    spoke=SPOKE,
+    version=__version__,
     name="tcat-calibrate",
     prefix="conc",
     help="Raw MS ion counts to mole fractions, flagging points that are bounds.",
@@ -2255,6 +2274,8 @@ CALIBRATE = Tool(
 )
 
 FIT = Tool(
+    spoke=SPOKE,
+    version=__version__,
     name="tcat-fit",
     prefix="fit",
     help="Fit the five-step LH CO oxidation mechanism to measured CO2 transients.",
