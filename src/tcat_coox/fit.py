@@ -208,14 +208,47 @@ class Run:
     observed_species: str = "CO2"
     censored: np.ndarray = None
     censoring_bound: float = None
+    #: Absolute times of the INTEGRATOR grid rows; ``len == y.shape[0]``.
+    grid_t: np.ndarray = None
+    #: Absolute times of the OBSERVED samples; ``len == len(observed)``.
+    #:
+    #: These are the fitted channel's OWN stamps, not the integrator grid: the
+    #: residual carries one entry per measurement and the model is interpolated
+    #: down to it. Scoring on the integrator grid instead makes the objective a
+    #: function of `dt` and shrinks every standard error by sqrt(oversampling).
+    #: See `data.run_from` for the measurements.
+    #:
+    #: Defaults to `grid_t` when omitted, which is right for a SYNTHETIC run
+    #: whose observed trace was generated on the grid, and is why the tests that
+    #: build a `Run` positionally still mean what they meant.
+    observed_t: np.ndarray = None
 
     def __post_init__(self):
-        n = len(self.observed)
-        if np.asarray(self.y).shape[0] != n:
+        n_grid = np.asarray(self.y).shape[0]
+        if self.grid_t is None:
+            self.grid_t = np.arange(n_grid) * self.dt
+        self.grid_t = np.asarray(self.grid_t, dtype=float)
+        if len(self.grid_t) != n_grid:
             raise ValueError(
-                f"{self.label}: driving signal has {np.asarray(self.y).shape[0]} rows "
-                f"but the observed trace has {n}; channel lengths differ"
-            )
+                f"{self.label}: {len(self.grid_t)} grid times for {n_grid} "
+                "driving-signal rows")
+        n = len(self.observed)
+        if self.observed_t is None:
+            # No stamps given: the observation is taken to sit on the integrator
+            # grid, which is what a synthetic run means -- and then the lengths
+            # must match, exactly as before this field existed.
+            if n_grid != n:
+                raise ValueError(
+                    f"{self.label}: driving signal has {n_grid} rows "
+                    f"but the observed trace has {n}; channel lengths differ. "
+                    "Pass `observed_t` if the observation has its own stamps."
+                )
+            self.observed_t = self.grid_t
+        self.observed_t = np.asarray(self.observed_t, dtype=float)
+        if len(self.observed_t) != n:
+            raise ValueError(
+                f"{self.label}: {len(self.observed_t)} observed times for {n} "
+                "observed values")
         if n < 16:
             raise ValueError(f"{self.label}: only {n} samples; too few to fit")
         if self.censored is not None:
@@ -232,6 +265,18 @@ class Run:
                     "residual needs the bound; without it the mask cannot be used "
                     "and silently ignoring it would be the bug this guards."
                 )
+
+    @property
+    def scored_on_grid(self) -> bool:
+        """True when the observed trace sits on the integrator grid itself.
+
+        Synthetic runs generate the observation on the grid, so interpolating
+        would be a no-op; real ones do not, and the residual must be taken at the
+        measurement stamps.
+        """
+        return (self.observed_t is self.grid_t
+                or (len(self.observed_t) == len(self.grid_t)
+                    and np.array_equal(self.observed_t, self.grid_t)))
 
     @property
     def censored_fraction(self) -> float:
@@ -436,13 +481,27 @@ def _make_residual(mech, run, censoring="ignore"):
         mask = jnp.asarray(run.censored)
         bound = float(run.censoring_bound)
 
+    # The model is integrated on the grid and READ AT THE MEASUREMENT TIMES.
+    # Built once, outside `predict`, so the branch is a compile-time constant and
+    # a synthetic run whose observation already sits on the grid pays nothing.
+    if run.scored_on_grid:
+        def _at_observed(rate):
+            return rate
+    else:
+        grid_t = jnp.asarray(run.grid_t)
+        obs_t = jnp.asarray(run.observed_t)
+
+        def _at_observed(rate):
+            return jnp.interp(obs_t, grid_t, rate)
+
     def predict(log10_params):
         if cmap is not None:
             k = cmap.extend_log10(log10_params[:n_k])
         else:
             k = 10.0 ** log10_params[:n_k]
         scale = 10.0 ** log10_params[n_k]
-        return scale * production(k, y, run.dt, theta0, run.observed_species)
+        return _at_observed(
+            scale * production(k, y, run.dt, theta0, run.observed_species))
 
     def residual(log10_params):
         plain = predict(log10_params) - observed
@@ -595,7 +654,16 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
               if min(abs(best.x[i] - lo_f[i]), abs(hi_f[i] - best.x[i])) < 1e-3]
     cov, stderr, _undetermined = _derivcheck.guarded_covariance(
         audit.jacobian, s2, at_bounds=active,
-        unusable_extra=audit.unverifiable_columns
+        # `unusable_columns`, NOT `unverifiable_columns`. The two agree except on
+        # `fd-fallback`, where the AD Jacobian has been DISCARDED: refusing a
+        # column there because the tangent nobody is using could not be
+        # certified over-refuses, and it silently skips the runaway columns that
+        # ARE in the matrix being inverted. Measured 2026-09-02 on B29 186 C:
+        # the shipped wiring left 4 of 9 constants with a finite interval where
+        # this leaves 8, and its refusal set was decided by a ratio test that
+        # degenerates when AD and FD are simply unrelated -- which is the
+        # gradientless path's normal condition, not an edge case.
+        unusable_extra=audit.unusable_columns
         if audit.verdict != "unverifiable" else range(p_count))
 
     denom = np.outer(stderr, stderr)
@@ -804,3 +872,124 @@ def arrhenius(results, constant_index):
         "n_temperatures": len(rows),
         "nonzero_at_95": bool(abs(ea) > t_crit * ea_se),
     }
+
+
+#: Values `estimability` may take on a fit. Absence means `none`, which is the
+#: behaviour every fit had before 2026-09-03 -- so nothing already minted
+#: changes meaning. `magnitude-break` is Yao's prior-free cutoff on the
+#: orthogonalisation ranking; the MSE subset criterion is deliberately NOT
+#: offered here, because it needs an honest PRIOR and this campaign has one only
+#: at 186 C (see `pipeline/offline_chain.py`), and taking nominals from the
+#: fitted optimum makes its bias term identically zero.
+ESTIMABILITY_RULES = ("none", "magnitude-break")
+
+
+def rank_at(mech, run, at, *, censoring="ignore"):
+    """Rank this run's constants by orthogonalised sensitivity, at its optimum.
+
+    The ranking is taken on the AUDITED Jacobian, never the raw one. A ranking
+    is an ordering of sensitivity columns, and a Jacobian that is wrong in its
+    soft directions -- which is exactly where the tail of a ranking lives --
+    would order the parameters by the derivative's error rather than by the
+    data's information.
+
+    Returns ``(audit, RankResult)``. The scale slot is included: whether the
+    CO2 record can move the site count off what was weighed out is one of the
+    questions worth asking, not a foregone conclusion.
+    """
+    from . import estimability as _es
+
+    _predict, residual_fn, _newton = _make_residual(mech, run, censoring)
+    # `at` is either a full parameter vector or anything carrying `log10_k` and
+    # `log10_scale` -- a FitResult, or a report.json run block read back out of
+    # the store. Taking the vector directly is what lets a notebook rank a fit
+    # it loaded rather than one it holds in memory.
+    if hasattr(at, "log10_k"):
+        theta = np.concatenate([np.asarray(at.log10_k, dtype=float),
+                                [float(at.log10_scale)]])
+    elif isinstance(at, dict):
+        theta = np.concatenate([np.asarray(at["log10_k"], dtype=float),
+                                [float(at["log10_scale"])]])
+    else:
+        theta = np.asarray(at, dtype=float)
+    if len(theta) != mech.n_constants + 1:
+        raise ValueError(
+            f"{run.label}: ranking needs {mech.n_constants + 1} values "
+            f"(constants plus the scale), got {len(theta)}")
+    residual_np = lambda v: np.asarray(residual_fn(jnp.asarray(v)))
+    jac_fn = jax.jit(jax.jacfwd(residual_fn))
+    audit = _derivcheck.audit_jacobian(residual_np, theta,
+                                       np.asarray(jac_fn(jnp.asarray(theta))))
+    names = list(mech.constant_names) + [SCALE_PIN_NAME]
+    return audit, _es.rank_parameters(audit.jacobian, names)
+
+
+def fit_run_estimable(mech, run, *, rule="magnitude-break", censoring="ignore",
+                      log=None, x0=None, **kwargs):
+    """Fit, ask what this run can actually estimate, then refit only that.
+
+    Three steps, and the middle one is the point: fit everything, rank the
+    constants on the audited Jacobian at that optimum, and cut the ranking where
+    it falls off. The constants below the cut are HELD -- removed from the
+    optimisation vector -- and refitted around.
+
+    **What the held constants are held AT, and why it is not a prior.** They are
+    held at the full fit's own values. That is not a Bayesian prior and is not
+    claimed to be one; it is the standard estimability practice of holding a
+    parameter the data cannot move at its current best guess. It is safe HERE
+    precisely because the rule is `magnitude-break`, which reads only the
+    ranking and needs no nominals -- the trap recorded in CLAUDE.md, where
+    nominals taken from the optimum make the MSE criterion's bias term
+    identically zero and answer k=1 every time, applies to `select_subset` and
+    is why that rule is not offered.
+
+    A held constant is reported with zero stderr and `identifiable=False`, so it
+    can never be counted as an identification: that distinction is the one M9 is
+    stated in.
+
+    Returns ``(FitResult, decision)``.
+    """
+    from . import estimability as _es
+
+    if rule not in ESTIMABILITY_RULES:
+        raise ValueError(f"estimability rule must be one of {ESTIMABILITY_RULES}, "
+                         f"got {rule!r}")
+    say = log or (lambda _s: None)
+    # `x0` seeds the FULL fit only. The refit is always started at whatever
+    # optimum that reached -- passing a start for it would let the subspace fit
+    # begin somewhere the full fit never was, and then a lower RSS would be the
+    # optimiser talking rather than the subset.
+    full = fit_run(mech, run, censoring=censoring, x0=x0, **kwargs)
+    if rule == "none":
+        return full, {"rule": "none"}
+
+    audit, ranking = rank_at(mech, run, full, censoring=censoring)
+    broken = _es.magnitude_break(ranking)
+    k = broken["k_cutoff"]
+    estimated = list(ranking.ranked_names[:k])
+    names = list(mech.constant_names) + [SCALE_PIN_NAME]
+    values = np.concatenate([np.asarray(full.log10_k, dtype=float),
+                             [float(full.log10_scale)]])
+    held = {n: float(values[names.index(n)]) for n in names if n not in estimated}
+    say(f"{run.label}: ranking {ranking.ranked_names}; cut at k={k} "
+        f"(gap {broken['k_gap']}, ratio {broken['gap_ratio']:.1f}x); "
+        f"holding {sorted(held)}")
+
+    # Started at the full fit's optimum: the held constants are already there,
+    # so this is a refit in a subspace through the point the full fit reached,
+    # never a cold search that could land somewhere unrelated and make the
+    # subset look worse than it is.
+    fix_scale = held.pop(SCALE_PIN_NAME, None)
+    refit = fit_run(mech, run, censoring=censoring, pins=held,
+                    fix_log10_scale=fix_scale, x0=[values], **kwargs)
+    decision = {
+        "rule": rule,
+        "ranking": ranking.as_dict(),
+        "magnitude_break": broken,
+        "estimated": estimated,
+        "held": sorted(set(names) - set(estimated)),
+        "jacobian_source": audit.jacobian_source,
+        "r_squared_full": float(full.r_squared),
+        "r_squared_subset": float(refit.r_squared),
+    }
+    return refit, decision

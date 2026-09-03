@@ -1516,7 +1516,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         anchor_runs = sorted(anchor_report["runs"],
                              key=lambda r: r["temperature_K"])
         mid = anchor_runs[len(anchor_runs) // 2]
-        x0 = campaign_mod.warm_start(
+        x0 = campaign_mod.warm_start_for(
             model, dict(zip(mid["constants"], mid["log10_k"])),
             mid["temperature_K"], log10_scale=mid["log10_scale"])
         ctx.log(f"warm start anchored in {mid.get('label', '?')}")
@@ -1623,7 +1623,7 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         anchor_runs = sorted(anchor_report["runs"],
                              key=lambda r: r["temperature_K"])
         mid = anchor_runs[len(anchor_runs) // 2]
-        x0 = campaign_mod.warm_start(
+        x0 = campaign_mod.warm_start_for(
             model, dict(zip(mid["constants"], mid["log10_k"])),
             mid["temperature_K"], log10_scale=mid["log10_scale"])
     else:

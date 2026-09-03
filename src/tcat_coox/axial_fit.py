@@ -514,7 +514,16 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
                      abs(free_bounds[i, 1] - best.x[i])) < 1e-3]
     cov_reduced, stderr_reduced, artifact_reduced = _derivcheck.guarded_covariance(
         audit.jacobian, s2, at_bounds=active,
-        unusable_extra=audit.unverifiable_columns
+        # `unusable_columns`, NOT `unverifiable_columns`. The two agree except on
+        # `fd-fallback`, where the AD Jacobian has been DISCARDED: refusing a
+        # column there because the tangent nobody is using could not be
+        # certified over-refuses, and it silently skips the runaway columns that
+        # ARE in the matrix being inverted. Measured 2026-09-02 on B29 186 C:
+        # the shipped wiring left 4 of 9 constants with a finite interval where
+        # this leaves 8, and its refusal set was decided by a ratio test that
+        # degenerates when AD and FD are simply unrelated -- which is the
+        # gradientless path's normal condition, not an edge case.
+        unusable_extra=audit.unusable_columns
         if audit.verdict != "unverifiable" else range(n_free))
     if artifact_reduced.any():
         cov_reduced[artifact_reduced, :] = 0.0
@@ -792,7 +801,16 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
                        abs(upper[i] - best.x[i])) < 1e-3]
     cov_free, _stderr_free, unusable_free = _derivcheck.guarded_covariance(
         joint_audit.jacobian, s2, at_bounds=active_j,
-        unusable_extra=joint_audit.unverifiable_columns
+        # `unusable_columns`, NOT `unverifiable_columns`. The two agree except on
+        # `fd-fallback`, where the AD Jacobian has been DISCARDED: refusing a
+        # column there because the tangent nobody is using could not be
+        # certified over-refuses, and it silently skips the runaway columns that
+        # ARE in the matrix being inverted. Measured 2026-09-02 on B29 186 C:
+        # the shipped wiring left 4 of 9 constants with a finite interval where
+        # this leaves 8, and its refusal set was decided by a ratio test that
+        # degenerates when AD and FD are simply unrelated -- which is the
+        # gradientless path's normal condition, not an edge case.
+        unusable_extra=joint_audit.unusable_columns
         if joint_audit.verdict != "unverifiable" else range(n_free))
     if unusable_free.any():
         cov_free[unusable_free, :] = 0.0

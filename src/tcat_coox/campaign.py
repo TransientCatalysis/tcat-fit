@@ -458,6 +458,34 @@ def build(mech, runs, gas_parents, *,
     )
 
 
+def warm_start_for(model, fitted_log10k: dict, temperature_K: float, **kwargs):
+    """The warm start THIS model's parameterisation needs.
+
+    `warm_start` and `warm_start_tst` fill the same slots with different
+    quantities: the forward block is (log10A, Ea) under Arrhenius and
+    (dS#, dH#) under TST. Handing a TST model the Arrhenius start writes
+    prefactors of order 10 into a dS# block bounded at [-120, 0], every one of
+    which clips to the bound -- so `least_squares` begins at a corner where the
+    scaled gradient vanishes and terminates almost immediately. That is the
+    failure `warm_start`'s own docstring describes, arrived at from the other
+    direction.
+
+    Both call sites in `tools.py` called `warm_start` unconditionally until
+    2026-09-03, so every TST fit the tool minted was seeded from a corner and
+    recovered, if at all, only through the random multistarts. Measured: the
+    five-step LH TST fit came back at mean R2 0.925 with four starts while the
+    four-step Eley-Rideal one reached 0.085, and eight starts took the latter to
+    0.929 -- an eleven-fold spread in residual that was the START, not the
+    mechanism. Routing through this function is what makes the deterministic
+    start deterministic again.
+    """
+    if model.parameterisation == "tst-detailed-balance":
+        return warm_start_tst(model, fitted_log10k, temperature_K,
+                              **{k: v for k, v in kwargs.items()
+                                 if k in ("barrier_fraction", "log10_scale")})
+    return warm_start(model, fitted_log10k, temperature_K, **kwargs)
+
+
 def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
                ea_kJ: float = 60.0, assumed_dS=None, fallback_dG_J=-10e3,
                log10_scale: float = -3.5) -> np.ndarray:
@@ -665,6 +693,67 @@ def default_start(model, *, log10_scale: float = -3.5) -> np.ndarray:
     return np.clip(theta, model.lower + margin, model.upper - margin)
 
 
+def at_observed(run, rate):
+    """Read a grid-borne prediction at the run's measurement stamps.
+
+    The fitted channel keeps its own stamps (see `fit.Run.observed_t`); the
+    integrator produces a value per step. Everything that forms a residual has
+    to cross that boundary in one place rather than each doing its own thing.
+    Identity for a synthetic run whose observation already sits on the grid.
+    """
+    if run.scored_on_grid:
+        return rate
+    import jax.numpy as _jnp
+    if isinstance(rate, np.ndarray):
+        return np.interp(run.observed_t, run.grid_t, rate)
+    return _jnp.interp(_jnp.asarray(run.observed_t),
+                       _jnp.asarray(run.grid_t), rate)
+
+
+def rank_joint(model, result, *, censoring="ignore"):
+    """Rank the JOINT fit's parameters by orthogonalised sensitivity.
+
+    The per-temperature ranking answers "what can this run estimate", and it
+    gives a different answer at every temperature -- which is a real result
+    about the experiment, not noise, but it leaves no single set of constants to
+    report. The joint fit has ONE parameter vector for the whole campaign, so
+    the question has one answer, and every run's residual contributes to it.
+
+    Ranked on the AUDITED Jacobian at the optimum, for the reason `fit.rank_at`
+    gives: a ranking is an ordering of sensitivity columns, so a Jacobian wrong
+    in its soft directions would order the parameters by the derivative's error.
+
+    Returns ``(audit, RankResult)``.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    from . import estimability as _es
+
+    _integrate, production = _int.compile_integrator(model.mech)
+    clean = _int.clean_surface(model.mech)
+    ys = [jnp.asarray(r.y) for r in model.runs]
+    obs = [jnp.asarray(r.observed) for r in model.runs]
+    _, _, _, _, iscale = model.slices()
+
+    def residual(theta):
+        parts = []
+        scale = 10.0 ** theta[iscale]
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K,
+                                              model.gas_terms[i])
+            parts.append(at_observed(
+                run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
+        return jnp.concatenate(parts)
+
+    theta = np.asarray(result.theta, dtype=float)
+    residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
+    jac_fn = jax.jit(jax.jacfwd(residual))
+    audit = _derivcheck.audit_jacobian(residual_np, theta,
+                                       np.asarray(jac_fn(jnp.asarray(theta))))
+    return audit, _es.rank_parameters(audit.jacobian, list(model.names))
+
+
 def measure_tau(model, result) -> tuple[float, list[float]]:
     """Integrated autocorrelation time of the fit's own residuals.
 
@@ -681,8 +770,8 @@ def measure_tau(model, result) -> tuple[float, list[float]]:
     for i, run in enumerate(model.runs):
         k = 10.0 ** np.asarray(model.log10_constants(
             result.theta, run.temperature_K, model.gas_terms[i]))
-        pred = 10.0 ** result.theta[iscale] * np.asarray(
-            production(k, run.y, run.dt, clean, "CO2"))
+        pred = at_observed(run, 10.0 ** result.theta[iscale] * np.asarray(
+            production(k, run.y, run.dt, clean, "CO2")))
         if not np.isfinite(pred).all():
             continue
         residual = pred - np.asarray(run.observed)
@@ -721,6 +810,10 @@ class JointFitResult:
     #: Jacobian the covariance was built from.
     jacobian_source: str = "unaudited"
     derivative_audit: dict = None
+    #: Parameters HELD at a value rather than estimated, name -> value. Their
+    #: covariance rows are zero, which is why they must be reported as held and
+    #: never read as "determined to zero uncertainty".
+    pinned: dict = field(default_factory=dict)
 
     def stderr(self, tau: float = 1.0) -> np.ndarray:
         """Marginal errors, inflated by the residual autocorrelation time.
@@ -734,8 +827,20 @@ class JointFitResult:
 
 
 def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
-              seed_label="joint-thermo") -> JointFitResult:
-    """Fit the campaign jointly. Multistart around x0, crc32-seeded."""
+              seed_label="joint-thermo", pins=None) -> JointFitResult:
+    """Fit the campaign jointly. Multistart around x0, crc32-seeded.
+
+    `pins` maps parameter NAME to a held value, and holding is implemented by
+    REMOVAL from the optimisation vector rather than by narrowing its bounds --
+    the same rule the per-temperature fitter follows. A pinched bound would
+    leave the parameter in the factorisation with a near-null column, which
+    drags the whole inverse; removing it is the only way the covariance of the
+    rest is the covariance of the rest.
+
+    A held parameter comes back with zero stderr and is never counted as
+    identifiable, because a value that was assumed is not a value that was
+    measured.
+    """
     import jax
     import jax.numpy as jnp
     from scipy import optimize
@@ -752,26 +857,45 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         for i, run in enumerate(model.runs):
             k = 10.0 ** model.log10_constants(theta, run.temperature_K,
                                               model.gas_terms[i])
-            parts.append(scale * production(k, ys[i], run.dt, clean, "CO2")
-                         - obs[i])
+            parts.append(at_observed(
+                run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
         return jnp.concatenate(parts)
+
+    held = dict(pins or {})
+    unknown = sorted(set(held) - set(model.names))
+    if unknown:
+        raise KeyError(f"cannot pin {unknown}: this model has {list(model.names)}")
+    full0 = np.asarray(x0, dtype=float).copy()
+    for name, value in held.items():
+        full0[model.names.index(name)] = float(value)
+    free_positions = [i for i, n in enumerate(model.names) if n not in held]
+    held_vec = jnp.asarray(full0)
+    free_idx = jnp.asarray(free_positions)
+
+    def pack(free):
+        return held_vec.at[free_idx].set(jnp.asarray(free))
+
+    full_residual = residual
+    residual = lambda free: full_residual(pack(free))
 
     residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
     jac = jax.jit(jax.jacfwd(residual))
     jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
 
+    lower, upper = model.lower[free_positions], model.upper[free_positions]
+    n_free = len(free_positions)
     rng = np.random.default_rng(zlib.crc32(seed_label.encode()))
-    scale_jitter = 0.05 * (model.upper - model.lower)
-    starts = [np.asarray(x0, dtype=float)]
+    scale_jitter = 0.05 * (upper - lower)
+    starts = [full0[free_positions]]
     while len(starts) < n_multistart:
-        starts.append(np.clip(starts[0] + rng.normal(0, 1, model.n_params)
-                              * scale_jitter, model.lower, model.upper))
+        starts.append(np.clip(starts[0] + rng.normal(0, 1, n_free)
+                              * scale_jitter, lower, upper))
 
     best, costs = None, []
     for start in starts:
         try:
             sol = optimize.least_squares(residual_np, start, jac=jac_np,
-                                         bounds=(model.lower, model.upper),
+                                         bounds=(lower, upper),
                                          x_scale="jac", max_nfev=max_nfev)
         except (ValueError, FloatingPointError, np.linalg.LinAlgError):
             costs.append(float("nan"))
@@ -787,7 +911,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     # covariance through the shared guard -- see derivcheck.py.
     declines = []
     polish = _fit.restart_at_winner(residual_np, best.x, jac_np,
-                                    (model.lower, model.upper),
+                                    (lower, upper),
                                     max(max_nfev // 2, 50),
                                     log=declines.append)
     if polish is not None and polish.cost <= best.cost:
@@ -795,7 +919,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
 
     resid = best.fun
     n = len(resid)
-    s2 = float(resid @ resid) / max(n - model.n_params, 1)
+    s2 = float(resid @ resid) / max(n - n_free, 1)
     jac = np.asarray(best.jac)
     jac_finite = bool(np.isfinite(jac).all())
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x), jac)
@@ -807,23 +931,29 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     # fitter, so the first call that reached it was the differential twin, weeks
     # later.
     active = [i for i in range(len(best.x))
-              if min(abs(best.x[i] - model.lower[i]),
-                     abs(model.upper[i] - best.x[i])) < 1e-3]
+              if min(abs(best.x[i] - lower[i]),
+                     abs(upper[i] - best.x[i])) < 1e-3]
     # `unusable_columns`, not `unverifiable_columns`: on `fd-fallback` the
     # Jacobian in use IS the finite-difference one, so a column whose own
     # secants disagree between the two steps has to go too (derivcheck rule 23).
     # Free to correct here, unlike in the other fitters: this branch has raised
     # a NameError since it was written, so no artifact has ever been minted
     # through it and there is nothing to re-hash.
-    cov, _stderr, artifact = _derivcheck.guarded_covariance(
+    cov_free, _stderr, artifact = _derivcheck.guarded_covariance(
         audit.jacobian, s2, at_bounds=active,
         unusable_extra=audit.unusable_columns
         if audit.verdict != "unverifiable" else range(jac.shape[1]))
     if artifact.any():
-        cov[artifact, :] = 0.0
-        cov[:, artifact] = 0.0
+        cov_free[artifact, :] = 0.0
+        cov_free[:, artifact] = 0.0
         for index in np.where(artifact)[0]:
-            cov[index, index] = np.inf
+            cov_free[index, index] = np.inf
+    # Scatter back to full length so a pinned fit reports the same SHAPE as an
+    # unpinned one and a held parameter reads as zero uncertainty rather than
+    # as missing -- which is what lets the two be compared row by row.
+    cov = np.zeros((model.n_params, model.n_params))
+    cov[np.ix_(free_positions, free_positions)] = cov_free
+    theta_full = np.asarray(pack(best.x))
 
     per_run_r2, pos = [], 0
     for run in model.runs:
@@ -833,7 +963,8 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         per_run_r2.append(1.0 - float(r @ r) / float(((o - o.mean()) ** 2).sum()))
 
     return JointFitResult(
-        theta=best.x, covariance=cov, names=model.names,
+        theta=theta_full, covariance=cov, names=model.names,
+        pinned={n: float(v) for n, v in sorted(held.items())},
         per_run_r2=per_run_r2, rss=float(resid @ resid), n_points=n,
         converged=bool(best.success),
         message="; ".join([str(best.message)] + declines),

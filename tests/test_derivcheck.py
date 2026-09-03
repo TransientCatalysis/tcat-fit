@@ -319,3 +319,73 @@ def test_a_broken_ad_column_does_not_disqualify_a_healthy_fd_one():
     assert 0 not in audit.unusable_columns, (
         "the FD column is healthy and it is the one in use")
     assert np.linalg.norm(audit.jacobian[:, 0]) < 100
+
+
+def test_guarded_covariance_takes_no_half_width_argument():
+    """`determined_half_width` was in the signature and read by nothing.
+
+    A parameter that silently does nothing is the same failure shape the rest of
+    this module exists to catch: a number reaching the report without having
+    been checked. It promised that a direction wider than three decades would be
+    reported `inf`, and the code refused only the numerically null ones -- which
+    is how a 95% "interval" 249.88 decades wide was minted and printed in
+    notebook 1's clamp-treatment table (found 2026-09-02).
+
+    Deleting it is the fix, not implementing it: `determined_directions` is
+    where `DETERMINED_HALF_WIDTH_DECADES` belongs, and the covariance's own
+    inline argument for keeping enormous-but-finite variances is the one the
+    code has always followed. This test pins that they cannot drift apart again.
+    """
+    import inspect
+    sig = inspect.signature(dc.guarded_covariance)
+    assert "determined_half_width" not in sig.parameters
+    assert "determined_half_width" in inspect.signature(
+        dc.determined_directions).parameters
+
+    # And the behaviour the corrected docstring now promises: a poorly
+    # determined direction is finite and large, not infinite.
+    # Two INDEPENDENT columns -- a multiple of the first would be exactly null,
+    # which the rank test refuses for a different and correct reason.
+    J = np.zeros((6, 2))
+    J[:, 0] = 1.0
+    J[:, 1] = 1e-4 * np.array([1., -1., 1., -1., 1., -1.])
+    _cov, stderr, _u = dc.guarded_covariance(J, s2=1e-4)
+    half = 1.96 * stderr[1]
+    assert np.isfinite(half) and half > dc.DETERMINED_HALF_WIDTH_DECADES, \
+        "the guard does not cap half-widths, and the docstring must not say it does"
+
+
+def test_no_minting_path_refuses_columns_on_the_discarded_tangent():
+    """Every covariance a TOOL mints must be guarded by `unusable_columns`.
+
+    `unverifiable_columns` is a verdict about the AD tangent. On `fd-fallback`
+    that tangent has been thrown away, so refusing a column on it both
+    over-refuses (a column the FD numbers resolve fine) and under-refuses (a
+    runaway column that IS in the matrix being inverted, which `unusable_columns`
+    catches and this does not).
+
+    This has now been wrong twice. Measured 2026-09-02, B29 186 C, the shipped
+    wiring left 4 of 9 constants with a finite interval where `unusable_columns`
+    leaves 8 -- and its refusal set was decided by `gap_fine > 2 * gap_coarse`,
+    a ratio that degenerates to noise once AD and FD are simply unrelated, which
+    is the gradientless path's normal condition. That is why two fits with
+    bit-identical constants and bit-identical R^2 came back with different error
+    bars, and it is not something a reviewer can see.
+
+    A source check rather than an end-to-end one because the end-to-end version
+    costs a real fit per call site, and what must not regress is the wiring.
+    """
+    import re
+    from pathlib import Path
+    src = Path(__file__).resolve().parent.parent / "src" / "tcat_coox"
+    offenders = []
+    for name in ("fit.py", "axial_fit.py", "campaign.py"):
+        text = (src / name).read_text()
+        for call in re.finditer(r"guarded_covariance\((?:[^()]|\([^()]*\))*\)", text):
+            body = call.group(0)
+            if "unusable_extra" not in body:
+                offenders.append(f"{name}: guarded_covariance with no unusable_extra")
+            elif re.search(r"unusable_extra\s*=\s*\w+\.unverifiable_columns", body):
+                line = text[:call.start()].count("\n") + 1
+                offenders.append(f"{name}:{line}: passes unverifiable_columns")
+    assert not offenders, "\n".join(offenders)

@@ -324,8 +324,7 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
                            runaway_columns=_runaway_for("verified"), **columns)
 
 
-def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=(),
-                       determined_half_width=DETERMINED_HALF_WIDTH_DECADES):
+def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=()):
     """Laplace covariance restricted to the subspace the data determines.
 
     Returns ``(cov, stderr, undetermined_mask)``.
@@ -334,11 +333,26 @@ def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=(),
     silent about its own null space: it projects undetermined directions away
     and returns a variance of zero along them, so the parameter that is
     determined LEAST can be reported as the tightest. The guard therefore works
-    in the singular basis. Each singular direction carries its own 95%
-    half-width ``1.96 sqrt(s2)/sigma_i``; a direction whose half-width exceeds
-    ``determined_half_width`` decades is not determined by this data, and any
-    parameter with weight on it has unbounded marginal variance -- which is
-    reported as ``inf``, never as a very large or a very small number.
+    in the singular basis, and refuses only the NUMERICALLY NULL directions
+    (``RANK_RTOL``): a parameter with weight on one of those has genuinely
+    unbounded variance and is reported ``inf``.
+
+    It does NOT apply ``DETERMINED_HALF_WIDTH_DECADES``. A merely
+    poorly-determined direction contributes its finite variance, however large,
+    because "enormous" and "infinite" are different claims and collapsing the
+    first into the second loses the ordering between them. The consequence is
+    that this function can return a half-width of tens or hundreds of decades,
+    which is a real output and not an interval anyone should quote: over that
+    range the quadratic this is read off does not hold. Use
+    ``determined_directions`` -- which is where ``DETERMINED_HALF_WIDTH_DECADES``
+    lives -- for the 3-decade view, and ``fit.IDENTIFIABLE_HALF_WIDTH_DECADES``
+    for the claim about a single constant.
+
+    This paragraph exists because the docstring said the opposite for as long as
+    the function has existed, while ``determined_half_width`` sat in the
+    signature and was never read (found 2026-09-02, via a minted "95% interval"
+    249.88 decades wide). Code and prose now agree; which convention is RIGHT is
+    a separate, open question.
 
     Parameters listed in ``at_bounds`` are reported ``inf`` as well: at an
     active constraint the unconstrained quadratic is not the local shape of the
