@@ -302,6 +302,23 @@ def _observations(prepared: Prepared, channel_names, censoring: str):
     return out
 
 
+def _outlet_traces(prepared: Prepared, k, names) -> dict:
+    """Outlet mole-fraction trace of every requested channel, from ONE integration.
+
+    The compiled integrator exposes ``outlet.all`` (every species from one
+    trajectory); scoring two channels through ``outlet`` twice paid for two
+    trajectories. Falls back to the per-species call for an outlet that does not
+    carry ``all`` (a hand-built ``Prepared`` in a test).
+    """
+    every = getattr(prepared.outlet, "all", None)
+    if every is None:
+        return {name: prepared.outlet(k, prepared.inlet, prepared.theta0,
+                                      prepared.c0, name) for name in names}
+    traces = every(k, prepared.inlet, prepared.theta0, prepared.c0)
+    gas_index = {name: i for i, name in enumerate(prepared.operators["species"])}
+    return {name: traces[:, gas_index[name]] for name in names}
+
+
 def _pp_closure_extend(mech, temperature_K: float, pressure_Pa: float):
     """Extend free constants with the closed ones, on the PARTIAL-PRESSURE basis.
 
@@ -433,8 +450,7 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     def predict(log10_constants):
         log10_full = extend(log10_constants) if extend else log10_constants
         k = 10.0 ** log10_full
-        return {name: prepared.outlet(k, prepared.inlet, prepared.theta0,
-                                      prepared.c0, name) for name in names}
+        return _outlet_traces(prepared, k, names)
 
     def residual(log10_free):
         traces = predict(pack(log10_free))
@@ -449,6 +465,10 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
             parts.append(weight * plain)
         return jnp.concatenate(parts)
 
+    # NOT jitted as a whole, on purpose: the integration inside is already one
+    # compiled call, and fusing the few residual-assembly ops around it moves the
+    # result at roundoff (measured: jit(residual) != residual, ~3e-16 relative).
+    # Bit-identity with the recorded goldens is worth more than the microseconds.
     residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
     jac = jax.jit(jax.jacfwd(residual))
     jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
@@ -742,15 +762,14 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
         for i, prepared in enumerate(prepared_runs):
             k = 10.0 ** model.log10_constants(
                 theta, prepared.run.temperature_K, model.gas_terms[i])
+            traces = _outlet_traces(prepared, k, names)
             for name in names:
-                trace = prepared.outlet(k, prepared.inlet, prepared.theta0,
-                                        prepared.c0, name)
-                modelled = jnp.interp(stamp_arrays[i][name], times[i], trace)
+                modelled = jnp.interp(stamp_arrays[i][name], times[i], traces[name])
                 weight = observed[i][name][2]
                 parts.append(weight * (modelled - value_arrays[i][name]))
         return jnp.concatenate(parts)
 
-    residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
+    residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))   # eager: see fit_run_axial
     jac = jax.jit(jax.jacfwd(residual))
     jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
 
@@ -938,11 +957,10 @@ def curvature_at(mech, reactor, prepared: Prepared, log10_free, *,
         log10_full = extend(log10_k) if extend else log10_k
         k = 10.0 ** log10_full
         parts = []
+        traces = _outlet_traces(prepared, k, names)
         for name in names:
             stamps, values, weight, mask, bound = observed[name]
-            trace = prepared.outlet(k, prepared.inlet, prepared.theta0,
-                                    prepared.c0, name)
-            modelled = jnp.interp(jnp.asarray(stamps), times, trace)
+            modelled = jnp.interp(jnp.asarray(stamps), times, traces[name])
             plain = modelled - jnp.asarray(values)
             if mask is not None and bound is not None:
                 one_sided = jnp.maximum(modelled - bound, 0.0)
@@ -978,12 +996,11 @@ def joint_curvature_at(model, prepared_runs, theta, *, mode="co-and-co2"):
         for i, prepared in enumerate(prepared_runs):
             k = 10.0 ** model.log10_constants(
                 full, prepared.run.temperature_K, model.gas_terms[i])
+            traces = _outlet_traces(prepared, k, names)
             for name in names:
-                trace = prepared.outlet(k, prepared.inlet, prepared.theta0,
-                                        prepared.c0, name)
                 stamps, values, weight, _m, _b = observed[i][name]
                 modelled = jnp.interp(jnp.asarray(stamps),
-                                      jnp.asarray(prepared.times), trace)
+                                      jnp.asarray(prepared.times), traces[name])
                 parts.append(weight * (modelled - jnp.asarray(values)))
         return jnp.concatenate(parts)
 
