@@ -166,21 +166,59 @@ class Prepared:
 #: everything else: reproducing PSU's discretisation is the marching solvers'
 #: job. Envelope: measured in tests/test_simultaneous.py and the simultaneous
 #: notebook's ledger.
+#: `kvaerno5-diffrax` (added 2026-09-03, `adaptive.py`) integrates the SAME
+#: semi-discrete equations with an error-controlled ESDIRK method (diffrax's
+#: Kvaerno5: L-stable, order 5, embedded error estimate, PID step control) and
+#: differentiates through it in forward mode. It exists because PSU's own solver
+#: was error-controlled and ours was not: the fixed-step scheme's outlet error
+#: at PSU's constants is 2.1% of range at 4 ms, 1.1% at 2 ms and 0.5% at 1 ms
+#: (first order, measured against this solver), while two tolerances of this one
+#: agree to 0.01%. MEASURED at 21 nodes / 186 C: forward 1.1 s against the Strang
+#: scheme's 4.0 s at 1 ms; a 9-column jacfwd 3.3 s against 5.0 s; the derivative
+#: audit verifies the tangent at rtol 1e-6 (the one column it cannot certify is
+#: k_-5, a null direction at PSU's optimum with sensitivity norm 6e-8). Its
+#: certificate slot carries the number of REJECTED steps, or +inf if the solve
+#: did not finish. The tolerance is the tool's hashed `rtol`. diffrax is an
+#: optional dependency (`pip install "tcat-analysis-coox[adaptive]"`): the
+#: solver is registered but refuses with the install instruction when absent.
+ADAPTIVE_SOLVER = "kvaerno5-diffrax"
+
+
+def _compile_adaptive(mech, bed, grid, operators, *, velocity="psu-variable",
+                      rate_basis="per-catalyst-mass", rtol=1e-6):
+    from . import adaptive as _adaptive
+
+    try:                                             # diffrax is imported lazily inside
+        return _adaptive.compile_kvaerno5_integrator(
+            mech, bed, grid, operators, rtol=rtol, velocity=velocity, rate_basis=rate_basis)
+    except ImportError as exc:
+        raise ValueError(
+            f"solver {ADAPTIVE_SOLVER!r} needs diffrax: "
+            "pip install 'tcat-analysis-coox[adaptive]'") from exc
+
+
 AXIAL_SOLVERS = {
     "backward-euler-damped": _ax.compile_axial_integrator,
     "linear-cn-damped": _ax.compile_axial_lincn_integrator,
     "qss-gas-damped": _ax.compile_axial_qss_integrator,
+    ADAPTIVE_SOLVER: _compile_adaptive,
 }
 
 
 def prepare(mech, reactor: dict, run: AxialRun, dt: float,
             solver: str = "backward-euler-damped",
-            simultaneous_options: dict | None = None) -> Prepared:
+            simultaneous_options: dict | None = None,
+            rtol: float | None = None) -> Prepared:
     """Compile the integrator for one run and reconstruct its inlet.
 
     The residence time used by the tracer shift is the EMPTY-BED time A*L/Q_T --
     the reference implementation's convention, reproduced exactly because the
     reconstructed inlet is an input to every fitted constant.
+
+    `rtol` is the error-controlled solver's tolerance (the tool's hashed `rtol`);
+    the marching solvers ignore it, since `dt` is their only resolution knob.
+    For `kvaerno5-diffrax` `dt` still sets the OUTPUT grid the trace is
+    interpolated from and the inlet table's spacing.
     """
     import jax.numpy as jnp
 
@@ -242,11 +280,13 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
         injector_species=injector_species,
     )
     keywords = {"rate_basis": reactor.get("rate_basis", "per-catalyst-mass")}
-    if solver in ("backward-euler-damped", _sim.SOLVER_NAME):
-        # Only the Strang integrator carries the velocity mode; the linear-CN
-        # variant folds the expansion in as a lagged term, and quasi-steady gas
-        # is frozen-velocity by construction.
+    if solver in ("backward-euler-damped", _sim.SOLVER_NAME, ADAPTIVE_SOLVER):
+        # The Strang and adaptive integrators carry the velocity mode; the
+        # linear-CN variant folds the expansion in as a lagged term, and
+        # quasi-steady gas is frozen-velocity by construction.
         keywords["velocity"] = reactor.get("velocity", "psu-variable")
+    if solver == ADAPTIVE_SOLVER:
+        keywords["rtol"] = 1e-6 if rtol is None else float(rtol)
     integrate, outlet = compiler(mech, run.bed, grid, operators, **keywords)
 
     stops = [stamps[-1] for name, (stamps, _v) in run.channels.items()]

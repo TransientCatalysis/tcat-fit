@@ -771,11 +771,15 @@ def _fit_arguments(p: argparse.ArgumentParser) -> None:
     # their parameters, truthfully.
     p.add_argument("--solver", default="backward-euler-damped",
                    help="transient integrator (identity includes the derivative "
-                        "rule). Axial specs also accept collocation-simultaneous: "
-                        "the whole trajectory and the constants solved together "
-                        "as one NLP, conservative bed only")
+                        "rule). Axial specs also accept kvaerno5-diffrax: the same "
+                        "equations under an error-controlled ESDIRK method whose "
+                        "tolerance is --rtol (needs diffrax); and "
+                        "collocation-simultaneous: the whole trajectory and the "
+                        "constants solved together as one NLP, conservative bed only")
     p.add_argument("--rtol", type=float, default=1e-8,
-                   help="tolerance used when cross-checking the integrator")
+                   help="relative tolerance of an error-controlled solver "
+                        "(kvaerno5-diffrax); otherwise used only when "
+                        "cross-checking the integrator")
     p.add_argument("--dt", type=float, default=0.05,
                    help="integration timestep in seconds")
     p.add_argument("--multistart", type=int, default=8,
@@ -1429,7 +1433,8 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
         try:
             prepared.append(axial_fit_mod.prepare(
                 mech, reactor, run, dt, solver=solver,
-                simultaneous_options=simultaneous_options))
+                simultaneous_options=simultaneous_options,
+                rtol=float(ctx.parameters.get("rtol", 1e-8))))
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         ctx.log(f"{run.label}: {len(prepared[-1].times)} steps of {dt*1e3:.1f} ms, "
@@ -1507,8 +1512,9 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
     prepared = []
     for run in axial_runs:
         try:
-            prepared.append(axial_fit_mod.prepare(mech, reactor, run, dt,
-                                                  solver=solver))
+            prepared.append(axial_fit_mod.prepare(
+                mech, reactor, run, dt, solver=solver,
+                rtol=float(ctx.parameters.get("rtol", 1e-8))))
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
