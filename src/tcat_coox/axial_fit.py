@@ -495,12 +495,8 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         """Free vector -> full constant vector, pins in their own slots."""
         return held_vector.at[free_slots].set(jnp.asarray(free))
 
-    extend = None
-    if mech.derived_names:
-        extend = _pp_closure_extend(mech, run.temperature_K,
-                                    run.conditions["pressure_Pa"]) \
-            if mech.activity_basis == "partial_pressure" else \
-            _make_mf_extend(mech, run.temperature_K)
+    extend = closure_extend(mech, run.temperature_K,
+                            run.conditions["pressure_Pa"])
 
     stamp_arrays = {name: jnp.asarray(obs[0]) for name, obs in observed.items()}
     value_arrays = {name: jnp.asarray(obs[1]) for name, obs in observed.items()}
@@ -698,6 +694,25 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
                                              for n, v in pinned_names.items())
                     if pinned_names else "")),
     )
+
+
+def closure_extend(mech, temperature_K: float, pressure_Pa: float):
+    """Free log10 constants -> the FULL slot vector, closure included, or None.
+
+    The one place that decides which basis's closure applies. It was two copies
+    of the same conditional at two call sites; the simultaneous transcription is
+    the third caller and a third copy is how the two bases drift apart.
+
+    The returned map is AFFINE in log10 space, in both bases, and that is a
+    property callers may rely on: `ClosureMap` is affine by construction (the
+    adsorbate solve is linear in the log-K's) and the partial-pressure wrapper
+    only adds and subtracts constant column shifts around it.
+    """
+    if not mech.derived_names:
+        return None
+    if mech.activity_basis == "partial_pressure":
+        return _pp_closure_extend(mech, temperature_K, pressure_Pa)
+    return _make_mf_extend(mech, temperature_K)
 
 
 def _make_mf_extend(mech, temperature_K):
@@ -1003,12 +1018,8 @@ def curvature_at(mech, reactor, prepared: Prepared, log10_free, *,
     observed = _observations(prepared, names, censoring)
     n_k = mech.n_constants
 
-    extend = None
-    if mech.derived_names:
-        extend = _pp_closure_extend(mech, run.temperature_K,
-                                    run.conditions["pressure_Pa"]) \
-            if mech.activity_basis == "partial_pressure" else \
-            _make_mf_extend(mech, run.temperature_K)
+    extend = closure_extend(mech, run.temperature_K,
+                            run.conditions["pressure_Pa"])
 
     times = jnp.asarray(prepared.times)
 

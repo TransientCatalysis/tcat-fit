@@ -112,12 +112,6 @@ def check_supported(mech, reactor: dict, censoring: str = "ignore") -> None:
             "discretisation is the shooting solvers' job -- see "
             "DISCOPT-AXIAL-BED-BRIEF.md section 6."
         )
-    if mech.derived_names:
-        raise ValueError(
-            f"{mech.spec_id} closes {list(mech.derived_names)} thermodynamically; "
-            f"the {SOLVER_NAME} solver does not yet express the closure map as "
-            "NLP constraints. Fit closure specs with the shooting solvers."
-        )
     if censoring != "ignore":
         raise ValueError(
             f"censoring={censoring!r} puts a kink (max(0, model - bound)) in a "
@@ -299,6 +293,77 @@ class Transcription:
     boundaries: np.ndarray
 
 
+def affine_closure(mech, operators: dict):
+    """(offsets, weights) with ``log10 k_full = offsets + weights @ log10 k_free``.
+
+    A thermodynamically closed constant is a function of the free ones, and the
+    question for a simultaneous transcription is how to carry that function.
+    Three options were available and only one leaves the system square: add the
+    derived constant as a variable with an equality constraint (square, but the
+    covariance route below then has to learn about a parameter-block constraint);
+    solve the closure outside and pass it as data (WRONG -- it would freeze at
+    the starting constants while the NLP moves the free ones, so the closure
+    would hold at no iterate including the last); or SUBSTITUTE it, which is
+    what this does. The derived constant becomes an algebraic expression in the
+    existing variables, so the closure holds identically at every iterate rather
+    than only at convergence, no variable or constraint is added, and
+    `_covariance`'s implicit-function argument on the square collocation system
+    is untouched.
+
+    Substitution is available because the map is AFFINE in log10 space -- see
+    `axial_fit.closure_extend`. Rather than re-derive the algebra here, which is
+    how two copies of a closure silently diverge, the coefficients are READ OFF
+    the shipped map: evaluate it at zero for the offsets and at each unit vector
+    for the columns. Affinity is then verified at a random interior point, so a
+    future non-affine closure fails loudly here instead of being silently
+    linearised.
+    """
+    if not mech.derived_names:
+        return None
+
+    import jax.numpy as jnp
+
+    from . import axial_fit as _af
+
+    # P = c_total * R * T; the transcription is handed the concentration rather
+    # than the pressure, and the closure's mole-fraction conversion needs the
+    # pressure. Same ideal-gas relation the activity helpers above use.
+    temperature_K = float(operators["temperature_K"])
+    pressure_Pa = float(operators["concentration_total"]) * mech.gas_constant * temperature_K
+    extend = _af.closure_extend(mech, temperature_K, pressure_Pa)
+    if extend is None:
+        return None
+
+    n_free = mech.n_constants
+    zero = jnp.zeros(n_free)
+    offsets = np.asarray(extend(zero), dtype=float)
+    weights = np.empty((mech.n_slots, n_free), dtype=float)
+    for j in range(n_free):
+        weights[:, j] = np.asarray(extend(zero.at[j].set(1.0)), dtype=float) - offsets
+
+    # The free block must come back as the identity: a closure that rewrites a
+    # FITTED constant is not a closure, and would silently re-map every bound.
+    if not (np.allclose(offsets[:n_free], 0.0, atol=1e-9)
+            and np.allclose(weights[:n_free], np.eye(n_free), atol=1e-9)):
+        raise ValueError(
+            f"{mech.spec_id}: the closure map does not leave the free constants "
+            "alone; the simultaneous transcription cannot substitute it"
+        )
+
+    rng = np.random.default_rng(0)
+    probe = rng.uniform(-3.0, 3.0, size=n_free)
+    got = np.asarray(extend(jnp.asarray(probe)), dtype=float)
+    want = offsets + weights @ probe
+    if not np.allclose(got, want, rtol=0, atol=1e-8):
+        raise ValueError(
+            f"{mech.spec_id}: the closure map is not affine in log10 space "
+            f"(worst deviation {np.max(np.abs(got - want)):.3e} decades at a "
+            "probe point), so it cannot be substituted into the transcription; "
+            "express it as an explicit NLP constraint instead"
+        )
+    return offsets, weights
+
+
 def transcribe(mech, bed, grid, operators: dict, *, times: np.ndarray,
                inlet: np.ndarray, velocity: str, rate_basis: str,
                boundaries: np.ndarray, ncp: int = DEFAULT_NCP,
@@ -381,6 +446,19 @@ def transcribe(mech, bed, grid, operators: dict, *, times: np.ndarray,
                                lb=np.asarray(bounds[:, 0], dtype=float),
                                ub=np.asarray(bounds[:, 1], dtype=float))
     k_lin = [dm.exp(LN10 * log10_k[j]) for j in range(n_k)]
+    # Thermodynamically closed constants occupy slots AFTER the free ones and are
+    # substituted as expressions in the same variables, so `k_lin` is indexable by
+    # `step["reverse_index"]` exactly as the shooting solvers' constant vector is.
+    closure = affine_closure(mech, operators)
+    if closure is not None:
+        offsets, weights = closure
+        for slot in range(n_k, mech.n_slots):
+            expr = float(offsets[slot])
+            for j in range(n_k):
+                w = float(weights[slot, j])
+                if w:
+                    expr = expr + w * log10_k[j]
+            k_lin.append(dm.exp(LN10 * expr))
 
     if initial_gas is None:
         initial_gas = np.zeros((n_unk, n_gas))
