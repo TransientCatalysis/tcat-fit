@@ -184,13 +184,32 @@ class Prepared:
 ADAPTIVE_SOLVER = "kvaerno5-diffrax"
 
 
+# `inlet_knots` is accepted and deliberately NOT supplied. Declaring the inlet
+# table's breakpoints as diffrax `jump_ts` was the standing proposal for closing
+# the gap between this solver and the marching one inside a fitter; it does not
+# work, and the measurement is kept here so it is not retried. On the 186 C
+# one-pulse window, 21 nodes, dt 2 ms (jacfwd of the fit's own residual):
+#
+#     marching                        0.26 s
+#     kvaerno5, no knots              7.56 s
+#     kvaerno5, 3 switch-time knots   7.71 s
+#     kvaerno5, all 4200 grid times   9.76 s
+#
+# Passing every grid row is actively WORSE, because forcing a step at each of
+# 4200 knots is the opposite of adaptivity; passing only the three real valve
+# switches changes nothing measurable. The ~29x cost against marching is
+# intrinsic here -- implicit stages on a 21-node system with forward-mode
+# tangents -- and tolerance barely moves it (8.3 s at rtol 1e-4, 9.8 s at 1e-6).
+# So this solver stays the accuracy reference and the arbiter of the fixed-step
+# scheme's non-solution attractor, not the fitter's default.
 def _compile_adaptive(mech, bed, grid, operators, *, velocity="psu-variable",
-                      rate_basis="per-catalyst-mass", rtol=1e-6):
+                      rate_basis="per-catalyst-mass", rtol=1e-6, inlet_knots=None):
     from . import adaptive as _adaptive
 
     try:                                             # diffrax is imported lazily inside
         return _adaptive.compile_kvaerno5_integrator(
-            mech, bed, grid, operators, rtol=rtol, velocity=velocity, rate_basis=rate_basis)
+            mech, bed, grid, operators, rtol=rtol, velocity=velocity,
+            rate_basis=rate_basis, inlet_knots=inlet_knots)
     except ImportError as exc:
         raise ValueError(
             f"solver {ADAPTIVE_SOLVER!r} needs diffrax: "
