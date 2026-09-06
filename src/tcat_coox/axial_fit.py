@@ -463,14 +463,9 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     from . import simultaneous as _sim
 
     if prepared.solver == _sim.SOLVER_NAME:
-        if pins:
-            raise NotImplementedError(
-                "the simultaneous transcription does not carry pins yet; the "
-                "held constants would have to leave the NLP's variable set, "
-                "not merely be fixed in it")
         return _sim.fit_run_simultaneous(
             mech, reactor, prepared, mode=mode, censoring=censoring, x0=x0,
-            n_multistart=n_multistart, max_nfev=max_nfev,
+            n_multistart=n_multistart, max_nfev=max_nfev, pins=pins,
             seed_label=seed_label, **prepared.simultaneous_options)
 
     run = prepared.run

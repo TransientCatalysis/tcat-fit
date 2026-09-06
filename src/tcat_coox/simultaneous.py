@@ -740,6 +740,7 @@ def solve(tr: Transcription, fills: dict, *, solver_options: dict | None = None)
         if violation < 1e-4:
             return f"feasible-at-budget({result.status})", result.x
         # Errors name the number: a rejected iterate says HOW infeasible.
+        _LAST_VIOLATION["value"] = float(violation)
         return (f"{result.status}(violation={violation:.3e})", result.x)
     return result.status, result.x
 
@@ -778,7 +779,7 @@ def _flat_offsets(model) -> dict:
 
 
 def covariance_from_kkt(tr: Transcription, x: dict, observed: dict,
-                        n_k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                        n_k: int, free_idx=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Gauss-Newton covariance of log10_k via the implicit function theorem.
 
     The trajectory states are constrained, not marginal: with the initial
@@ -807,7 +808,15 @@ def covariance_from_kkt(tr: Transcription, x: dict, observed: dict,
     n = len(x_flat)
 
     k_off = offsets["log10_k"]
-    param_idx = np.arange(k_off, k_off + n_k)
+    # `free_idx` selects the constants that are genuinely free. A HELD constant
+    # stays in the NLP's variable set -- it is boxed to a hair's width rather
+    # than deleted, because an interior point method given lb == ub has no
+    # interior on that coordinate -- so without this slice the covariance would
+    # be read off columns that cannot move, and report a held value as an
+    # identification. That is fragile point 23 in its original form, and it is
+    # the reason this solver refused pins rather than the constraint being hard.
+    free = np.arange(n_k) if free_idx is None else np.asarray(sorted(free_idx), dtype=int)
+    param_idx = k_off + free
     lb = np.concatenate([np.broadcast_to(np.asarray(v.lb, float), v.shape).reshape(-1)
                          for v in model._variables])
     ub = np.concatenate([np.broadcast_to(np.asarray(v.ub, float), v.shape).reshape(-1)
@@ -886,9 +895,25 @@ def covariance_from_kkt(tr: Transcription, x: dict, observed: dict,
     return residuals, jacobian, cov
 
 
+#: The worst constraint violation of the most recent solve. This solver's
+#: analogue of the marching schemes' worst Newton residual: both answer "is the
+#: returned point actually a solution of the equations", and reporting it in the
+#: same slot is what lets the two routes be compared under one admissibility
+#: rule instead of two.
+_LAST_VIOLATION = {"value": None}
+
+
+#: How tightly a held constant is boxed. Not zero width: pounce is an interior
+#: point method and coincident bounds leave it no interior on that coordinate
+#: (measured in the matched-settings test, which has near-pinned since it was
+#: written). Small enough that the constant cannot move meaningfully, wide
+#: enough that the barrier stays defined.
+PIN_HALF_WIDTH = 1e-6
+
+
 def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
                          censoring="ignore", x0=None, n_multistart=2,
-                         max_nfev=150, seed_label=None,
+                         max_nfev=150, seed_label=None, pins=None,
                          element_s: float = DEFAULT_ELEMENT_S,
                          ncp: int = DEFAULT_NCP,
                          window_s: float | None = None,
@@ -910,6 +935,25 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
     observed = _af._observations(prepared, names, censoring)
     n_k = mech.n_constants
     bounds = _fit.constant_bounds(mech)
+
+    # Held constants: boxed to PIN_HALF_WIDTH about their stated value, and
+    # removed from the covariance's parameter block. Resolved through the same
+    # `fit.resolve_pins` the shooting path uses, so a name means the same thing
+    # on both routes and a derived constant is refused the same way -- a hold on
+    # a thermodynamically closed constant would be overwritten by the closure at
+    # every iterate rather than honoured.
+    held_at = _fit.resolve_pins(mech, pins)
+    for pos, value in held_at.items():
+        lo = max(float(bounds[pos, 0]), value - PIN_HALF_WIDTH)
+        hi = min(float(bounds[pos, 1]), value + PIN_HALF_WIDTH)
+        if not lo < hi:
+            raise ValueError(
+                f"holding {mech.constant_names[pos]} at {value:g} puts it outside "
+                f"its own bounds [{bounds[pos,0]:g}, {bounds[pos,1]:g}]")
+        bounds[pos] = (lo, hi)
+    free_idx = [j for j in range(n_k) if j not in held_at]
+    if not free_idx:
+        raise ValueError("every constant is held; there is nothing to fit")
 
     # THE WINDOW IS THE COST LEVER (brief section 11.1): variables scale with
     # the transcribed horizon, so a full 260 s record is ~400k of them where a
@@ -1036,8 +1080,13 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
     cost, x, tr, best_start, wall, best_status = best
     log10_best = np.asarray(x["log10_k"], dtype=float).reshape(-1)
 
-    residuals, jacobian, cov_free = covariance_from_kkt(tr, x, observed, n_k)
-    stderr_free = np.sqrt(np.clip(np.diag(cov_free), 0.0, np.inf))
+    residuals, jacobian, cov_free = covariance_from_kkt(tr, x, observed, n_k,
+                                                        free_idx=free_idx)
+    stderr_reduced = np.sqrt(np.clip(np.diag(cov_free), 0.0, np.inf))
+    # A held constant reports zero variance, which is what every other path in
+    # this package means by a pinned slot: informational, not an identification.
+    stderr_free = np.zeros(n_k)
+    stderr_free[np.asarray(free_idx, dtype=int)] = stderr_reduced
 
     per_channel_r2 = {}
     plain_parts = []
@@ -1066,6 +1115,25 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
             / np.outer(scale_vec, scale_vec)
     np.fill_diagonal(correlation, 1.0)
 
+    # A constant the optimiser drove ONTO a bound during the solve is not the
+    # same object as one we deliberately held, and in the output they look
+    # identical: both report a narrow interval. One is a measurement, the other
+    # is an active constraint. Flagged here rather than left to the reader,
+    # because the narrow one is the flattering one.
+    at_bounds = [j for j in free_idx
+                 if min(abs(log10_best[j] - bounds[j, 0]),
+                        abs(log10_best[j] - bounds[j, 1])) < 1e-4]
+    for j in at_bounds:
+        stderr_free[j] = np.inf
+
+    held_positions = sorted(held_at)
+    # A held slot carries zero variance, and zero width would read as a perfect
+    # measurement in the exact flag M9 is counted in. `fit.fit_run` shipped that
+    # bug once; it is not shipping here.
+    identifiable = [bool(h < _fit.IDENTIFIABLE_HALF_WIDTH_DECADES)
+                    and j not in held_at and j not in at_bounds
+                    for j, h in enumerate(half_width)]
+
     unusable = ~np.isfinite(stderr_free)
     return _fit.FitResult(
         spec_id=mech.spec_id,
@@ -1079,15 +1147,18 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
         correlation=correlation,
         covariance=full_cov,
         constant_names=tuple(mech.constant_names),
-        pinned_indices=[n_k],
+        pinned_indices=[n_k] + held_positions,
         r_squared=per_channel_r2.get("CO2", next(iter(per_channel_r2.values()))),
         n_points=len(residuals),
         residual_sum_of_squares=float(plain @ plain),
         objective_sum_of_squares=float(residuals @ residuals),
         censoring=censoring,
-        identifiable=[bool(h < _fit.IDENTIFIABLE_HALF_WIDTH_DECADES)
-                      for h in half_width],
+        identifiable=identifiable,
         converged=best_status in ("optimal", "feasible"),
+        # The certificate slot, filled with this solver's own measure of
+        # "did it actually solve the equations" so one admissibility rule
+        # covers both routes.
+        newton_residual_max=_LAST_VIOLATION["value"],
         message=(f"per-channel R2: "
                  + ", ".join(f"{n}={v:.4f}" for n, v in per_channel_r2.items())
                  + f"; {SOLVER_NAME}: {best_status}, {len(tr.boundaries) - 1} elements, "
