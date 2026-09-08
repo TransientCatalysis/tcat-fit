@@ -39,6 +39,7 @@ from tcat_analysis.sdk.ensemble import Ensemble
 from . import (axial_fit as axial_fit_mod, calibrate,
                campaign as campaign_mod, data,
                design as design_mod, fit as fitting,
+               integrate as _int,
                mechanism as mech_mod, product, report as report_mod)
 
 CONVERTER = "ms-csv"
@@ -170,8 +171,17 @@ def _design_hashed(args, params: dict) -> dict:
     off: when Rioux supplies real limits the table changes, and every design
     computed under the old one must remain distinguishable rather than being
     silently superseded.
+
+    `design_budget_s` is the one deliberate EXCLUSION, joining `--resume-from`
+    as a parameter that cannot change what a committed artifact says. It is a
+    wall-clock ceiling that makes scoring REFUSE rather than truncate, so a run
+    either produces the whole design or produces nothing; two budgets that both
+    complete produce byte-identical output. Hashing it would split one result
+    across as many ids as people had patience, which is the opposite of what
+    content addressing is for. Its cost is real and stated: raising it is how a
+    slow posterior gets designed for, and the refusal message says so.
     """
-    out = dict(params)
+    out = {k: v for k, v in params.items() if k != "design_budget_s"}
     out.setdefault("criterion", args.criterion)
     out.setdefault("protocol", args.protocol)
     out.setdefault("n_candidates", args.n_candidates)
@@ -240,7 +250,7 @@ def _design(ctx: RunContext) -> None:
     mech = _resolve_mechanism(ctx, model)
     ctx.log(f"designing against mechanism {mech.spec_id}")
 
-    if report.get("parameterisation") == "arrhenius-detailed-balance":
+    if report.get("parameterisation") in campaign_mod.JOINT_PARAMETERISATIONS:
         _design_thermo(ctx, mech, report, criterion)
         return
 
@@ -769,7 +779,7 @@ def _fit_arguments(p: argparse.ArgumentParser) -> None:
     # under the two derivative rules are different computations and must not
     # share an id. Artifacts minted as "backward-euler" carry the old rule in
     # their parameters, truthfully.
-    p.add_argument("--solver", default="backward-euler-damped",
+    p.add_argument("--solver", default=None,
                    help="transient integrator (identity includes the derivative "
                         "rule). Axial specs also accept kvaerno5-diffrax: the same "
                         "equations under an error-controlled ESDIRK method whose "
@@ -836,7 +846,16 @@ def _fit_hashed(args, params: dict) -> dict:
     out = dict(params)
     out.setdefault("model", args.model)
     out.setdefault("method", args.method)
-    out.setdefault("solver", args.solver)
+    # `solver` is hashed ONLY when named, because its default differs by path:
+    # the bed's is `backward-euler-damped`, the gradientless step's is the
+    # 20x20 Newton budget. A single argparse default cannot be right for both,
+    # and baking one into the hash made every gradientless fit record a solver
+    # name its own branch then ignored -- one computation reachable under
+    # several ids. Canonicalising the default away is the `start=best` and
+    # `channels=co2` treatment: unspecified and explicitly-default are one
+    # computation under one id, per path.
+    if args.solver is not None:
+        out.setdefault("solver", args.solver)
     out.setdefault("rtol", args.rtol)
     out.setdefault("dt", args.dt)
     out.setdefault("multistart", args.multistart)
@@ -1079,6 +1098,35 @@ def _fit(ctx: RunContext) -> None:
         return
 
     _check_weighting(ctx, path="differential")
+
+    # THE GRADIENTLESS SOLVER, which until 2026-09-04 this branch ignored while
+    # `_fit_hashed` hashed it -- one computation reachable under several ids,
+    # the mirror image of fragile point 2 and cheap only by comparison.
+    #
+    # The name carries the implicit-solve budget because the budget changes the
+    # trajectory: the retired `-6x6` value left four of five B29 temperatures
+    # with backward-Euler residuals of 0.04-9.06 against a 1e-6 admissibility
+    # threshold, and an unconverged trajectory outfits any solution of the
+    # equations. Both values are kept so artifacts minted under either stay
+    # reproducible.
+    solver = str(ctx.parameters.get("solver") or _int.DEFAULT_SOLVER)
+    if solver == "backward-euler-damped":
+        # The axial spelling. Refused rather than aliased: it named the 6+6
+        # budget here, and silently promoting it to 20+20 would change what a
+        # recorded id means.
+        raise ToolError(
+            "solver 'backward-euler-damped' is the AXIAL name; the "
+            "gradientless path names its Newton budget because the budget "
+            f"changes the trajectory. Use one of {sorted(_int.NEWTON_BUDGETS)} "
+            f"(default {_int.DEFAULT_SOLVER}).")
+    if solver not in _int.NEWTON_BUDGETS:
+        raise ToolError(
+            f"unknown gradientless solver {solver!r}; expected one of "
+            f"{sorted(_int.NEWTON_BUDGETS)}")
+    ctx.log(f"solver {solver} "
+            f"(Newton budget {_int.NEWTON_BUDGETS[solver]}, admissibility "
+            f"{_int.NEWTON_ADMISSIBLE:g})")
+
     seeds = None
     if anchor_report is not None:
         seeds = _embedded_seeds(ctx, mech, runs, anchor_report)
@@ -1090,6 +1138,7 @@ def _fit(ctx: RunContext) -> None:
         max_nfev=int(ctx.parameters.get("max_nfev", 600)),
         censoring=censoring,
         seeds=seeds,
+        solver=solver,
     )
     for r in results:
         ctx.log(f"{r.label}: R2={r.r_squared:.4f}, "
@@ -1186,9 +1235,9 @@ def _design_discriminate(ctx: RunContext) -> None:
     for index in range(2):
         directory = ctx.input_path(index)
         report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
-        if report.get("parameterisation") != "arrhenius-detailed-balance":
+        if report.get("parameterisation") not in campaign_mod.JOINT_PARAMETERISATIONS:
             raise ToolError(
-                f"{ctx.inputs[index]} is not an arrhenius-detailed-balance "
+                f"{ctx.inputs[index]} is not a joint detailed-balance "
                 "fit. Discrimination candidates sweep temperature, so both "
                 "competitors must be posteriors that can PREDICT any "
                 "candidate temperature; a per-temperature fit cannot."
@@ -1317,16 +1366,27 @@ def _design_thermo(ctx: RunContext, mech, report, criterion) -> None:
     ctx.log(f"scoring {len(grid)} candidates over the thermochemistry block "
             f"(tau={tau:.1f})")
 
-    scored, prior_sd, _ = campaign_mod.score_candidates(
-        model, result, grid, targets=targets, tau=tau,
-        dt=float(ctx.parameters.get("dt", 0.05)))
+    # A wall-clock budget that REFUSES rather than truncates. Truncating would
+    # make the artifact's content depend on machine speed while its id did not,
+    # which is exactly what content addressing is for. So this decides whether
+    # an artifact is committed at all -- and is therefore NOT hashed, because it
+    # cannot change what a committed artifact says.
+    try:
+        scored, prior_sd, reduction = campaign_mod.score_candidates(
+            model, result, grid, targets=targets, tau=tau,
+            dt=float(ctx.parameters.get("dt", 0.05)),
+            budget_s=float(ctx.parameters.get("design_budget_s", 900.0)),
+            log=ctx.log)
+    except campaign_mod.DesignBudgetExceeded as exc:
+        raise ToolError(str(exc)) from exc
     sequence, final_sd = campaign_mod.greedy_campaign(
-        result, scored, targets=targets, tau=tau, n_runs=3)
+        result, scored, targets=targets, tau=tau, n_runs=3,
+        free=reduction["free"], f_prior=reduction["f_prior"])
     best = scored[0]
 
     winner = dict(best["candidate"])
     winner["notes"] = (
-        "DESIGNED by tcat-design-coox (arrhenius-detailed-balance posterior, "
+        f"DESIGNED by tcat-design-coox ({report.get('parameterisation')} posterior, "
         f"ds-optimal over the thermochemistry block) against {ctx.inputs[0]}. "
         f"Ds gain per target {best['ds_gain_per_target']:.2f}x. Temperature is "
         "a design variable under this parameterisation; the bounds are "
@@ -1345,7 +1405,7 @@ def _design_thermo(ctx: RunContext, mech, report, criterion) -> None:
               if np.isfinite(prior_sd[i]) and prior_sd[i] > 1e-15]
     (ctx.workdir / "design-report.json").write_text(json.dumps({
         "criterion": "ds-optimal",
-        "parameterisation": "arrhenius-detailed-balance",
+        "parameterisation": report.get("parameterisation"),
         "spec_id": mech.spec_id,
         "posterior_from": ctx.inputs[0],
         "parameters": list(model.names),
@@ -1353,6 +1413,17 @@ def _design_thermo(ctx: RunContext, mech, report, criterion) -> None:
         "tau_samples": tau,
         "bounds": design_mod.PROTOTYPE_BOUNDS,
         "n_candidates": len(scored),
+        # What the criterion RESTS ON, beside what it recommends. `held` is the
+        # leave-out set the estimates are biased by; `bounded_by_box_not_data`
+        # names the parameters the data has not located inside their own
+        # admissible range, so the prior that bounds them is the specification's
+        # box rather than any measurement. A reader deciding whether to believe
+        # a gain needs both.
+        "held_at_current_values": reduction["held"],
+        "bounded_by_box_not_data": reduction["box_capped"],
+        "prior": ("fit covariance + maximum-entropy Gaussian matched to each "
+                  "parameter's admissible range (Chaloner & Verdinelli 1995; "
+                  "Franceschini & Macchietto 2008)"),
         "ranking": [
             {"rank": i + 1,
              "temperature_C": s["candidate"]["base_conditions"]["temperature_K"] - 273.15,
@@ -1377,7 +1448,11 @@ def _design_thermo(ctx: RunContext, mech, report, criterion) -> None:
         },
         "caveats": (
             "Local design at the current estimate, on a ridged landscape: "
-            "gain MAGNITUDES are not forecasts, and the extreme-temperature "
+            "gains are bounded by the box prior, so a gain near 1 means the "
+            "designed run does not locate that target inside its admissible "
+            "range -- an honest null, not a scoring failure. Gain magnitudes "
+            "remain local predictions rather than forecasts, and the "
+            "extreme-temperature "
             "recommendation is simultaneously the strongest test of the "
             "Arrhenius/detailed-balance structure -- an extrapolation, and "
             "deliberately so."
@@ -1417,7 +1492,7 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
     censoring = ctx.parameters.get("censoring", "ignore")
     _check_weighting(ctx, path="axial")
 
-    solver = str(ctx.parameters.get("solver", "backward-euler-damped"))
+    solver = str(ctx.parameters.get("solver") or "backward-euler-damped")
     simultaneous_options = {}
     if "element_s" in ctx.parameters:
         simultaneous_options["element_s"] = float(ctx.parameters["element_s"])
@@ -1507,7 +1582,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
     multistart = int(ctx.parameters.get("multistart", 4))
     max_nfev = int(ctx.parameters.get("max_nfev", 300))
 
-    solver = str(ctx.parameters.get("solver", "backward-euler-damped"))
+    solver = str(ctx.parameters.get("solver") or "backward-euler-damped")
     model = campaign_mod.build_from_spec(mech, axial_runs)
     prepared = []
     for run in axial_runs:
@@ -1564,7 +1639,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
 
     (ctx.workdir / "report.json").write_text(json.dumps({
         "spec_id": mech.spec_id,
-        "parameterisation": "arrhenius-detailed-balance",
+        "parameterisation": model.parameterisation,
         "reactor": dict(reactor),
         "channels_fitted": list(axial_fit_mod.FIT_CHANNELS[mode]),
         "gas_parents": model.gas_parents,
@@ -1586,6 +1661,20 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
                         for (label, _), a in zip(families, attempts)},
         "jacobian_was_finite": bool(result.jacobian_was_finite),
         "jacobian_source": result.jacobian_source,
+        # Whether each variance may be quoted as an interval -- a separate claim
+        # from the variance itself, carried so no reader has to infer it from
+        # the magnitude. See derivcheck.beyond_linearization.
+        "beyond_linearization": [bool(v) for v in result.beyond_linearization],
+        # The manifold at this solution, recorded so `tcat-design` consumes it
+        # instead of forming a second opinion about which directions are flat.
+        "geometry": dict(getattr(result, "geometry", {}) or {}),
+        "direction_half_widths": [float(v) for v in result.direction_half_widths],
+        # No `direction_rises` here, deliberately: `fit_joint_axial` does not
+        # call `derivcheck.quadratic_validity`, so there is nothing to report
+        # and an empty list would read as "no direction failed" rather than
+        # "nobody asked". The gradientless joint path DOES compute it, which
+        # means the axial joint's intervals are missing a guard the others
+        # have -- recorded as a gap, not papered over with a default.
         "derivative_audit": result.derivative_audit,
         "converged": bool(result.converged),
         "message": result.message,
@@ -1682,7 +1771,7 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
 
     (ctx.workdir / "report.json").write_text(json.dumps({
         "spec_id": mech.spec_id,
-        "parameterisation": "arrhenius-detailed-balance",
+        "parameterisation": model.parameterisation,
         "gas_parents": model.gas_parents,
         "gas_data_source": mech.document["thermodynamics"]["gas_data_source"],
         "parameters": list(result.names),
@@ -1703,6 +1792,19 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
                         for (label, _), a in zip(families, attempts)},
         "jacobian_was_finite": bool(result.jacobian_was_finite),
         "jacobian_source": result.jacobian_source,
+        # Whether each variance may be quoted as an interval -- a separate claim
+        # from the variance itself, carried so no reader has to infer it from
+        # the magnitude. See derivcheck.beyond_linearization.
+        "beyond_linearization": [bool(v) for v in result.beyond_linearization],
+        # The manifold at this solution, recorded so `tcat-design` consumes it
+        # instead of forming a second opinion about which directions are flat.
+        "geometry": dict(getattr(result, "geometry", {}) or {}),
+        "direction_half_widths": [float(v) for v in result.direction_half_widths],
+        # Measured-over-predicted residual rise per live direction. The joint
+        # result has carried this since the arbiter landed; only the per-run
+        # writer was reporting it, so joint reports silently lacked a field
+        # their consumers already guard for (`summaries.audit_table`).
+        "direction_rises": [float(v) for v in result.direction_rises],
         "derivative_audit": result.derivative_audit,
         "converged": bool(result.converged),
         "message": result.message,

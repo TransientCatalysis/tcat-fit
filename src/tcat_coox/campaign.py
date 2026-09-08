@@ -61,6 +61,14 @@ DEFAULT_BOUNDS = {
     "dS_J": (-250.0, 0.0),
 }
 
+#: The two joint (multi-temperature, detailed-balance) parameterisations a
+#: model-spec's `thermodynamics` block may declare. Anything that reads a fit
+#: report to decide "is this a joint posterior?" tests membership here rather
+#: than equality with one name: the report writers used to stamp the DEFAULT
+#: name whatever the spec said, which labelled every TST fit as Arrhenius in
+#: its own artifact (found 2026-09-07 auditing notebook 3).
+JOINT_PARAMETERISATIONS = ("arrhenius-detailed-balance", "tst-detailed-balance")
+
 #: Bounds for the TST parameterisation's activation parameters.
 #:
 #: These are the point of that parameterisation and they should be argued about
@@ -710,7 +718,7 @@ def at_observed(run, rate):
                        _jnp.asarray(run.grid_t), rate)
 
 
-def rank_joint(model, result, *, censoring="ignore"):
+def rank_joint(model, result):
     """Rank the JOINT fit's parameters by orthogonalised sensitivity.
 
     The per-temperature ranking answers "what can this run estimate", and it
@@ -722,6 +730,9 @@ def rank_joint(model, result, *, censoring="ignore"):
     Ranked on the AUDITED Jacobian at the optimum, for the reason `fit.rank_at`
     gives: a ranking is an ordering of sensitivity columns, so a Jacobian wrong
     in its soft directions would order the parameters by the derivative's error.
+
+    No `censoring` argument, deliberately: the joint residual has no censoring
+    branch, so accepting one would be a knob wired to nothing.
 
     Returns ``(audit, RankResult)``.
     """
@@ -810,6 +821,16 @@ class JointFitResult:
     #: Jacobian the covariance was built from.
     jacobian_source: str = "unaudited"
     derivative_audit: dict = None
+    #: Per parameter: does its variance lean on a direction the local quadratic
+    #: cannot describe? The variance is still reported; this says whether it may
+    #: be quoted as an interval. Two claims, kept apart on purpose.
+    beyond_linearization: list = field(default_factory=list)
+    direction_rises: list = field(default_factory=list)
+    #: See fit.FitResult.geometry -- the design consumes this rather than
+    #: re-deriving which directions the data does not resolve.
+    geometry: dict = field(default_factory=dict)
+    #: 95% half-width of every live singular direction, widest first, in decades.
+    direction_half_widths: list = field(default_factory=list)
     #: Parameters HELD at a value rather than estimated, name -> value. Their
     #: covariance rows are zero, which is why they must be reported as held and
     #: never read as "determined to zero uncertainty".
@@ -939,10 +960,27 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     # Free to correct here, unlike in the other fitters: this branch has raised
     # a NameError since it was written, so no artifact has ever been minted
     # through it and there is nothing to re-hash.
+    refused_columns = list(audit.unusable_columns
+                           if audit.verdict != "unverifiable" else range(jac.shape[1]))
     cov_free, _stderr, artifact = _derivcheck.guarded_covariance(
-        audit.jacobian, s2, at_bounds=active,
-        unusable_extra=audit.unusable_columns
-        if audit.verdict != "unverifiable" else range(jac.shape[1]))
+        audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
+    # Separate claim, same exclusion set: see derivcheck.beyond_linearization.
+    beyond_free, direction_half_widths = _derivcheck.beyond_linearization(
+        audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
+    # And the narrow-and-wrong half, which the width guard structurally cannot
+    # see -- see derivcheck.quadratic_validity and CLAUDE.md fragile 43.
+    unquadratic, direction_rises = _derivcheck.quadratic_validity(
+        residual_np, np.asarray(best.x), audit.jacobian, s2, at_bounds=active,
+        unusable_extra=refused_columns)
+    beyond_free = beyond_free | unquadratic
+
+    # The joint manifold, same single determination -- see
+    # `derivcheck.solution_geometry`. Named against the FREE positions, because
+    # a geometry indexed against a different set than the covariance it
+    # describes is the defect it exists to prevent.
+    geometry = _derivcheck.solution_geometry(
+        audit.jacobian, s2, [model.names[i] for i in free_positions],
+        unusable_extra=refused_columns, at_bounds=active)
     if artifact.any():
         cov_free[artifact, :] = 0.0
         cov_free[:, artifact] = 0.0
@@ -953,6 +991,8 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     # as missing -- which is what lets the two be compared row by row.
     cov = np.zeros((model.n_params, model.n_params))
     cov[np.ix_(free_positions, free_positions)] = cov_free
+    beyond = np.zeros(model.n_params, dtype=bool)
+    beyond[free_positions] = beyond_free
     theta_full = np.asarray(pack(best.x))
 
     per_run_r2, pos = [], 0
@@ -972,6 +1012,10 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         jacobian_was_finite=jac_finite,
         jacobian_source=audit.jacobian_source,
         derivative_audit=audit.as_dict(),
+        beyond_linearization=[bool(v) for v in beyond],
+        direction_rises=direction_rises,
+        geometry=geometry,
+        direction_half_widths=direction_half_widths,
     )
 
 
@@ -997,7 +1041,31 @@ def prbs_candidate(*, temperature_C, register_length, bit_period_s,
     }
 
 
-def score_candidates(model, result, candidates, *, targets, tau, dt=0.1):
+class DesignBudgetExceeded(RuntimeError):
+    """Scoring cost more wall clock than the caller allowed.
+
+    Raised, never used to truncate. A budget that stopped early and committed
+    whatever it had would make the artifact depend on how fast the machine was
+    -- two runs of the same command producing different content under one id,
+    which is the property content addressing exists to rule out. So the budget
+    decides whether an artifact is committed AT ALL, and the id keeps meaning
+    what it says.
+    """
+
+
+def _scatter_diag(values, free, n):
+    """Reduced-space per-parameter numbers, back in full-space order.
+
+    A held parameter reads `inf`, not zero: the design did not shrink it and
+    saying so as "no uncertainty" is the one reading that must not be available.
+    """
+    out = np.full(n, np.inf)
+    out[np.asarray(free, dtype=int)] = values
+    return out
+
+
+def score_candidates(model, result, candidates, *, targets, tau, dt=0.1,
+                     budget_s=None, log=None):
     """Bayesian-augmented Ds scoring of candidates INCLUDING their temperature.
 
     `targets` are indices into model.names -- the physically meaningful block
@@ -1007,6 +1075,8 @@ def score_candidates(model, result, candidates, *, targets, tau, dt=0.1):
     valid nearby, which is the standing argument for running the loop
     sequentially rather than designing once.
     """
+    import time
+
     import jax
     import jax.numpy as jnp
 
@@ -1014,16 +1084,165 @@ def score_candidates(model, result, candidates, *, targets, tau, dt=0.1):
     clean = _int.clean_surface(model.mech)
     _, _, _, _, iscale = model.slices()
 
+    say = log or (lambda _s: None)
     sigma2_eff = (result.rss / max(result.n_points - model.n_params, 1)) * tau
-    f_prior = np.linalg.pinv(result.covariance * tau)
-    v_prior = np.linalg.pinv(f_prior)
 
-    targets = _designable_targets(v_prior, targets, model.names)
-    ds_prior = _logdet(v_prior[np.ix_(targets, targets)])
+    # LEAVE OUT, THEN INVERT -- the published order, and the opposite of what
+    # this did until 2026-09-03.
+    #
+    # Eghtesadi & McAuley compare three treatments of a non-invertible Fisher
+    # information matrix in sequential MBDoE: leave the offending parameters out
+    # and design on a reduced, full-rank FIM (LO); pseudo-invert the full FIM
+    # (PI); or an ad-hoc optimisation-free rule. Their measured conclusion is
+    # that a reduced FIM with full rank "leads to more reliable model
+    # predictions for a variety of cases than the alternative approach using the
+    # pseudoinverse of the FIM" (AIChE J. 2016, 10.1002/aic.15096; the three-way
+    # comparison is IECR 2018, 10.1021/acs.iecr.8b03047).
+    #
+    # This took the PI route and paid for it twice. `fit_joint` writes `inf` on
+    # the covariance diagonal for a parameter the guard refused -- an honest
+    # statement that the data does not bound it -- and `np.linalg.pinv` on such
+    # a matrix does not raise: LAPACK's SVD fails to converge and SPINS.
+    # Measured on the TST joint fit, where 14 of 19 parameters have unbounded
+    # prior variance: one 19x19 pinv ran over five minutes without returning,
+    # and the design burned 2h15m of a notebook execution before it was killed.
+    # A hang is the worst failure shape available, because it reads as progress.
+    #
+    # WHAT IT COSTS, since it is not free: holding the left-out parameters makes
+    # every estimate here BIASED by however wrong those held values are. Kim &
+    # Lee (Comput. Chem. Eng. 2022, 10.1016/j.compchemeng.2022.107667) put the
+    # criterion on the mean squared error of exactly this biased estimator
+    # rather than on variance alone, warning that it "can be negatively affected
+    # by erroneous initial guesses". Ds here is still a variance criterion, so
+    # the bias is CARRIED rather than optimised against -- `held` is returned so
+    # a caller can name the values it rests on. The MSE form is the documented
+    # next step and the subset half already exists in `estimability.py` (Yao et
+    # al. 2003; Wu, McAuley & Harris, IECR 2011, 10.1021/ie202352f).
+    # AND A CAUTION THE OPTIMISM DESERVES. Transtrum et al. (PLoS Comput. Biol.
+    # 12(12) 2016, e1005227) show that on SLOPPY models -- which this one
+    # demonstrably is, with 14 of 19 parameters unbounded at the joint optimum --
+    # designing complementary experiments can "inadvertently make details that
+    # were omitted from the model become relevant". Parameters then become
+    # estimable while the model acquires systematic error and ends up LESS
+    # predictive than it was in the sloppy regime. So a successful design here
+    # is not self-evidently progress: it is a hypothesis that the model survives
+    # the experiment it asked for, and the discrimination criterion beside this
+    # one is the check on that rather than an alternative to it.
+    cov = np.asarray(result.covariance, dtype=float) * tau
+    box = np.asarray(model.upper) - np.asarray(model.lower)
+    diag = np.diag(cov)
+    # WHAT GETS LEFT OUT, and what deliberately does NOT.
+    #
+    # Only what makes the matrix non-invertible: a non-finite prior variance, or
+    # a numerically zero one (a parameter pinned at a bound, whose column the
+    # fit zeroed). That is the LO rule as published, and no more.
+    #
+    # A merely WIDE prior stays in. A first version of this excluded any
+    # parameter whose prior 95% interval was wider than its own admissible box,
+    # which sounds prudent and is backwards: a badly determined parameter is
+    # precisely what a design exists to improve, and excluding it leaves the
+    # criterion nothing to do. On the TST joint fit that rule reduced the
+    # designable set to `log10_scale` alone. The incoherence it was written to
+    # prevent -- gains of 1e9, and six of eight predicted intervals WIDENING as
+    # data was added -- came from pseudo-inverting a singular matrix, not from
+    # wide priors: with f_prior positive definite on the reduced set and f_cand
+    # positive semi-definite, v_post <= v_prior holds by construction, so a
+    # widening interval is now unrepresentable rather than merely unlikely.
+    # THE FREE SET COMES FROM THE FIT, not from a second opinion formed here.
+    #
+    # Until 2026-09-07 this re-derived it from covariance invertibility while
+    # the fit derived it from orthogonalisation, and the two disagreed on the
+    # same optimum and the same Jacobian: the fit called dSact_k4 / dSact_k5 /
+    # dS_CO2* unrankable, this called dSact_k2 / dSact_k4 / dHact_k4
+    # non-invertible -- one name in common out of six, with dS_CO2* named
+    # unrankable by the fit and used as a Ds TARGET here. The design was
+    # optimising to shrink a direction the fit already knew was absent.
+    #
+    # `solution_geometry` is now that single determination, recorded in the fit
+    # artifact. Consuming it makes the disagreement unrepresentable rather than
+    # unlikely. The invertibility test survives as a NECESSARY extra condition,
+    # because a covariance carrying `inf` cannot be inverted whatever the
+    # geometry says -- and inverting one is what hung this function for 2h15m.
+    invertible = (np.isfinite(cov).all(axis=0) & np.isfinite(diag)
+                  & (diag > 1e-30))
+    recorded = getattr(result, "geometry", None) or {}
+    if recorded.get("free"):
+        by_name = {n: i for i, n in enumerate(model.names)}
+        from_fit = np.zeros(len(model.names), dtype=bool)
+        for name in recorded["free"]:
+            if name in by_name:
+                from_fit[by_name[name]] = True
+        estimable = invertible & from_fit
+        dropped = [model.names[i] for i in np.where(invertible & ~from_fit)[0]]
+        if dropped:
+            say(f"  the fit's geometry excludes {dropped} that the covariance "
+                "alone would have kept; deferring to the fit")
+    else:
+        # A fit minted before geometry was recorded. Fall back, and SAY so --
+        # silently reverting to the second opinion is how the two drifted.
+        say("  no geometry recorded on this fit; falling back to covariance "
+            "invertibility, which is the pre-2026-09-07 rule and may disagree "
+            "with the fit's own estimability reading")
+        estimable = invertible
+    free = np.where(estimable)[0]
+    wide = [model.names[i] for i in free
+            if diag[i] > (box[i] / (2 * 1.96)) ** 2]
+    held = [model.names[i] for i in np.where(~estimable)[0]]
+    if len(free) == 0:
+        raise ValueError(
+            "no parameter's prior variance is both finite and inside its own "
+            "admissible range at this estimate; nothing a local design can "
+            "improve")
+    if held:
+        import warnings
+
+        warnings.warn(
+            f"designing on a reduced parameter set: holding {held} at their "
+            "current values, because the data does not bound them inside their "
+            "own range. Estimates of the rest are biased by however wrong those "
+            "held values are (Kim & Lee 2022).", stacklevel=3)
+    say(f"  leaving out {len(held)} of {len(cov)} parameters; designing on "
+        f"{[model.names[i] for i in free]}")
+    if wide:
+        say(f"  of those, {len(wide)} start wider than their own admissible "
+            f"range and are the ones with most to gain: {wide}")
+
+    position = {int(j): i for i, j in enumerate(free)}
+    targets = [t for t in targets if estimable[t]]
+    if not targets:
+        raise ValueError(
+            "every requested design target was left out as unestimable; the "
+            f"reduced set is {[model.names[i] for i in free]}")
+    red = [position[t] for t in targets]
+    # The prior is the fit's own curvature PLUS each parameter's box; see
+    # `box_information` for why a determinant ratio needs the second term.
+    f_data = np.linalg.pinv(cov[np.ix_(free, free)])
+    f_box = box_information(model.lower, model.upper, free)
+    f_prior = f_data + f_box
+    v_prior = np.linalg.pinv(f_prior)
+    ds_prior = _logdet(v_prior[np.ix_(red, red)])
+    capped = [model.names[j] for i, j in enumerate(free)
+              if np.linalg.pinv(f_data)[i, i] > 1.0 / f_box[i, i]]
+    if capped:
+        say(f"  {len(capped)} parameter(s) start wider than their own "
+            f"admissible range, so the box is what bounds them rather than "
+            f"the data: {capped}")
 
     theta_star = jnp.asarray(result.theta)
     scored = []
-    for cand in candidates:
+    started = time.monotonic()
+    for index, cand in enumerate(candidates):
+        if budget_s is not None and time.monotonic() - started > budget_s:
+            raise DesignBudgetExceeded(
+                f"scored {index} of {len(candidates)} candidates in "
+                f"{time.monotonic() - started:.0f} s, over the {budget_s:.0f} s "
+                "budget. Scoring one candidate means a forward-mode Jacobian "
+                "over every parameter through a full trajectory, so cost scales "
+                "with the candidate's duration, 1/dt, and the stiffness of the "
+                "constants the posterior implies at that candidate's "
+                "TEMPERATURE -- an extrapolated temperature on a barrierless "
+                "step is the expensive case. Raise --param design_budget_s, cut "
+                "--param n_candidates, or coarsen --param dt.")
         t_K = cand["base_conditions"]["temperature_K"]
         gas = np.array([thermo.gas_gibbs(name, t_K) for name in model.mech.gas])
         # Recompute the parent-frame gas term at the CANDIDATE's temperature.
@@ -1035,33 +1254,48 @@ def score_candidates(model, result, candidates, *, targets, tau, dt=0.1):
             k = 10.0 ** model.log10_constants(theta, t_K, gas_term)
             return 10.0 ** theta[iscale] * production(k, y, dt, clean, "CO2")
 
+        began = time.monotonic()
         pred = np.asarray(predict(theta_star))
         jac = np.asarray(jax.jacfwd(predict)(theta_star))
+        say(f"  candidate {index + 1}/{len(candidates)} "
+            f"({t_K - 273.15:.0f} C, {len(y)} steps) "
+            f"scored in {time.monotonic() - began:.1f} s")
         if not (np.isfinite(pred).all() and np.isfinite(jac).all()):
             # A candidate the model cannot integrate at (an extrapolated
             # temperature blowing up a stiff mode) carries no usable
             # information -- score it as such rather than letting one NaN
             # poison the greedy accumulation for every candidate after it.
             scored.append({"candidate": cand, "ds_gain_per_target": 0.0,
-                           "posterior_sd": np.sqrt(np.clip(np.diag(v_prior), 0, np.inf)),
+                           "posterior_sd": _scatter_diag(
+                               np.sqrt(np.clip(np.diag(v_prior), 0, np.inf)),
+                               free, len(cov)),
                            "information": np.zeros_like(f_prior),
                            "dir_ratio": float("nan"),
                            "note": "model not integrable at this candidate"})
             continue
-        f_cand = jac.T @ jac / sigma2_eff
+        # The candidate's information is taken on the SAME reduced set, so the
+        # sum is full rank and the inverse is an inverse rather than a pinv of a
+        # singular matrix.
+        jac_red = jac[:, free]
+        f_cand = jac_red.T @ jac_red / sigma2_eff
         v_post = np.linalg.pinv(f_prior + f_cand)
         scored.append({
             "candidate": cand,
             "ds_gain_per_target": float(np.exp(
-                (ds_prior - _logdet(v_post[np.ix_(targets, targets)]))
-                / len(targets))),
-            "posterior_sd": np.sqrt(np.clip(np.diag(v_post), 0, np.inf)),
+                (ds_prior - _logdet(v_post[np.ix_(red, red)])) / len(red))),
+            "posterior_sd": _scatter_diag(
+                np.sqrt(np.clip(np.diag(v_post), 0, np.inf)), free, len(cov)),
             "information": f_cand,
             "dir_ratio": float(np.max(np.abs(pred - pred[-1]))
                                / np.sqrt(sigma2_eff)),
         })
     scored.sort(key=lambda s: -s["ds_gain_per_target"])
-    return scored, np.sqrt(np.clip(np.diag(v_prior), 0, np.inf)), ds_prior
+    return (scored,
+            _scatter_diag(np.sqrt(np.clip(np.diag(v_prior), 0, np.inf)),
+                          free, len(cov)),
+            {"ds_prior": ds_prior, "free": [int(i) for i in free],
+             "held": held, "wide": wide, "f_prior": f_prior,
+             "box_capped": capped})
 
 
 def predicted_divergence(competitors, candidates, *, dt=0.1,
@@ -1138,24 +1372,79 @@ def predicted_divergence(competitors, candidates, *, dt=0.1,
     return scored
 
 
-def greedy_campaign(result, scored, *, targets, tau, n_runs=3):
+def greedy_campaign(result, scored, *, targets, tau, n_runs=3, free=None,
+                    f_prior=None):
+    """Sequential Ds over the reduced set.
+
+    `f_prior` is `score_candidates`'s own prior matrix, passed through rather
+    than rebuilt. Rebuilding it here is how the pseudo-inverse defect came to
+    live in both functions at once and had to be fixed twice; the box prior
+    would divide the same way, and two functions disagreeing about the prior
+    would make the greedy campaign's gains incomparable with the ranking's.
+    """
     """Pick experiments one at a time, each against the accumulated posterior.
 
     Reuses the information matrices `score_candidates` already computed, so
     the sequence costs nothing extra. Greedy, not optimal -- and candidates
     may repeat, which is itself informative: replication at an extreme
     temperature IS the classic design for a slope.
+
+    `free` is the reduced parameter set `score_candidates` designed on, and it
+    must be passed: the information matrices in `scored` are on THAT set, and
+    the prior has to be reduced the same way or the two do not conform. Leaving
+    it out was the second home of the same defect -- this function pseudo-
+    inverted the FULL covariance, which for a fit with any parameter on a bound
+    contains `inf`, and LAPACK's SVD then spins rather than raising. Fixing it
+    in `score_candidates` alone moved the hang here rather than removing it.
     """
-    f_run = np.linalg.pinv(result.covariance * tau)
+    cov = np.asarray(result.covariance, dtype=float) * tau
+    if free is None:
+        diag = np.diag(cov)
+        free = np.where(np.isfinite(cov).all(axis=0) & np.isfinite(diag)
+                        & (diag > 1e-30))[0]
+    free = np.asarray(free, dtype=int)
+    position = {int(j): i for i, j in enumerate(free)}
+    full_targets = [t for t in targets if t in position]
+    dropped = [t for t in targets if t not in position]
+    if dropped:
+        # Named, and a warning rather than a failure: a target whose prior
+        # curvature is zero or non-finite is one no local design can act on,
+        # but the others still can be. Naming it is the whole point -- the
+        # symptom without it is every candidate scoring +inf and greedy
+        # reporting "no candidate works", two steps from the cause.
+        import warnings
+
+        warnings.warn(
+            "dropped design targets with zero or non-finite prior curvature "
+            f"(nothing a local design can improve): "
+            f"{[result.names[t] for t in dropped]}", stacklevel=2)
+    if not full_targets:
+        raise ValueError(
+            "every requested target has zero prior curvature at this estimate; "
+            "there is nothing a local design can improve. The reduced set is "
+            f"{[result.names[i] for i in free]}")
+    targets = [position[t] for t in full_targets]
+    f_run = (np.asarray(f_prior, dtype=float) if f_prior is not None
+             else np.linalg.pinv(cov[np.ix_(free, free)]))
+    if f_run.shape != (len(free), len(free)):
+        raise ValueError(
+            f"f_prior is {f_run.shape} on a reduced set of {len(free)}; pass "
+            "the matrix score_candidates returned, on its own free set")
     v0 = np.linalg.pinv(f_run)
-    targets = _designable_targets(v0, targets, result.names)
     ds0 = _logdet(v0[np.ix_(targets, targets)])
     chosen = []
     for _ in range(n_runs):
         best, best_ds = None, np.inf
         for s in scored:
-            ds = _logdet(np.linalg.pinv(f_run + s["information"])
-                         [np.ix_(targets, targets)])
+            # `information` may be full-space (a caller scoring by hand, and the
+            # regression tests) or already reduced (from `score_candidates`).
+            # Accept both rather than making the reduction an implicit contract
+            # between two functions -- that coupling is what put the same
+            # pseudo-inverse defect in both of them.
+            info = np.asarray(s["information"])
+            if info.shape[0] != len(free):
+                info = info[np.ix_(free, free)]
+            ds = _logdet(np.linalg.pinv(f_run + info)[np.ix_(targets, targets)])
             # Strict comparison against inf never admits a NaN, so a candidate
             # whose information is poisoned cannot be chosen -- but if EVERY
             # candidate is, say so instead of crashing on best[None].
@@ -1165,7 +1454,7 @@ def greedy_campaign(result, scored, *, targets, tau, n_runs=3):
             # Carry the diagnosis in the error: this fired three times from a
             # kernel whose state could not be reproduced outside it, and each
             # round trip cost a full notebook execution.
-            info_finite = sum(bool(np.isfinite(s["information"]).all())
+            info_finite = sum(bool(np.isfinite(np.asarray(s["information"])).all())
                               for s in scored)
             raise RuntimeError(
                 "no candidate yields a finite posterior on the target block. "
@@ -1175,42 +1464,17 @@ def greedy_campaign(result, scored, *, targets, tau, n_runs=3):
                 f"candidates={len(scored)} of which finite information="
                 f"{info_finite}, tau={tau!r}"
             )
-        f_run = f_run + best["information"]
+        best_info = np.asarray(best["information"])
+        if best_info.shape[0] != len(free):
+            best_info = best_info[np.ix_(free, free)]
+        f_run = f_run + best_info
         chosen.append({**best,
                        "cumulative_gain_per_target":
                            float(np.exp((ds0 - best_ds) / len(targets)))})
-    final_sd = np.sqrt(np.clip(np.diag(np.linalg.pinv(f_run)), 0, np.inf))
+    final_sd = _scatter_diag(
+        np.sqrt(np.clip(np.diag(np.linalg.pinv(f_run)), 0, np.inf)),
+        free, len(cov))
     return chosen, final_sd
-
-
-def _designable_targets(v_prior, targets, names):
-    """Targets a LOCAL design can actually act on.
-
-    A target whose prior variance is exactly zero is not "perfectly known" --
-    it is a direction the fit's Jacobian had no curvature for (typically a
-    parameter pinned at a bound whose non-finite column was zeroed, with a
-    warning, by fit_joint). Its row makes the target block singular, which
-    turns EVERY candidate's Ds into +inf and reads as "no candidate works" --
-    a failure two steps removed from its cause. A local design cannot help
-    such a direction, so it is dropped, visibly, and designing continues on
-    the rest.
-    """
-    kept = [t for t in targets if np.isfinite(v_prior[t, t])
-            and v_prior[t, t] > 1e-30]
-    dropped = [t for t in targets if t not in kept]
-    if dropped:
-        import warnings
-
-        warnings.warn(
-            "dropped design targets with zero local curvature (cannot be "
-            f"designed for from this estimate): {[names[t] for t in dropped]}",
-            stacklevel=3)
-    if not kept:
-        raise ValueError(
-            "every requested target has zero prior curvature at this "
-            "estimate; there is nothing a local design can improve"
-        )
-    return kept
 
 
 def _effective_gas(model):
@@ -1227,6 +1491,54 @@ def _effective_gas(model):
             nu[gas_index[gas]] = coefficient
         rows.append(nu + model.ads_stoich[s] @ parent_matrix)
     return np.vstack(rows)
+
+
+#: Coverage of the box a Gaussian prior is matched to. 1.96 sigma each side, so
+#: the prior's 95% interval IS the admissible range -- the parameter is asserted
+#: to lie in its own published bounds, and nothing narrower is claimed.
+BOX_PRIOR_Z = 1.96
+
+
+def box_information(lower, upper, free):
+    """Prior information from each parameter's own admissible range.
+
+    WHY A LOCAL DESIGN NEEDS ONE. Ds is a ratio of determinants, so it is only a
+    number about information if the prior it divides by is PROPER. On a sloppy
+    model most of the prior's directions are near-null, and the ratio then
+    measures the distance from unbounded rather than anything the candidate did.
+    Measured on the TST joint fit 2026-09-04, with the prior taken from the fit's
+    covariance alone: a reported gain of 4.7e7 per target, and predicted 95%
+    intervals of 1.3e6 kJ/mol on dH_CO2* shrinking to 5.7e3 -- both figures
+    outside the parameter's whole admissible range, so neither is an interval.
+    The ranking was still usable and the magnitudes were not, which is a bad
+    state for a table someone reads.
+
+    WHY THE BOX IS THE RIGHT PRIOR AND NOT AN INVENTED ONE. The bounds are
+    already in the specification and already published physical ceilings
+    (`ACTIVATION_BOUNDS`, `DEFAULT_BOUNDS`); the fit is refused outside them. So
+    a parameter is ALREADY asserted to lie in its box before any datum is seen,
+    and a design that ignores that is claiming credit for information the
+    project had at the start. This is the standard Bayesian information matrix
+    of the MBDoE literature -- F_data + Sigma_prior^-1 (Chaloner & Verdinelli,
+    Stat. Sci. 10(3) 1995, 10.1214/ss/1177009939; Franceschini & Macchietto,
+    Chem. Eng. Sci. 63(19) 2008, 10.1016/j.ces.2007.11.034 sec. 3) -- with a
+    maximum-entropy Gaussian matched to the bounds rather than a sigma anyone
+    chose. It is also what keeps Eghtesadi & McAuley's leave-out honest: LO
+    removes only what cannot be inverted, and the box bounds what remains.
+
+    The consequence to expect, and it is the point rather than a disappointment:
+    a target the data has not located inside its own box cannot show a large
+    gain any more. That reads as the design failing and is the design reporting
+    honestly.
+    """
+    width = np.asarray(upper, dtype=float) - np.asarray(lower, dtype=float)
+    variance = (width[free] / (2 * BOX_PRIOR_Z)) ** 2
+    if not np.all(np.isfinite(variance) & (variance > 0)):
+        raise ValueError(
+            "a design target's admissible range is zero-width or non-finite, "
+            "so no proper prior can be formed from it; give the specification "
+            "real bounds")
+    return np.diag(1.0 / variance)
 
 
 def _logdet(matrix):
