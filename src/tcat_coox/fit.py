@@ -329,16 +329,55 @@ class FitResult:
     constant_names: tuple = ()
     message: str = ""
     identifiable: list[bool] = field(default_factory=list)
+    #: Per parameter: does this one's variance lean on a direction the local
+    #: quadratic cannot describe? The variance is still reported -- finite and
+    #: ordered -- but a True here means it must not be quoted as an interval.
+    #: See `derivcheck.beyond_linearization` for why the two are separate.
+    #: Carries BOTH refusals -- a direction too wide for the quadratic to
+    #: describe, and one whose claimed width the residual does not support.
+    beyond_linearization: list = field(default_factory=list)
+
+    #: Measured-over-predicted residual rise per live singular direction. 1 is
+    #: an exact quadratic; below 1 the Jacobian overstates sensitivity and the
+    #: interval is too tight, which is the failure no other field can show.
+    direction_rises: list = field(default_factory=list)
+
+    #: The local manifold at this solution: which parameters are free, the
+    #: relative singular values, and what each flat direction is MADE OF. The
+    #: single determination the design consumes as its prior, so the two cannot
+    #: disagree about which directions the data does not resolve.
+    geometry: dict = field(default_factory=dict)
+    #: 95% half-width of every live singular direction, widest first, in
+    #: decades. The evidence behind the mask above.
+    direction_half_widths: list = field(default_factory=list)
     #: Which Jacobian the covariance was built on, and the evidence: the
-    #: mint-time derivative audit (derivcheck.audit_jacobian). "ad-verified"
-    #: means finite differences corroborated the AD tangents at the optimum;
-    #: "fd" means they contradicted them and the covariance uses FD; "none"
-    #: means neither could be certified and every stderr is infinite.
+    #: mint-time derivative audit (derivcheck.audit_jacobian).
+    #: "ad-verified"  -- finite differences corroborated the AD tangents at the
+    #:                   optimum, which is the expectation once the primal
+    #:                   actually converges.
+    #: "ad-residual-arbitrated" -- AD and FD disagreed and the RESIDUAL decided
+    #:                   between them, because only the function can say which
+    #:                   linearisation describes it. Promotes AD on decisive
+    #:                   evidence only; a near-tie falls back below.
+    #: "fd"           -- FD contradicted AD and the covariance uses FD (the
+    #:                   audit's own verdict name for this is `fd-fallback`;
+    #:                   the two spellings are the same state). Also what a
+    #:                   near-tie returns, deliberately: a tie must change
+    #:                   nothing, and giving it its own column rule measured a
+    #:                   0.11-vs-24.7-decade swing between two calibrations of
+    #:                   one run.
+    #: "none"          -- neither could be certified and every stderr is infinite.
     jacobian_source: str = "unaudited"
     derivative_audit: dict = None
     #: Worst backward-Euler residual over the fitted trajectory at the optimum
     #: -- the integrator's convergence certificate.
     newton_residual_max: float = None
+    #: How many multistarts the admissibility gate refused, of how many ran.
+    #: Without these a reader cannot tell a fit where every start converged
+    #: from one whose winner is merely the best of what survived -- the gate
+    #: shaped the answer and left no trace in the artifact.
+    multistart_total: int = 0
+    multistart_refused: int = 0
     #: Closure-derived constants, one dict per derived slot (see
     #: thermo.derived_constants_report). Computed, not fitted -- and reported
     #: with BOTH uncertainty contributions, the fit's and the tables', because
@@ -387,6 +426,10 @@ class FitResult:
             "covariance": [[float(v) for v in row] for row in self.covariance]
             if self.covariance is not None else None,
             "identifiable": [bool(v) for v in self.identifiable],
+            "beyond_linearization": [bool(v) for v in self.beyond_linearization],
+            "direction_rises": [float(v) for v in self.direction_rises],
+            "geometry": dict(self.geometry),
+            "direction_half_widths": [float(v) for v in self.direction_half_widths],
             "derived_constants": list(self.derived_constants),
             "converged": bool(self.converged),
             "jacobian_source": self.jacobian_source,
@@ -394,6 +437,8 @@ class FitResult:
             "newton_residual_max": (float(self.newton_residual_max)
                                     if self.newton_residual_max is not None
                                     else None),
+            "multistart_total": int(self.multistart_total),
+            "multistart_refused": int(self.multistart_refused),
             "message": self.message,
         }
 
@@ -412,7 +457,7 @@ def resample(t, values, dt):
     return grid, np.interp(grid, t, values)
 
 
-def _make_residual(mech, run, censoring="ignore"):
+def _make_residual(mech, run, censoring="ignore", solver=None):
     """Residual function for one mechanism and one run, differentiable in JAX.
 
     Two treatments of a censored point, and the difference is not cosmetic.
@@ -461,7 +506,8 @@ def _make_residual(mech, run, censoring="ignore"):
         raise ValueError(
             f"censoring must be one of {CENSORING_TREATMENTS}, got {censoring!r}"
         )
-    _integrate, production = _int.compile_integrator(mech)
+    _integrate, production = _int.compile_integrator(
+        mech, solver or _int.DEFAULT_SOLVER)
     n_k = mech.n_constants
     theta0 = _int.clean_surface(mech)
     y = jnp.asarray(run.y)
@@ -494,7 +540,36 @@ def _make_residual(mech, run, censoring="ignore"):
         def _at_observed(rate):
             return jnp.interp(obs_t, grid_t, rate)
 
+    def _require_full_vector(log10_params):
+        """JAX CLAMPS an out-of-range index instead of raising. Guard the slot.
+
+        `log10_params[n_k]` is the scale. Hand this closure a vector of only
+        `n_k` entries -- the constants without the scale, which is the natural
+        mistake because every other API here takes exactly that -- and NumPy
+        would raise IndexError while `jnp` silently returns element `n_k - 1`.
+        The scale then reads the last RATE CONSTANT, the residual is computed
+        for a different model, and nothing anywhere says so.
+
+        It cost a full profile-likelihood run on 2026-09-04: every walk was
+        minimising the wrong function, and the only symptom was the profiler's
+        own `reference_moved` coming back at 100% -- a diagnostic that exists
+        for an unrelated reason and happened to catch this.
+
+        Costs nothing at run time: shapes are static under tracing, so this
+        raises while the graph is being built, not per evaluation.
+        """
+        shape = getattr(log10_params, "shape", None)
+        n = shape[0] if shape else len(log10_params)
+        if n != n_k + 1:
+            raise ValueError(
+                f"this residual takes {n_k + 1} values -- {n_k} log10 rate "
+                f"constants and then log10_scale -- but got {n}. A short vector "
+                "does not raise under JAX: the scale slot would silently read "
+                f"{'the last rate constant' if n == n_k else 'another element'}."
+            )
+
     def predict(log10_params):
+        _require_full_vector(log10_params)
         if cmap is not None:
             k = cmap.extend_log10(log10_params[:n_k])
         else:
@@ -504,6 +579,7 @@ def _make_residual(mech, run, censoring="ignore"):
             scale * production(k, y, run.dt, theta0, run.observed_species))
 
     def residual(log10_params):
+        _require_full_vector(log10_params)
         plain = predict(log10_params) - observed
         if not use_mask:
             return plain
@@ -517,6 +593,7 @@ def _make_residual(mech, run, censoring="ignore"):
 
     def newton_worst(log10_params):
         # The integrator's convergence certificate at one parameter vector.
+        _require_full_vector(log10_params)
         if cmap is not None:
             k = cmap.extend_log10(log10_params[:n_k])
         else:
@@ -528,7 +605,7 @@ def _make_residual(mech, run, censoring="ignore"):
 
 
 def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
-            x0=None, max_nfev=400, pins=None, censoring="ignore"):
+            x0=None, max_nfev=400, pins=None, censoring="ignore", solver=None):
     """Fit one mechanism to one run. Returns a FitResult.
 
     `fix_log10_scale` holds the scale factor at a value fitted elsewhere -- used
@@ -555,7 +632,8 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     `pinned` by name and value, which keeps the provenance visible even though
     it is not yet in the artifact id.
     """
-    _predict, residual_fn, newton_worst = _make_residual(mech, run, censoring)
+    _predict, residual_fn, newton_worst = _make_residual(
+        mech, run, censoring, solver=solver)
     n_k = mech.n_constants
 
     free_scale = fix_log10_scale is None
@@ -612,6 +690,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
 
     best = None
     failures = []
+    inadmissible = []
     for i, start in enumerate(starts):
         try:
             sol = optimize.least_squares(
@@ -628,10 +707,47 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         if not np.isfinite(sol.cost):
             failures.append(f"start {i}: non-finite cost")
             continue
+        # THE CONVERGENCE CERTIFICATE IS A GATE, NOT A FOOTNOTE.
+        #
+        # An unconverged trajectory is not a solution of the equations, and it
+        # is FREE TO FIT THE DATA BETTER than any solution can -- so an
+        # optimiser that is not told otherwise will hunt for one. Measured
+        # 2026-09-04 on B29 at the reported per-temperature optima under the
+        # 6x6 budget: worst residuals of 9.06 / 3.8e-2 / 1.33 / 8.45 at
+        # 186-210 C against a 1e-6 threshold, and at 186 C the unconverged
+        # point's RSS sat 11.8% BELOW the converged one at the same constants.
+        # The certificate was computed and recorded at the winner and gated
+        # nothing, which is how four of five published temperatures came to
+        # rest on trajectories that do not solve the model.
+        #
+        # The axial/PSU chain has taken the minimum over ADMISSIBLE starts
+        # since 2026-09-03 (`certificate_is_admissible`); this is the same rule
+        # on the path that lacked it.
+        certificate = float(newton_worst(pack(sol.x)))
+        if not np.isfinite(certificate) or certificate > _int.NEWTON_ADMISSIBLE:
+            failures.append(
+                f"start {i}: inadmissible -- worst Newton residual "
+                f"{certificate:.3g} exceeds {_int.NEWTON_ADMISSIBLE:g}, so the "
+                "trajectory is not a solution of the model and its lower cost "
+                "is not evidence about the constants")
+            inadmissible.append((certificate, sol))
+            continue
         if best is None or sol.cost < best.cost:
             best = sol
 
     if best is None:
+        if inadmissible:
+            # Named separately: "every start failed to integrate" and "every
+            # start converged to a non-solution" need different fixes, and
+            # reporting them identically sends the reader to the wrong one.
+            worst = min(c for c, _s in inadmissible)
+            raise RuntimeError(
+                f"{mech.spec_id} on {run.label}: all {len(starts)} multistarts "
+                f"reached INADMISSIBLE trajectories -- the best worst-residual "
+                f"was {worst:.3g} against a {_int.NEWTON_ADMISSIBLE:g} "
+                "threshold. The implicit solve is not converging at these "
+                "constants; raise the solver's Newton budget rather than the "
+                "tolerance.\n  " + "\n  ".join(failures))
         raise RuntimeError(
             f"{mech.spec_id} on {run.label}: all {len(starts)} multistarts failed:\n  "
             + "\n  ".join(failures)
@@ -652,6 +768,8 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     lo_f, hi_f = lo[free_positions], hi[free_positions]
     active = [i for i in range(p_count)
               if min(abs(best.x[i] - lo_f[i]), abs(hi_f[i] - best.x[i])) < 1e-3]
+    refused_columns = list(audit.unusable_columns
+                           if audit.verdict != "unverifiable" else range(p_count))
     cov, stderr, _undetermined = _derivcheck.guarded_covariance(
         audit.jacobian, s2, at_bounds=active,
         # `unusable_columns`, NOT `unverifiable_columns`. The two agree except on
@@ -663,8 +781,34 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         # this leaves 8, and its refusal set was decided by a ratio test that
         # degenerates when AD and FD are simply unrelated -- which is the
         # gradientless path's normal condition, not an edge case.
-        unusable_extra=audit.unusable_columns
-        if audit.verdict != "unverifiable" else range(p_count))
+        unusable_extra=refused_columns)
+
+    # WHETHER a variance may be quoted as an interval is a separate claim from
+    # what the variance is, so it is carried separately rather than folded into
+    # the number. Same exclusion set, passed from one variable, because a mask
+    # indexed against a different free set than the variances it qualifies is
+    # the defect it exists to prevent.
+    beyond, direction_half_widths = _derivcheck.beyond_linearization(
+        audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
+
+    # AND THE OTHER HALF. `beyond_linearization` refuses a direction that is
+    # null or enormous; nothing checked a SMALL half-width against the function
+    # it approximates, and that is the one that reads as a good result and ships.
+    # Measured 2026-09-04: two fits inside each other's 95% region, 7.7 decades
+    # apart in k5, one reporting it unbounded and the other to 0.017 decades.
+    # Two residual evaluations per direction, at the optimum only.
+    unquadratic, direction_rises = _derivcheck.quadratic_validity(
+        residual_np, best.x, audit.jacobian, s2, at_bounds=active,
+        unusable_extra=refused_columns)
+    beyond = beyond | unquadratic
+
+    # THE MANIFOLD AT THIS SOLUTION, computed once and recorded so the design
+    # consumes it rather than re-deriving it by a different rule. See
+    # `derivcheck.solution_geometry` for the disagreement that motivated it.
+    slot_names_free = [slot_names[i] for i in free_positions]
+    geometry = _derivcheck.solution_geometry(
+        audit.jacobian, s2, slot_names_free,
+        unusable_extra=refused_columns, at_bounds=active)
 
     denom = np.outer(stderr, stderr)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -693,6 +837,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     full_stderr[free_positions] = stderr
     full_cov = np.zeros((n_k + 1, n_k + 1))
     full_cov[np.ix_(free_positions, free_positions)] = cov
+    # A pinned slot is not "beyond the linearisation" -- it was never estimated.
+    full_beyond = np.zeros(n_k + 1, dtype=bool)
+    full_beyond[free_positions] = beyond
 
     log10_k = full_values[:n_k]
     k_stderr = full_stderr[:n_k]
@@ -728,7 +875,13 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
                       for i, h in enumerate(half_width)],
         jacobian_source=audit.jacobian_source,
         derivative_audit=audit.as_dict(),
+        beyond_linearization=[bool(v) for v in full_beyond],
+        direction_half_widths=direction_half_widths,
+        direction_rises=direction_rises,
+        geometry=geometry,
         newton_residual_max=newton_worst(pack(best.x)),
+        multistart_total=len(starts),
+        multistart_refused=len(inadmissible),
     )
     if mech.derived_names:
         result.derived_constants = _thermo.derived_constants_report(mech, result)
@@ -736,7 +889,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
 
 
 def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
-                 censoring="ignore", seeds=None):
+                 censoring="ignore", seeds=None, solver=None):
     """Fit one mechanism to every run, sharing one site-count scale factor.
 
     The anchor run is fitted with the scale free; the others are then refitted
@@ -764,7 +917,7 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
     anchor = fit_run(mech, runs[anchor_index],
                      x0=None if seeds is None else [seeds[anchor_index]],
                      n_multistart=n_multistart,
-                     max_nfev=max_nfev, censoring=censoring)
+                     max_nfev=max_nfev, censoring=censoring, solver=solver)
     results = {anchor_index: anchor}
 
     order = sorted(range(len(runs)),
@@ -779,7 +932,7 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
         results[i] = fit_run(
             mech, runs[i], x0=x0, fix_log10_scale=anchor.log10_scale,
             n_multistart=max(2, n_multistart // 2), max_nfev=max_nfev,
-            censoring=censoring,
+            censoring=censoring, solver=solver,
         )
 
     return [results[i] for i in range(len(runs))], anchor.log10_scale

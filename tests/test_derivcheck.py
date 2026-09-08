@@ -389,3 +389,56 @@ def test_no_minting_path_refuses_columns_on_the_discarded_tangent():
                 line = text[:call.start()].count("\n") + 1
                 offenders.append(f"{name}:{line}: passes unverifiable_columns")
     assert not offenders, "\n".join(offenders)
+
+
+def test_the_mask_and_the_variances_describe_the_same_free_set():
+    """The mask qualifies the variances, so it must be indexed against them.
+
+    `guarded_covariance` and `beyond_linearization` each decide which columns are
+    in play. If those decisions could differ, the mask would qualify a different
+    free set than the numbers it applies to -- the same class of defect as
+    reading a covariance off columns the guard refused (fragile 23b), and just as
+    invisible. They share `_excluded_columns` for exactly this reason; this pins
+    that they agree on a case where columns are dropped for BOTH available
+    reasons at once.
+    """
+    rng = np.random.default_rng(11)
+    J = rng.normal(size=(40, 5))
+    J[:, 3] = 1e-9 * J[:, 0]            # a near-null direction
+    J[:, 4] = np.inf                    # an unusable column
+    s2 = 1e-4
+    at_bounds = [1]
+
+    _cov, stderr, _undet = dc.guarded_covariance(J, s2, at_bounds=at_bounds)
+    mask, halves = dc.beyond_linearization(J, s2, at_bounds=at_bounds)
+
+    assert len(mask) == len(stderr) == 5
+    # Every column excluded from the covariance is excluded from the mask's
+    # free set too, and reads as "not an interval" rather than as silently fine.
+    assert mask[4], "an unusable column must not read as quotable"
+    assert mask[1], "a parameter held at a bound must not read as quotable"
+    assert not np.isfinite(stderr[4]) and not np.isfinite(stderr[1])
+    # And the directions that survived are reported widest-first as evidence.
+    assert halves == sorted(halves, reverse=True)
+
+
+def test_a_wide_direction_is_flagged_without_destroying_the_ordering():
+    """The whole point of the mask: keep the numbers, qualify them.
+
+    Reporting `inf` for an unresolved direction loses which of two unresolved
+    parameters is closer to being measurable -- the ordering a design criterion
+    needs. Keeping the variance finite and flagging it separately keeps both.
+    """
+    J = np.zeros((8, 3))
+    J[:, 0] = 1.0
+    J[:, 1] = 1e-3 * np.array([1., -1, 1, -1, 1, -1, 1, -1])
+    J[:, 2] = 1e-5 * np.arange(8)
+    s2 = 1e-4
+    _cov, stderr, _u = dc.guarded_covariance(J, s2)
+    mask, halves = dc.beyond_linearization(J, s2)
+
+    assert np.isfinite(stderr).all(), "no variance is discarded"
+    assert stderr[1] < stderr[2], "the ordering between the two weak ones survives"
+    assert mask[2], "the widest direction's parameter is flagged"
+    assert not mask[0], "a well-determined parameter is not"
+    assert max(halves) > dc.DETERMINED_HALF_WIDTH_DECADES

@@ -51,6 +51,27 @@ CONVERGENCE_FACTOR = 0.5
 #: derivative error -- nothing can be certified from such a column.
 DIVERGENCE_FACTOR = 2.0
 
+#: How decisively the residual must prefer one Jacobian before the winner's own
+#: column rules are trusted. Below this the verdict is `arbitration-tied` and the
+#: refusals are the UNION of what either side would refuse.
+#:
+#: The cliff this removes was measured 2026-09-04 at B29 186 C. Two calibrations
+#: of the same run scored AD 0.594 / FD 0.613 and AD 0.617 / FD 0.617 -- a 3%
+#: difference in the deciding quantity -- and landed on opposite verdicts. Those
+#: verdicts refuse different column sets (`fd-fallback` drops FD's unstable
+#: columns; `ad-arbitrated` drops only runaways), so the reported median interval
+#: came out 0.11 decades one way and 24.7 the other, and the paired clamp
+#: comparison read a treatment effect that was entirely this coin flip.
+#: A near-tie means the residual does not know which linearisation is right, and
+#: the safe reading of "do not know" is neither side's permissions.
+ARBITER_DECISIVE_RATIO = 1.5
+
+#: How many of the stiffest live directions the residual-rise arbiter scores.
+#: These are the directions that set the TIGHT intervals, which is where a
+#: Jacobian scale error does its damage; the flat ones are already handled by
+#: the width guards. Four keeps the arbiter at ~16 residual evaluations.
+ARBITER_DIRECTIONS = 4
+
 #: A column whose sensitivity is below this fraction of the largest column's
 #: carries no measurable signal; rank, not the audit, is what speaks to it.
 ABSENT_COLUMN_FRACTION = 1e-12
@@ -161,6 +182,16 @@ class DerivativeAudit:
         rank test already reports its parameter unbounded.
         """
         bad = set(int(i) for i in self.runaway_columns)
+        if self.verdict == "ad-arbitrated":
+            # The arbitration already ruled, and it ruled on evidence these
+            # per-column flags do not have: the residual itself. Every one of
+            # them -- `unverifiable`, `disagreeing`, `unstable` -- is computed
+            # from the finite differences, and this verdict exists precisely
+            # because those finite differences were found to be the broken side.
+            # Refusing AD columns on their say-so would undo the arbitration
+            # with the evidence it overruled. Runaway columns still go, since
+            # that test is a magnitude check on the AD column itself.
+            return sorted(bad)
         if self.verdict == "fd-fallback":
             # The FD Jacobian is what will be used, so what disqualifies a
             # column is ITS OWN instability. `unverifiable` is a verdict about
@@ -192,6 +223,7 @@ class DerivativeAudit:
     @property
     def jacobian_source(self) -> str:
         return {"verified": "ad-verified",
+                "ad-arbitrated": "ad-residual-arbitrated",
                 "fd-fallback": "fd",
                 "unverifiable": "none"}[self.verdict]
 
@@ -316,12 +348,162 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
                                runaway_columns=_runaway_for("unverifiable"),
                                **columns)
     if disagreeing.any():
+        # ASK THE FUNCTION, not the other estimator.
+        #
+        # AD-versus-FD agreement can only ever say the two differ; it cannot say
+        # WHICH is wrong, and this path assumed the finite differences. On the
+        # gradientless integrator that assumption is backwards. Measured
+        # 2026-09-04, B29 200 C: FD column norms fall monotonically toward AD as
+        # the step grows (k1: 0.535 at h=0.003, 0.377 at 0.01, 0.100 at 0.03 and
+        # 0.1, against AD's 0.0992), so BOTH audit steps sit inside the
+        # micro-discontinuity regime of fragile point 16 and both FD estimates
+        # are inflated 4-9x. The audit therefore found a disagreement it had
+        # manufactured, adopted the contaminated Jacobian, and discarded the
+        # correct one -- minting intervals ~5x too tight at three of the five
+        # temperatures, and convicting AD because FD was the referee.
+        #
+        # The residual is the arbiter that cannot be fooled that way: whichever
+        # Jacobian's own quadratic actually predicts the rise in the objective is
+        # the one describing this function. Widening the steps would only move
+        # the arbitrary choice, since the norms have still not converged at 0.1.
+        n_res = len(r0_fine)
+        n_par = j_ad.shape[1]
+        rss0 = float(r0_fine @ r0_fine)
+        s2_hat = rss0 / max(n_res - n_par, 1)
+        ad_score = rise_score(residual, x_hat, j_ad, s2_hat, rss0)
+        fd_score = rise_score(residual, x_hat, fd_fine, s2_hat, rss0)
+        evidence["rise_score_ad"] = float(ad_score)
+        evidence["rise_score_fd"] = float(fd_score)
+
+        def _off(score):
+            """Distance from a perfect quadratic, symmetric in log."""
+            if not np.isfinite(score) or score <= 0:
+                return np.inf
+            return abs(np.log(score))
+
+        if np.isinf(_off(fd_score)) and np.isinf(_off(ad_score)):
+            return DerivativeAudit("unverifiable", j_ad, max_error,
+                                   max_instability,
+                                   runaway_columns=_runaway_for("unverifiable"),
+                                   **columns)
+        # A NEAR-TIE IS NOT A SELECTION. See ARBITER_DECISIVE_RATIO: when the two
+        # scores sit within that factor the residual has not distinguished them,
+        # and granting the nominal winner its own permissive column rules turns a
+        # 3% difference into an order of magnitude in every reported width.
+        decisive = (max(_off(ad_score), _off(fd_score))
+                    >= np.log(ARBITER_DECISIVE_RATIO) + min(_off(ad_score),
+                                                            _off(fd_score)))
+        if not decisive:
+            # A TIE FALLS BACK TO THE BEHAVIOUR THAT PRE-DATES THE ARBITER.
+            # This branch only ever PROMOTES the AD tangent, and only when the
+            # residual decisively prefers it; anything short of that keeps
+            # `fd-fallback` with all of its column rules intact.
+            #
+            # The first version of the tie invented a third column rule, and
+            # inventing one was the mistake. The two confident verdicts refuse
+            # different sets for good reasons -- `fd-fallback` drops FD's
+            # unstable columns because those ARE the numbers in use, while
+            # `ad-arbitrated` drops only runaways because every other flag comes
+            # from the finite differences it overruled -- so a near-tie that
+            # picked the permissive set turned a 3% difference in evidence into
+            # an order of magnitude in every width. Measured 2026-09-04, B29
+            # 186 C: two calibrations of ONE run scored AD 0.594 / FD 0.613 and
+            # AD 0.617 / FD 0.617, landed on opposite verdicts, and reported
+            # median intervals of 0.11 decades against 24.7. Falling back needs
+            # no new rule and cannot regress anything that worked before.
+            return DerivativeAudit("fd-fallback", fd_fine, max_error,
+                                   max_instability,
+                                   runaway_columns=_runaway_for("fd-fallback"),
+                                   **columns)
+        if _off(ad_score) < _off(fd_score):
+            return DerivativeAudit("ad-arbitrated", j_ad, max_error,
+                                   max_instability,
+                                   runaway_columns=_runaway_for("verified"),
+                                   **columns)
         return DerivativeAudit("fd-fallback", fd_fine, max_error,
                                max_instability,
                                runaway_columns=_runaway_for("fd-fallback"),
                                **columns)
     return DerivativeAudit("verified", j_ad, max_error, max_instability,
                            runaway_columns=_runaway_for("verified"), **columns)
+
+
+def rise_score(residual, x_hat, jacobian, s2, rss0, *,
+               n_dirs=ARBITER_DIRECTIONS):
+    """How well a Jacobian's own quadratic predicts the residual it approximates.
+
+    Along a singular direction of ``jacobian`` with singular value sigma,
+    stepping out by t raises the residual sum of squares by exactly
+    ``(sigma * t)**2`` if the linearisation is right. So step there and divide.
+    A score of 1 is a Jacobian whose quadratic is exact over its own 95%
+    half-width; below 1 it OVERSTATES sensitivity and its intervals are too
+    tight; above 1 it understates, which is merely conservative.
+
+    Returned as the median over the stiffest live directions, because one
+    direction can cross a micro-discontinuity and jump.
+    """
+    jacobian = np.asarray(jacobian, dtype=float)
+    x_hat = np.asarray(x_hat, dtype=float)
+    # A NON-FINITE JACOBIAN IS AN ANSWER, NOT AN EXCEPTION.
+    #
+    # LAPACK raises "SVD did not converge" on a matrix containing NaN or inf,
+    # and this is called from `audit_jacobian` AFTER the fit has completed --
+    # so the crash destroys a finished optimum and reports nothing about why.
+    # It arrives routinely rather than exceptionally: the FD probe steps
+    # 0.01-0.03 decades, which at these optima is far enough to leave the region
+    # where the model integrates, and the probe columns come back non-finite.
+    # Reported by the PSU session 2026-09-06, where it took down two
+    # error-controlled fits and a two-hour cell, and where it turned out to be
+    # the mechanism behind every "non-finite Jacobian" verdict that campaign had
+    # recorded.
+    #
+    # NaN is the right value rather than a raise or a zero: `_off()` in the
+    # arbiter maps a non-finite score to infinite distance, so the side whose
+    # probe left the domain simply loses the arbitration to the side that did
+    # not -- which is the correct outcome, and is exactly the case where the
+    # analytic tangent is fine and only the finite differences failed.
+    if not np.isfinite(jacobian).all():
+        return float("nan")
+    _u, sigma, vt = np.linalg.svd(jacobian, full_matrices=False)
+    top = float(sigma.max(initial=0.0))
+    live = np.where(sigma > RANK_RTOL * max(top, 1e-300))[0][:n_dirs]
+    if len(live) == 0:
+        return float("nan")
+    root_s2 = np.sqrt(max(float(s2), 0.0))
+    scores = []
+    for i in live:
+        t = 1.96 * root_s2 / sigma[i]
+        step = t * vt[i]
+        got = []
+        for sign in (+1.0, -1.0):
+            r = np.asarray(residual(x_hat + sign * step), dtype=float)
+            value = float(r @ r)
+            got.append(value - rss0 if np.isfinite(value) else np.inf)
+        predicted = (sigma[i] * t) ** 2
+        if predicted > 0:
+            scores.append(min(got) / predicted)
+    return float(np.median(scores)) if scores else float("nan")
+
+
+def _excluded_columns(jacobian, unusable_extra, at_bounds):
+    """The columns a covariance must not be formed on, and those merely held.
+
+    Shared by `guarded_covariance` and `beyond_linearization` so the two cannot
+    disagree about which columns are in play -- if they did, the mask would be
+    indexed against a different free set than the variances it qualifies, which
+    is the same class of defect as reading a covariance off columns the guard
+    refused (fragile point 23b).
+    """
+    n_params = jacobian.shape[1]
+    column_scale = np.abs(jacobian).max(axis=0, initial=0.0)
+    unusable = (~np.isfinite(jacobian).all(axis=0)) | \
+        (column_scale > COLUMN_SCALE_LIMIT)
+    for i in unusable_extra:
+        unusable[int(i)] = True
+    held = np.zeros(n_params, dtype=bool)
+    for i in at_bounds:
+        held[int(i)] = True
+    return unusable, held
 
 
 def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=()):
@@ -361,14 +543,7 @@ def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=()):
     """
     jacobian = np.asarray(jacobian, dtype=float)
     n_params = jacobian.shape[1]
-    column_scale = np.abs(jacobian).max(axis=0, initial=0.0)
-    unusable = (~np.isfinite(jacobian).all(axis=0)) | \
-        (column_scale > COLUMN_SCALE_LIMIT)
-    for i in unusable_extra:
-        unusable[int(i)] = True
-    held = np.zeros(n_params, dtype=bool)
-    for i in at_bounds:
-        held[int(i)] = True
+    unusable, held = _excluded_columns(jacobian, unusable_extra, at_bounds)
 
     # A held parameter is NOT part of the parameter space, and zeroing its
     # column is not the same as removing it: the column stays in the
@@ -415,6 +590,262 @@ def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=()):
     return cov, stderr, undetermined
 
 
+def beyond_linearization(jacobian, s2, *, unusable_extra=(), at_bounds=(),
+                         determined_half_width=DETERMINED_HALF_WIDTH_DECADES,
+                         weight_tol=NULL_LEAK_TOL):
+    """Which parameters lean on a direction the local quadratic does not describe.
+
+    The COMPANION to `guarded_covariance`, and deliberately not folded into it.
+    That function answers *what is the variance*; this one answers *may that
+    variance be quoted as an interval*. They are different claims, and
+    collapsing them into one number is what put a 249.88-decade figure in a
+    results table and a gain of 4.8e9 in a design report.
+
+    Keeping the variance finite preserves two things `inf` destroys: the
+    ORDERING between two unresolved parameters, which is what tells you which is
+    closest to being measurable; and the ability to build a design target
+    subspace, which needs numbers rather than infinities. Keeping the mask
+    beside it means no consumer has to infer the verdict from the magnitude.
+
+    **Why a threshold in decades at all.** The covariance is a quadratic
+    approximation, and on this problem its measured validity radius is
+    HUNDREDTHS of a decade -- the soft Jacobian columns move by tens of per cent
+    between finite-difference steps of 0.01 and 0.03 (2026-08-29 audit). A
+    half-width of three decades is already a factor of 1e6 in the rate constant,
+    so a direction wider than that is not a wide interval; it is the
+    linearisation reporting outside its own domain. The default is generous on
+    purpose: it is the point past which the number is certainly meaningless, not
+    the point past which it is doubtful.
+
+    The test is per DIRECTION and inherited by every parameter with weight on
+    it, mirroring the null-space leak rule -- a parameter can carry a modest
+    marginal while leaning on a direction that is not there, and a per-parameter
+    width test would pass it.
+
+    Returns ``(mask, half_widths)``: a boolean over all parameters, and the 95%
+    half-width of every live singular direction, widest first, for the report.
+    """
+    jacobian = np.asarray(jacobian, dtype=float)
+    n_params = jacobian.shape[1]
+    unusable, held = _excluded_columns(jacobian, unusable_extra, at_bounds)
+    excluded = unusable | held
+    keep_cols = np.where(~excluded)[0]
+    mask = excluded.copy()
+    if len(keep_cols) == 0:
+        return mask, []
+
+    free_j = jacobian[:, keep_cols]
+    _u, sigma, vt = np.linalg.svd(free_j, full_matrices=False)
+    n_free = len(keep_cols)
+    if len(sigma) < n_free:
+        sigma = np.concatenate([sigma, np.zeros(n_free - len(sigma))])
+        vt = np.vstack([vt, np.zeros((n_free - vt.shape[0], n_free))])
+
+    live = sigma > RANK_RTOL * max(float(sigma.max(initial=0.0)), 1e-300)
+    root_s2 = np.sqrt(max(float(s2), 0.0))
+    half = np.where(live, 1.96 * root_s2 / np.where(live, sigma, 1.0), np.inf)
+
+    # A direction is refused when it is null (no information at any precision)
+    # or wider than the quadratic can describe. Both are "not an interval"; only
+    # the first is "no information".
+    refused = (~live) | (half > determined_half_width)
+    if refused.any():
+        leak = (vt[refused] ** 2).sum(axis=0)
+        mask[keep_cols] |= leak > weight_tol
+    return mask, [float(h) for h in np.sort(half[live])[::-1]]
+
+
+#: Roundoff allowance on the rise, as a fraction of the residual sum of squares.
+#:
+#: THE THRESHOLD IS ZERO, and that is a measured decision. A fractional cutoff
+#: was tried first -- refuse a direction climbing at less than a quarter of the
+#: predicted rate -- and it refused three of the four constants whose profiles
+#: came back BOUNDED AND NARROW (186 C: k1 0.064 -> profile 0.050 decades, k_1
+#: 0.074 -> 0.113, k_3 0.150 -> 0.050), a 75% false-refusal rate. The reason is
+#: specific and worth keeping: this objective's quadratic validity radius is
+#: HUNDREDTHS of a decade while its genuine half-widths are TENTHS, so the
+#: function is legitimately non-quadratic over the width being claimed and still
+#: perfectly well bounded there. A slow rise is evidence about curvature, not
+#: about whether a bound exists. What survives is the statement that cannot be
+#: argued with -- the residual does not rise at all -- and everything above it is
+#: reported as a number and refused by nobody.
+RISE_NOISE_FRACTION = 1e-9
+
+
+def quadratic_validity(residual, theta, jacobian, s2, *, unusable_extra=(),
+                       at_bounds=()):
+    """Does the residual rise over the width each PARAMETER claims for itself?
+
+    THE HALF `beyond_linearization` CANNOT SEE, and the more dangerous half.
+    That function refuses a direction whose half-width is ENORMOUS -- the
+    linearisation reporting from outside its own domain, loudly. This one
+    refuses a parameter whose half-width is SMALL and wrong, which reads as a
+    good result and therefore ships.
+
+    Measured 2026-09-04, B29 200 C, and it is why this exists. Two fits of the
+    same mechanism to the same campaign, differing only in a calibration floor,
+    landed 7.7 decades apart in k5 at residuals whose ratio is 1.0068 -- inside
+    the F-form 95% threshold of 1.0088, so each point sits in the other's
+    confidence region and neither is the better fit. One reported k5 unbounded.
+    The other reported a 95% interval of 0.017 decades, which cannot be true of
+    a parameter that moves 7.7 decades for no loss of fit: wrong by a factor of
+    ~450, and every existing guard passed it, because nothing checked the
+    quadratic against the function it approximates.
+
+    THE TEST IS PER PARAMETER, AND CONDITIONAL. Both choices are measured.
+
+    *Per parameter*, because the obvious design -- walk the Jacobian's singular
+    directions and let every parameter with weight on a bad one inherit the
+    refusal, as `beyond_linearization` does -- has a 75% false-refusal rate
+    here. One flat direction condemns everything with any weight on it, and at
+    186 C that discarded k1, k_1 and k_3, all three of whose profiles came back
+    BOUNDED AND NARROW (0.064 -> 0.050 decades, 0.074 -> 0.113, 0.150 -> 0.050).
+    A gate that refuses three real intervals to catch one fake one is not a gate.
+
+    *Conditional* -- every other parameter held while this one moves -- because
+    that is the direction of the inequality that makes the test sound. A profile
+    re-optimises the others and can only lower the residual, so
+    ``RSS_profile <= RSS_conditional``. If the CONDITIONAL slice does not rise,
+    the profile cannot either, and the claimed bound does not exist. The
+    converse does not hold, which is exactly why this is a necessary condition
+    and a profile remains the sufficient one.
+
+    So: step each parameter by its own 95% half-width, holding the rest, and
+    require the residual to rise at all. Two residual evaluations per parameter.
+    Everything between "does not rise" and "rises as predicted" is reported as a
+    number and refused by nobody -- this objective's quadratic validity radius is
+    hundredths of a decade while its genuine half-widths are tenths, so a slow
+    rise is evidence about curvature, not about whether a bound exists.
+
+    Returns ``(mask, rises)`` -- refusals over all parameters, and the measured
+    rise divided by what the quadratic predicts, per parameter, for the report.
+    """
+    jacobian = np.asarray(jacobian, dtype=float)
+    theta = np.asarray(theta, dtype=float)
+    unusable, held = _excluded_columns(jacobian, unusable_extra, at_bounds)
+    excluded = unusable | held
+    mask = excluded.copy()
+    keep_cols = np.where(~excluded)[0]
+    rises = [float("nan")] * len(theta)
+    if len(keep_cols) == 0:
+        return mask, rises
+
+    # The marginal half-widths the report will quote, on the same columns the
+    # covariance is built from -- so this judges the numbers actually shipped.
+    covariance, _stderr, _artifact = guarded_covariance(
+        jacobian, s2, unusable_extra=unusable_extra, at_bounds=at_bounds)
+    variance = np.diag(np.asarray(covariance, dtype=float))
+
+    r0 = np.asarray(residual(theta), dtype=float)
+    rss0 = float(r0 @ r0)
+    noise = RISE_NOISE_FRACTION * max(rss0, 0.0)
+    for j in keep_cols:
+        v = float(variance[j]) if j < len(variance) else np.inf
+        if not np.isfinite(v) or v <= 0:
+            continue                  # already unbounded; not this test's job
+        half = 1.96 * np.sqrt(v)
+        got = []
+        for sign in (+1.0, -1.0):
+            step = np.zeros_like(theta)
+            step[j] = sign * half
+            r = np.asarray(residual(theta + step), dtype=float)
+            value = float(r @ r)
+            got.append(value - rss0 if np.isfinite(value) else np.inf)
+        # An interval is TWO-sided: a parameter flat on one side is unbounded on
+        # that side however steeply it climbs on the other.
+        worst = min(got)
+        # What the quadratic promises over one MARGINAL half-width along a
+        # coordinate is the conditional curvature (J^T J)_jj times half^2 --
+        # not the 1.96^2 s^2 that holds along a singular direction.
+        gram_jj = float(jacobian[:, j] @ jacobian[:, j])
+        predicted = gram_jj * half ** 2
+        rises[j] = float(worst / predicted) if predicted > 0 else float("inf")
+        if worst <= noise:
+            mask[j] = True
+    return mask, rises
+
+
+#: A singular value below this fraction of the leading one is a flat direction.
+#: Matches the cut the PSU session's `robust_workflow.geometry` uses, so the two
+#: reactor models describe their manifolds on the same scale.
+FLAT_DIRECTION_CUT = 0.05
+
+
+def solution_geometry(jacobian, s2, names, *, unusable_extra=(), at_bounds=(),
+                      flat_cut=FLAT_DIRECTION_CUT):
+    """The local manifold structure at a solution -- computed ONCE, here.
+
+    WHY THIS EXISTS AS ONE FUNCTION. Until 2026-09-07 the fit and the design each
+    decided independently which directions the data does not resolve, by
+    different criteria, and they disagreed. Measured on the same optimum and the
+    same Jacobian: the fit's orthogonalisation called `dSact_k4`, `dSact_k5` and
+    `dS_CO2*` unrankable, while the design's leave-out named `dSact_k2`,
+    `dSact_k4` and `dHact_k4`. One name in common out of six -- and `dS_CO2*`,
+    which the fit says has no sensitivity at ANY position, was simultaneously one
+    of the design's eight Ds targets. The design was optimising to shrink a
+    direction the fit already knew was absent. It reached the right answer for
+    that target by an independent route, which is luck rather than soundness.
+
+    So: the geometry is a property of (model, data, theta-hat). It is computed
+    at fit time, recorded in the fit artifact, and CONSUMED by the design. The
+    design's own geometry -- at candidate data, which is a different object and
+    genuinely its work -- is computed there and nowhere else.
+
+    `free` is the set both must agree on: columns the guard kept and that carry
+    sensitivity. It is deliberately NOT the Yao ranking's cutoff, which is a
+    sequential ordering answering a different question (which parameter to add
+    next), and which stays reported alongside rather than folded in. One free
+    set, two readings of order.
+    """
+    jacobian = np.asarray(jacobian, dtype=float)
+    names = list(names)
+    unusable, held = _excluded_columns(jacobian, unusable_extra, at_bounds)
+    excluded = unusable | held
+    norms = np.linalg.norm(np.where(np.isfinite(jacobian), jacobian, 0.0), axis=0)
+    null = norms <= 0.0
+    free = [j for j in range(jacobian.shape[1]) if not excluded[j] and not null[j]]
+
+    report = {
+        "free": [names[j] for j in free],
+        "refused_by_guard": [names[j] for j in range(len(names)) if excluded[j]],
+        "null_columns": [names[j] for j in range(len(names)) if null[j]],
+        "flat_cut": float(flat_cut),
+    }
+    if len(free) < 2:
+        report.update(rank=len(free), n_flat=0, singular_values_relative=[],
+                      flat_directions=[],
+                      note="fewer than two informative directions; no manifold to describe")
+        return report
+
+    block = jacobian[:, free]
+    if not np.isfinite(block).all():
+        # Cannot decompose it, and saying so beats raising out of a completed
+        # fit -- the same LAPACK hazard `rise_score` carries.
+        report.update(rank=0, n_flat=0, singular_values_relative=[],
+                      flat_directions=[],
+                      note="the free block is not finite; no decomposition possible")
+        return report
+
+    _u, sigma, vt = np.linalg.svd(block, full_matrices=False)
+    top = float(sigma[0]) if len(sigma) and sigma[0] > 0 else 0.0
+    rel = (sigma / top) if top > 0 else np.zeros_like(sigma)
+    flat = rel < flat_cut
+    report.update(
+        rank=int((~flat).sum()),
+        n_flat=int(flat.sum()),
+        singular_values_relative=[float(v) for v in rel],
+        # WHAT each flat direction is made of, which is the part a reader can
+        # act on: "these three constants trade off against each other" is a
+        # statement about the chemistry, where "the rank is 5" is not.
+        flat_directions=[
+            {names[free[i]]: round(float(w), 3)
+             for i, w in enumerate(vt[k] / np.max(np.abs(vt[k])))
+             if abs(w) > 0.2}
+            for k in np.where(flat)[0]],
+    )
+    return report
+
+
 def determined_directions(jacobian, s2, names,
                           determined_half_width=DETERMINED_HALF_WIDTH_DECADES):
     """The combinations the data DOES determine, widest-first.
@@ -426,6 +857,12 @@ def determined_directions(jacobian, s2, names,
     linear algebra.
     """
     jacobian = np.asarray(jacobian, dtype=float)
+    # Same LAPACK hazard as `rise_score`, and the same resolution: a direction
+    # cannot be reported from a matrix with a non-finite entry, and saying so
+    # beats raising out of a completed fit. Callers already treat an empty list
+    # as "no determined directions", which is the honest reading here.
+    if not np.isfinite(jacobian).all():
+        return []
     _u, sigma, vt = np.linalg.svd(jacobian, full_matrices=False)
     out = []
     for i, s in enumerate(sigma):
