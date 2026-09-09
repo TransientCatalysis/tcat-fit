@@ -19,7 +19,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from tcat_coox import derivcheck as dcheck
+from tcat_fit import derivcheck as dcheck
 
 
 def _linear(a, b):

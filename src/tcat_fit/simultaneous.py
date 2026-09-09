@@ -63,8 +63,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import axial as _ax
-from . import data as _data
+from tcat_kinetics import axial as _ax
+from tcat_kinetics import data as _data
 from . import fit as _fit
 
 LN10 = float(np.log(10.0))

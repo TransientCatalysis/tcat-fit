@@ -23,8 +23,8 @@ import numpy as np
 
 from tcat_standard import make_artifact_id
 
-from .fit import IDENTIFIABLE_HALF_WIDTH_DECADES
-from .integrate import N_NEWTON
+from tcat_fit.fit import IDENTIFIABLE_HALF_WIDTH_DECADES
+from tcat_kinetics.integrate import N_NEWTON
 
 #: Most restrictive first. A model inherits the most restrictive access and
 #: license among its training datasets: derived numbers are not more releasable
@@ -348,7 +348,7 @@ def _architecture(mech):
     """Architecture block, omitting mechanism_ref when the spec was never
     registered -- the field is optional, and a null where a string belongs is a
     schema error, not a statement of absence."""
-    from . import mechanism as _mech
+    from tcat_kinetics import mechanism as _mech
 
     axial = _mech.spec_reactor(mech) is not None
     # Under the axial reactor there is no fitted scale: the bed's measured site
@@ -410,7 +410,7 @@ def _reactor_limitation(mech) -> str:
     than one that says nothing. The differential line was previously emitted on every
     artifact including, once this branch landed, ones where it was false.
     """
-    from . import mechanism as _mech
+    from tcat_kinetics import mechanism as _mech
 
     reactor = _mech.spec_reactor(mech)
     if reactor is None:
@@ -445,7 +445,7 @@ def _limitations(mech, results, log10_scale, max_corr):
     emitted on axial artifacts, where they were false, which is exactly the
     failure a limitations block exists to prevent.
     """
-    from . import mechanism as _mech
+    from tcat_kinetics import mechanism as _mech
 
     axial = _mech.spec_reactor(mech) is not None
     t_lo = min(r.temperature_K for r in results) - 273.15

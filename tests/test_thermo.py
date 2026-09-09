@@ -20,8 +20,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tcat_coox import fit as fitting
-from tcat_coox import mechanism, thermo
+from tcat_fit import fit as fitting
+from tcat_kinetics import mechanism, thermo
 
 EXAMPLES = Path(__file__).resolve().parent.parent.parent / "tcat-data-standard" / "examples"
 CLOSURE = EXAMPLES / "model-spec-co-ox-reversible.json"
@@ -196,7 +196,7 @@ def test_a_fit_of_the_closure_mechanism_reports_the_derived_constant():
     co = 0.02 * (1 + np.sign(np.sin(np.linspace(0, 20, n))))
     y = np.stack([co, np.full(n, 0.19), np.zeros(n)], axis=1)
 
-    from tcat_coox import integrate as _int
+    from tcat_kinetics import integrate as _int
 
     truth = np.array([3.0, 1.5, 2.0, 0.5, 1.7, -1.0, 4.0, 3.2, 0.8])
     cmap = thermo.closure_map(mech, 493.15)

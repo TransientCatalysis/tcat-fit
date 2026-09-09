@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from tcat_coox import estimability as est
+from tcat_fit import estimability as est
 
 
 def _orthonormal(n, k, seed=0):

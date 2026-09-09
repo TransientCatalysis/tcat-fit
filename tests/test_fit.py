@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from tcat_coox import fit as _f
+from tcat_fit import fit as _f
 
 
 def test_a_winner_restart_declines_instead_of_taking_the_run_down():

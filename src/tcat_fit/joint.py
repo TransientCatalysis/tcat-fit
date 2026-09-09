@@ -1,0 +1,607 @@
+"""Joint multi-temperature fitting on the thermodynamic parameterisation: warm starts, tau, the fit itself and its audited covariance.
+
+Split out of tcat_coox/campaign.py on 2026-09-08; that module's docstring is kept below for the record.
+
+---
+
+Multi-temperature fitting with thermodynamics as the parameterisation.
+
+The per-temperature scheme fits each run's rate constants independently, and
+two measured failures follow from that (2026-08-25, this campaign): the fitted
+constants hop between ridge basins across temperature, so an Arrhenius
+regression through them is unusable -- and the equilibrium constants they imply
+translate into adsorption thermochemistry with POSITIVE entropies, which is
+impossible. Neither is a property of the data; both are properties of giving
+the optimiser 41 loosely coupled parameters where the physics has ~19.
+
+This module fits the whole campaign JOINTLY under the physical structure:
+
+  - forward constants follow Arrhenius:  log10 k_f(T) = log10A - Ea/(RT ln10)
+  - every reverse constant follows detailed balance from fitted adsorption
+    thermochemistry:  dG_ads,a(T) = dH_a - T dS_a  per adsorbate, relative to
+    a declared GAS PARENT (CO* from CO, O* from 1/2 O2, ...), with dS bounded
+    NON-POSITIVE because adsorption always loses entropy.
+
+With per-adsorbate parents the gas tables cancel out of every pure adsorption
+step and enter only where a step interconverts species with different parents
+-- for CO oxidation, exactly once, as the overall reaction dG(T). So the fitted
+quantities are directly the adsorption enthalpies and entropies, anchored to
+gas thermochemistry, and temperature dependence is a fitted property with an
+interval rather than a regression through basin-hopping point estimates.
+
+Design lives here too, because under this parameterisation TEMPERATURE is a
+design variable: dH and dS are resolved by the slope of dG against T, so where
+in T the next run goes matters more than its waveform -- a question the
+per-temperature scheme could not even pose, since it had no model of a rate
+constant at an unvisited temperature.
+
+STATUS: prototype, in-process. Fits here do not mint store artifacts; promoting
+this parameterisation into a `tcat-fit` model-spec variant (free_parameters in
+(log10A, Ea, dH, dS) with physical bounds) is a specification change on the
+September meeting agenda, deliberately cheap because mechanisms are data.
+"""
+
+from __future__ import annotations
+
+import zlib
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from tcat_kinetics import integrate as _int
+from tcat_kinetics import thermo, waveform
+from tcat_kinetics.data import LOG10_SCALE_BOUNDS
+from tcat_kinetics.thermo_model import (  # noqa: F401 -- model-level constants, one definition
+    ACTIVATION_BOUNDS, DEFAULT_BOUNDS, JOINT_PARAMETERISATIONS, LN10, LOG10_PR,
+)
+from tcat_kinetics.thermo_model import (  # noqa: F401 -- re-exported for callers that imported them from campaign
+    JointThermoModel, _effective_gas, _validate_parents, at_observed, build, build_from_spec,
+    spec_thermodynamics,
+)
+from . import derivcheck as _derivcheck
+from . import fit as _fit
+
+
+
+
+
+
+
+
+
+def warm_start_for(model, fitted_log10k: dict, temperature_K: float, **kwargs):
+    """The warm start THIS model's parameterisation needs.
+
+    `warm_start` and `warm_start_tst` fill the same slots with different
+    quantities: the forward block is (log10A, Ea) under Arrhenius and
+    (dS#, dH#) under TST. Handing a TST model the Arrhenius start writes
+    prefactors of order 10 into a dS# block bounded at [-120, 0], every one of
+    which clips to the bound -- so `least_squares` begins at a corner where the
+    scaled gradient vanishes and terminates almost immediately. That is the
+    failure `warm_start`'s own docstring describes, arrived at from the other
+    direction.
+
+    Both call sites in `tools.py` called `warm_start` unconditionally until
+    2026-09-03, so every TST fit the tool minted was seeded from a corner and
+    recovered, if at all, only through the random multistarts. Measured: the
+    five-step LH TST fit came back at mean R2 0.925 with four starts while the
+    four-step Eley-Rideal one reached 0.085, and eight starts took the latter to
+    0.929 -- an eleven-fold spread in residual that was the START, not the
+    mechanism. Routing through this function is what makes the deterministic
+    start deterministic again.
+    """
+    if model.parameterisation == "tst-detailed-balance":
+        return warm_start_tst(model, fitted_log10k, temperature_K,
+                              **{k: v for k, v in kwargs.items()
+                                 if k in ("barrier_fraction", "log10_scale")})
+    return warm_start(model, fitted_log10k, temperature_K, **kwargs)
+
+
+def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
+               ea_kJ: float = 60.0, assumed_dS=None, fallback_dG_J=-10e3,
+               log10_scale: float = -3.5) -> np.ndarray:
+    """A start anchored in ONE per-temperature fit's basin.
+
+    An Arrhenius regression THROUGH the per-temperature constants is the wrong
+    start and fails in a measured way: those constants hop between ridge basins
+    across temperature, the implied Ea clip at the bounds, and least_squares
+    terminates at nfev=1 on a corner where the scaled gradient vanishes.
+    Instead: match each forward constant's fitted value at `temperature_K`
+    under a moderate Ea, and solve the fitted equilibrium constants into
+    parent-frame adsorbate dG's, split into (dH, dS) by an assumed physical
+    entropy. Adsorbates no fitted constant determines get `fallback_dG_J`.
+
+    When MORE equilibrium constants are supplied than adsorbates (a fully
+    reversible anchor), the ladder is overdetermined and the least-squares
+    solve projects thermodynamically INCONSISTENT constants onto the
+    consistent manifold -- the right thing for a start, and worth knowing:
+    the start then reproduces none of the K's exactly, by design.
+    """
+    mech = model.mech
+    rt_ln10 = mech.gas_constant * temperature_K * LN10
+    ia, ie, ih, is_, iscale = model.slices()
+
+    theta = np.zeros(model.n_params)
+    theta[iscale] = log10_scale
+    theta[ie] = ea_kJ
+    log10A = theta[ia]
+    for s, step in enumerate(mech.steps):
+        fwd = mech.constant_names[step["forward_index"]]
+        log10A[s] = fitted_log10k[fwd] + ea_kJ * 1000.0 / rt_ln10
+
+    # Parent-frame adsorbate dG's from whichever equilibrium constants the
+    # per-temperature fit actually determined, by least squares over the
+    # adsorbate ladder.
+    rows, rhs = [], []
+    g_gas = {name: thermo.gas_gibbs(name, temperature_K) for name in mech.gas}
+    run_index = int(np.argmin([abs(r.temperature_K - temperature_K)
+                               for r in model.runs]))
+    for s, step in enumerate(mech.steps):
+        fwd = mech.constant_names[step["forward_index"]]
+        rev_idx = step["reverse_index"]
+        rev = (mech.constant_names[rev_idx]
+               if rev_idx is not None and rev_idx < mech.n_constants else None)
+        if fwd not in fitted_log10k or rev not in fitted_log10k:
+            continue
+        log10_K = fitted_log10k[fwd] - fitted_log10k[rev]
+        rows.append(model.ads_stoich[s])
+        rhs.append(-rt_ln10 * (log10_K + model.delta_nu[s] * LOG10_PR)
+                   - model.gas_terms[run_index][s])
+    dg = np.full(model.n_ads, fallback_dG_J)
+    if rows:
+        a = np.vstack(rows)
+        solution, *_ = np.linalg.lstsq(a, np.asarray(rhs), rcond=None)
+        projector = np.linalg.pinv(a) @ a
+        for j in range(model.n_ads):
+            unit = np.zeros(model.n_ads)
+            unit[j] = 1.0
+            # Only adopt the least-squares value where the fitted equilibrium
+            # constants actually determine this adsorbate; a minimum-norm
+            # number for an undetermined one would be an invented start.
+            if np.linalg.norm(unit - projector @ unit) < 1e-9:
+                dg[j] = solution[j]
+
+    assumed = assumed_dS or {}
+    dh_block, ds_block = theta[ih], theta[is_]
+    for j, ads in enumerate(mech.adsorbates):
+        ds = float(assumed.get(ads, -100.0))
+        ds_block[j] = ds
+        dh_block[j] = (dg[j] + temperature_K * ds) / 1000.0
+
+    # Interior by a SMALL margin -- enough to be off a corner where the scaled
+    # gradient vanishes, small enough not to move the anchor. An earlier margin
+    # of five units silently shifted the fastest forward constants by decades.
+    margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
+    return np.clip(theta, model.lower + margin, model.upper - margin)
+
+
+def natural_scales(model, temperature_K: float) -> np.ndarray:
+    """Per-parameter step that moves a rate constant by ONE DECADE.
+
+    The joint parameter vector is not in one unit -- decades, kJ/mol and
+    J/mol/K sit side by side -- and three tools downstream assume it is:
+
+    * `estimability.rank_parameters` compares column norms, and its own
+      docstring names this case as the one needing `scales`;
+    * `derivcheck.audit_jacobian` probes with an ABSOLUTE finite-difference step
+      documented as being in the parameter's own log10 units, so 0.01 applied to
+      an entropy in J/mol/K is a 5e-4-decade nudge, far below the integrator's
+      noise -- measured, that made every column of a joint fit "unverifiable"
+      and suppressed every interval;
+    * `derivcheck.determined_directions` takes an SVD across the parameters and
+      labels the result in decades, which is meaningless if they are not
+      commensurate.
+
+    Scaling by this vector makes them commensurate on a physical basis rather
+    than an arbitrary one: one unit of scaled parameter is one decade of rate
+    constant at `temperature_K`, for every parameter. Prior widths would also
+    work but are a convention; this is a measurement.
+    """
+    ia, ie, ih, is_, iscale = model.slices()
+    r_ln10 = model.mech.gas_constant * LN10           # J/mol/K per decade
+    rt_ln10_kJ = r_ln10 * temperature_K / 1000.0      # kJ/mol per decade
+    scales = np.ones(model.n_params)
+    if model.parameterisation == "tst-detailed-balance":
+        scales[ia] = r_ln10          # dS# (J/mol/K)
+    else:
+        scales[ia] = 1.0             # log10A (decades)
+    scales[ie] = rt_ln10_kJ          # Ea or dH# (kJ/mol)
+    scales[ih] = rt_ln10_kJ          # dH_ads (kJ/mol)
+    scales[is_] = r_ln10             # dS_ads (J/mol/K)
+    scales[iscale] = 1.0             # log10_scale (decades)
+    return scales
+
+
+def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
+                   barrier_fraction: float = 0.5,
+                   log10_scale: float = -3.5) -> np.ndarray:
+    """`warm_start` for the TST parameterisation, matching the same anchor.
+
+    The adsorbate ladder is reused verbatim from `warm_start` (via an Arrhenius
+    twin of this model) so the two starts cannot drift apart; only the forward
+    block is computed here.
+
+    **The barrier cannot be one number for every step, and that is physics
+    rather than convenience.** With ``dS# <= 0`` and ``dH# >= 0`` the rate is
+    capped at its anchor, so matching a fitted constant leaves each step a HEAD
+    ROOM of ``(log10 A_anchor - log10 k) * R T ln10`` for its barrier -- and on
+    this campaign that spans 3 kJ/mol for CO adsorption (which the fit puts a
+    third of a decade below the collision limit) to 80 kJ/mol for the surface
+    reaction. A single global barrier would be capped by the tightest step and
+    hand every other step a barrier of nearly zero. So each step takes
+    `barrier_fraction` of its own head room, and the entropy takes the rest:
+
+        dH#_s  = fraction * head_room_s
+        dS#_s  = (log10 k_s - A_s + dH#_s/(R T ln10)) * R ln10   <= 0
+
+    A step whose fitted constant EXCEEDS its anchor has negative head room --
+    the data wants it faster than transition-state theory allows -- and that is
+    raised rather than clipped, because it is exactly the finding the
+    parameterisation exists to surface.
+    """
+    if model.parameterisation != "tst-detailed-balance":
+        raise ValueError(
+            f"this model is parameterised {model.parameterisation!r}; use "
+            f"warm_start for it")
+    ia, ie, ih, is_, iscale = model.slices()
+    mech = model.mech
+    rt_ln10 = mech.gas_constant * temperature_K * LN10
+    r_ln10 = mech.gas_constant * LN10
+
+    twin = build(mech, model.runs, model.gas_parents,
+                 parameterisation="arrhenius-detailed-balance")
+    borrowed = warm_start(twin, fitted_log10k, temperature_K,
+                          log10_scale=log10_scale)
+
+    index = int(np.argmin([abs(r.temperature_K - temperature_K)
+                           for r in model.runs]))
+    anchors = np.asarray(model.prefactor_log10)[index]
+    forwards = [mech.constant_names[s["forward_index"]] for s in mech.steps]
+    missing = [n for n in forwards if n not in fitted_log10k]
+    if missing:
+        raise KeyError(f"the anchor carries no {missing}")
+
+    theta = np.zeros(model.n_params)
+    theta[ih] = borrowed[ih]
+    theta[is_] = borrowed[is_]
+    theta[iscale] = log10_scale
+
+    head_room = np.array([(anchors[s] - float(fitted_log10k[n])) * rt_ln10 / 1000.0
+                          for s, n in enumerate(forwards)])
+    over = {n: float(head_room[s]) for s, n in enumerate(forwards)
+            if head_room[s] < 0.0}
+    if over:
+        raise ValueError(
+            f"these steps are fitted FASTER than their transition-state anchor, "
+            f"so no non-negative barrier with dS# <= 0 reproduces them: {over} "
+            f"(kJ/mol of head room). That is a finding about the mechanism, not "
+            f"a start to be clipped into range.")
+    barrier = float(barrier_fraction) * head_room
+    theta[ie] = barrier
+    theta[ia] = np.array(
+        [(float(fitted_log10k[n]) - anchors[s] + barrier[s] * 1000.0 / rt_ln10)
+         * r_ln10 for s, n in enumerate(forwards)])
+
+    margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
+    return np.clip(theta, model.lower + margin, model.upper - margin)
+
+
+def default_start(model, *, log10_scale: float = -3.5) -> np.ndarray:
+    """A deterministic neutral start when no per-temperature anchor exists.
+
+    Moderate Ea, literature-shaped adsorption entropies, enthalpies at the
+    physically plausible middle -- interior to every bound by a small margin.
+    Deliberately boring: the multistart jitter explores around it.
+    """
+    ia, ie, ih, is_, iscale = model.slices()
+    theta = np.zeros(model.n_params)
+    theta[ia] = 6.0
+    theta[ie] = 60.0
+    theta[ih] = -100.0
+    theta[is_] = -120.0
+    theta[iscale] = log10_scale
+    margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
+    return np.clip(theta, model.lower + margin, model.upper - margin)
+
+
+def rank_joint(model, result):
+    """Rank the JOINT fit's parameters by orthogonalised sensitivity.
+
+    The per-temperature ranking answers "what can this run estimate", and it
+    gives a different answer at every temperature -- which is a real result
+    about the experiment, not noise, but it leaves no single set of constants to
+    report. The joint fit has ONE parameter vector for the whole campaign, so
+    the question has one answer, and every run's residual contributes to it.
+
+    Ranked on the AUDITED Jacobian at the optimum, for the reason `fit.rank_at`
+    gives: a ranking is an ordering of sensitivity columns, so a Jacobian wrong
+    in its soft directions would order the parameters by the derivative's error.
+
+    No `censoring` argument, deliberately: the joint residual has no censoring
+    branch, so accepting one would be a knob wired to nothing.
+
+    Returns ``(audit, RankResult)``.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    from . import estimability as _es
+
+    _integrate, production = _int.compile_integrator(model.mech)
+    clean = _int.clean_surface(model.mech)
+    ys = [jnp.asarray(r.y) for r in model.runs]
+    obs = [jnp.asarray(r.observed) for r in model.runs]
+    _, _, _, _, iscale = model.slices()
+
+    def residual(theta):
+        parts = []
+        scale = 10.0 ** theta[iscale]
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K,
+                                              model.gas_terms[i])
+            parts.append(at_observed(
+                run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
+        return jnp.concatenate(parts)
+
+    theta = np.asarray(result.theta, dtype=float)
+    residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
+    jac_fn = jax.jit(jax.jacfwd(residual))
+    audit = _derivcheck.audit_jacobian(residual_np, theta,
+                                       np.asarray(jac_fn(jnp.asarray(theta))))
+    return audit, _es.rank_parameters(audit.jacobian, list(model.names))
+
+
+def measure_tau(model, result) -> tuple[float, list[float]]:
+    """Integrated autocorrelation time of the fit's own residuals.
+
+    Least squares counts every sample as independent evidence; the residual
+    visibly is not. Honest intervals are sqrt(tau) wider, and tau is MEASURED
+    per campaign rather than asserted, because it is a property of the data.
+    Runs whose re-integration is non-finite are excluded rather than allowed
+    to poison the median with a NaN.
+    """
+    _integrate, production = _int.compile_integrator(model.mech)
+    clean = _int.clean_surface(model.mech)
+    _, _, _, _, iscale = model.slices()
+    taus = []
+    for i, run in enumerate(model.runs):
+        k = 10.0 ** np.asarray(model.log10_constants(
+            result.theta, run.temperature_K, model.gas_terms[i]))
+        pred = at_observed(run, 10.0 ** result.theta[iscale] * np.asarray(
+            production(k, run.y, run.dt, clean, "CO2")))
+        if not np.isfinite(pred).all():
+            continue
+        residual = pred - np.asarray(run.observed)
+        centred = residual - residual.mean()
+        denominator = float(centred @ centred)
+        if denominator <= 0:
+            continue
+        total = 1.0
+        for lag in range(1, len(residual) // 2):
+            c = float(centred[lag:] @ centred[:-lag]) / denominator
+            if c <= 0:
+                break
+            total += 2 * c
+        taus.append(total)
+    return (float(np.median(taus)) if taus else 20.0), taus
+
+
+@dataclass
+class JointFitResult:
+    theta: np.ndarray
+    covariance: np.ndarray
+    names: tuple
+    per_run_r2: list
+    rss: float
+    n_points: int
+    converged: bool
+    message: str
+    n_starts_tried: int = 0
+    start_costs: list = field(default_factory=list)
+    #: False when the Jacobian at the optimum had non-finite columns that were
+    #: zeroed (their curvature is unknown, not zero). A caller choosing among
+    #: attempts should prefer one where this is True over a marginally lower
+    #: RSS -- a zeroed TARGET direction cannot be designed for.
+    jacobian_was_finite: bool = True
+    #: The mint-time derivative audit (derivcheck.audit_jacobian) on the
+    #: Jacobian the covariance was built from.
+    jacobian_source: str = "unaudited"
+    derivative_audit: dict = None
+    #: Per parameter: does its variance lean on a direction the local quadratic
+    #: cannot describe? The variance is still reported; this says whether it may
+    #: be quoted as an interval. Two claims, kept apart on purpose.
+    beyond_linearization: list = field(default_factory=list)
+    direction_rises: list = field(default_factory=list)
+    #: See fit.FitResult.geometry -- the design consumes this rather than
+    #: re-deriving which directions the data does not resolve.
+    geometry: dict = field(default_factory=dict)
+    #: 95% half-width of every live singular direction, widest first, in decades.
+    direction_half_widths: list = field(default_factory=list)
+    #: Parameters HELD at a value rather than estimated, name -> value. Their
+    #: covariance rows are zero, which is why they must be reported as held and
+    #: never read as "determined to zero uncertainty".
+    pinned: dict = field(default_factory=dict)
+
+    def stderr(self, tau: float = 1.0) -> np.ndarray:
+        """Marginal errors, inflated by the residual autocorrelation time.
+
+        Least squares counts every 50 ms sample as independent evidence;
+        measured on this campaign the residual decorrelates over ~20 samples,
+        so honest errors are sqrt(tau) wider. Callers pass the tau they
+        measured, because it is a property of the data, not of this module.
+        """
+        return np.sqrt(np.clip(np.diag(self.covariance), 0, np.inf) * tau)
+
+
+def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
+              seed_label="joint-thermo", pins=None) -> JointFitResult:
+    """Fit the campaign jointly. Multistart around x0, crc32-seeded.
+
+    `pins` maps parameter NAME to a held value, and holding is implemented by
+    REMOVAL from the optimisation vector rather than by narrowing its bounds --
+    the same rule the per-temperature fitter follows. A pinched bound would
+    leave the parameter in the factorisation with a near-null column, which
+    drags the whole inverse; removing it is the only way the covariance of the
+    rest is the covariance of the rest.
+
+    A held parameter comes back with zero stderr and is never counted as
+    identifiable, because a value that was assumed is not a value that was
+    measured.
+    """
+    import jax
+    import jax.numpy as jnp
+    from scipy import optimize
+
+    _integrate, production = _int.compile_integrator(model.mech)
+    clean = _int.clean_surface(model.mech)
+    ys = [jnp.asarray(r.y) for r in model.runs]
+    obs = [jnp.asarray(r.observed) for r in model.runs]
+    _, _, _, _, iscale = model.slices()
+
+    def residual(theta):
+        parts = []
+        scale = 10.0 ** theta[iscale]
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K,
+                                              model.gas_terms[i])
+            parts.append(at_observed(
+                run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
+        return jnp.concatenate(parts)
+
+    held = dict(pins or {})
+    unknown = sorted(set(held) - set(model.names))
+    if unknown:
+        raise KeyError(f"cannot pin {unknown}: this model has {list(model.names)}")
+    full0 = np.asarray(x0, dtype=float).copy()
+    for name, value in held.items():
+        full0[model.names.index(name)] = float(value)
+    free_positions = [i for i, n in enumerate(model.names) if n not in held]
+    held_vec = jnp.asarray(full0)
+    free_idx = jnp.asarray(free_positions)
+
+    def pack(free):
+        return held_vec.at[free_idx].set(jnp.asarray(free))
+
+    full_residual = residual
+    residual = lambda free: full_residual(pack(free))
+
+    residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
+    jac = jax.jit(jax.jacfwd(residual))
+    jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
+
+    lower, upper = model.lower[free_positions], model.upper[free_positions]
+    n_free = len(free_positions)
+    rng = np.random.default_rng(zlib.crc32(seed_label.encode()))
+    scale_jitter = 0.05 * (upper - lower)
+    starts = [full0[free_positions]]
+    while len(starts) < n_multistart:
+        starts.append(np.clip(starts[0] + rng.normal(0, 1, n_free)
+                              * scale_jitter, lower, upper))
+
+    best, costs = None, []
+    for start in starts:
+        try:
+            sol = optimize.least_squares(residual_np, start, jac=jac_np,
+                                         bounds=(lower, upper),
+                                         x_scale="jac", max_nfev=max_nfev)
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+            costs.append(float("nan"))
+            continue
+        costs.append(float(sol.cost))
+        if np.isfinite(sol.cost) and (best is None or sol.cost < best.cost):
+            best = sol
+    if best is None:
+        raise RuntimeError(f"all {len(starts)} joint-fit starts failed")
+
+    # Restart at the winner (trust-region re-expansion; the same measured
+    # 5-18% under-convergence as the axial fitters), then the audited
+    # covariance through the shared guard -- see derivcheck.py.
+    declines = []
+    polish = _fit.restart_at_winner(residual_np, best.x, jac_np,
+                                    (lower, upper),
+                                    max(max_nfev // 2, 50),
+                                    log=declines.append)
+    if polish is not None and polish.cost <= best.cost:
+        best = polish
+
+    resid = best.fun
+    n = len(resid)
+    s2 = float(resid @ resid) / max(n - n_free, 1)
+    jac = np.asarray(best.jac)
+    jac_finite = bool(np.isfinite(jac).all())
+    audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x), jac)
+    # `fit_joint` optimises the FULL parameter vector -- there is no free-set
+    # indirection here, unlike `axial_fit.fit_joint_axial`, and an earlier edit
+    # copied that function's `[free]` subscript across. It was a NameError
+    # sitting in a branch nothing had executed since: every joint fit in the
+    # project since this covariance block was added has gone through the axial
+    # fitter, so the first call that reached it was the differential twin, weeks
+    # later.
+    active = [i for i in range(len(best.x))
+              if min(abs(best.x[i] - lower[i]),
+                     abs(upper[i] - best.x[i])) < 1e-3]
+    # `unusable_columns`, not `unverifiable_columns`: on `fd-fallback` the
+    # Jacobian in use IS the finite-difference one, so a column whose own
+    # secants disagree between the two steps has to go too (derivcheck rule 23).
+    # Free to correct here, unlike in the other fitters: this branch has raised
+    # a NameError since it was written, so no artifact has ever been minted
+    # through it and there is nothing to re-hash.
+    refused_columns = list(audit.unusable_columns
+                           if audit.verdict != "unverifiable" else range(jac.shape[1]))
+    cov_free, _stderr, artifact = _derivcheck.guarded_covariance(
+        audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
+    # Separate claim, same exclusion set: see derivcheck.beyond_linearization.
+    beyond_free, direction_half_widths = _derivcheck.beyond_linearization(
+        audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
+    # And the narrow-and-wrong half, which the width guard structurally cannot
+    # see -- see derivcheck.quadratic_validity and CLAUDE.md fragile 43.
+    unquadratic, direction_rises = _derivcheck.quadratic_validity(
+        residual_np, np.asarray(best.x), audit.jacobian, s2, at_bounds=active,
+        unusable_extra=refused_columns)
+    beyond_free = beyond_free | unquadratic
+
+    # The joint manifold, same single determination -- see
+    # `derivcheck.solution_geometry`. Named against the FREE positions, because
+    # a geometry indexed against a different set than the covariance it
+    # describes is the defect it exists to prevent.
+    geometry = _derivcheck.solution_geometry(
+        audit.jacobian, s2, [model.names[i] for i in free_positions],
+        unusable_extra=refused_columns, at_bounds=active)
+    if artifact.any():
+        cov_free[artifact, :] = 0.0
+        cov_free[:, artifact] = 0.0
+        for index in np.where(artifact)[0]:
+            cov_free[index, index] = np.inf
+    # Scatter back to full length so a pinned fit reports the same SHAPE as an
+    # unpinned one and a held parameter reads as zero uncertainty rather than
+    # as missing -- which is what lets the two be compared row by row.
+    cov = np.zeros((model.n_params, model.n_params))
+    cov[np.ix_(free_positions, free_positions)] = cov_free
+    beyond = np.zeros(model.n_params, dtype=bool)
+    beyond[free_positions] = beyond_free
+    theta_full = np.asarray(pack(best.x))
+
+    per_run_r2, pos = [], 0
+    for run in model.runs:
+        m = len(run.observed)
+        r, o = resid[pos:pos + m], np.asarray(run.observed)
+        pos += m
+        per_run_r2.append(1.0 - float(r @ r) / float(((o - o.mean()) ** 2).sum()))
+
+    return JointFitResult(
+        theta=theta_full, covariance=cov, names=model.names,
+        pinned={n: float(v) for n, v in sorted(held.items())},
+        per_run_r2=per_run_r2, rss=float(resid @ resid), n_points=n,
+        converged=bool(best.success),
+        message="; ".join([str(best.message)] + declines),
+        n_starts_tried=len(starts), start_costs=costs,
+        jacobian_was_finite=jac_finite,
+        jacobian_source=audit.jacobian_source,
+        derivative_audit=audit.as_dict(),
+        beyond_linearization=[bool(v) for v in beyond],
+        direction_rises=direction_rises,
+        geometry=geometry,
+        direction_half_widths=direction_half_widths,
+    )
+
+

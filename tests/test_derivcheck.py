@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from tcat_coox import derivcheck as dc
+from tcat_fit import derivcheck as dc
 
 A = np.array([[1.0, 2.0, -0.5],
               [0.3, -1.0, 2.0],
@@ -377,9 +377,10 @@ def test_no_minting_path_refuses_columns_on_the_discarded_tangent():
     """
     import re
     from pathlib import Path
-    src = Path(__file__).resolve().parent.parent / "src" / "tcat_coox"
+    src = Path(__file__).resolve().parent.parent / "src" / "tcat_fit"
     offenders = []
-    for name in ("fit.py", "axial_fit.py", "campaign.py"):
+    # campaign.py's fit half became joint.py when the packages were laid out (2026-09-08)
+    for name in ("fit.py", "axial_fit.py", "joint.py"):
         text = (src / name).read_text()
         for call in re.finditer(r"guarded_covariance\((?:[^()]|\([^()]*\))*\)", text):
             body = call.group(0)

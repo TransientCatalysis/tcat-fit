@@ -21,59 +21,39 @@ justifications:
   exactly that: R^2 0.813 with one seed against 0.900 with another.
 """
 
+
 from __future__ import annotations
 
+
 import zlib
+
+
 from dataclasses import dataclass, field
 
+
 import jax
+
+
 import jax.numpy as jnp
+
+
 import numpy as np
+
+
 from scipy import optimize, stats
 
+
+from tcat_kinetics import integrate as _int
+from tcat_kinetics import thermo as _thermo
+from tcat_kinetics.data import (  # noqa: F401 -- re-exported: callers still reach these as fit.X
+    CENSORING_TREATMENTS, DEFAULT_LOG10_BOUNDS, LOG10_SCALE_BOUNDS, SCALE_PIN_NAME, Run,
+    _make_residual, constant_bounds, resample,
+)
 from . import derivcheck as _derivcheck
-from . import integrate as _int
-from . import thermo as _thermo
-
-#: Fallback log10 bounds for a rate constant whose specification declares none.
-#: Wide enough not to shape the answer, narrow enough to keep the optimiser out
-#: of regions where the ODE stops being integrable.
-#: Fallback box for a constant whose specification declares no bounds. A
-#: numerical guardrail only -- see the bounds note in the standard's
-#: make_examples.py: binding at the optimum makes it an undeclared prior and
-#: voids the interval in that direction. 1e14 clears kT/h (~1e13) and the
-#: collision limit (~10^8.4 on the mole-fraction basis).
-DEFAULT_LOG10_BOUNDS = (-8.0, 14.0)
 
 
-def constant_bounds(mech):
-    """Per-constant log10 bounds, from the specification where it gives them.
 
-    Bounds belong to the mechanism, not to this module: they are part of what a
-    hypothesis asserts, and a second implementation of the same specification
-    should use the same ones or the two fits are not comparable.
-    """
-    declared = {p["name"]: p.get("bounds") for p in mech.document.get("free_parameters", [])}
-    rows = []
-    for name in mech.constant_names:
-        bounds = declared.get(name) or DEFAULT_LOG10_BOUNDS
-        rows.append([float(bounds[0]), float(bounds[1])])
-    return np.array(rows)
 
-#: log10 bounds on the site-count scale factor, sites per total molar flow.
-#:
-#: The observable is ``S * k5 * theta_CO2``, so S and k5 are degenerate: only
-#: their product is determined by the data. Left free over many decades the
-#: optimiser walks that degeneracy into a region where the ODE stops being
-#: integrable, and every subsequent run fails at its initial point. S is not
-#: really unknown, though -- it is catalyst mass times site density over molar
-#: flow, and only the site density is uncertain. So it is bounded by physics.
-#:
-#: For this campaign the computed value is 10^-3.8 (see `physical_log10_scale`).
-#: These bounds allow a hundredfold error in the site density either way, which
-#: is far more than any plausible chemisorption uncertainty, and still keeps the
-#: fit out of the degenerate region.
-LOG10_SCALE_BOUNDS = (-6.0, -1.5)
 
 
 def physical_log10_scale(catalyst_mass_g, site_density_umol_per_g, total_flow_sccm):
@@ -90,12 +70,11 @@ def physical_log10_scale(catalyst_mass_g, site_density_umol_per_g, total_flow_sc
         raise ValueError("catalyst mass, site density, and flow must all be positive")
     return float(np.log10(n_sites / n_dot))
 
+
 #: A confidence interval wider than this many decades means the datum did not
 #: determine the constant. The reference analysis uses the same criterion.
 IDENTIFIABLE_HALF_WIDTH_DECADES = 0.5
 
-#: The name the site-count scale factor answers to in a `pins` mapping.
-SCALE_PIN_NAME = "log10_scale"
 
 #: The failures a solve in this package is allowed to have. `least_squares`
 #: raises `ValueError` out of its own SVD when the Jacobian carries a non-finite
@@ -178,111 +157,6 @@ def resolve_pins(mech, pins, *, scale_position=None):
                 f"{list(mech.constant_names)}")
         positions[order[key]] = float(value)
     return positions
-
-
-#: How to score a residual at a point whose observation is a BOUND rather than a
-#: measurement. Not a style choice: on this corpus 18.4% of the fitted channel is
-#: censored, and the two treatments give materially different uncertainties.
-CENSORING_TREATMENTS = ("ignore", "one_sided")
-
-
-@dataclass
-class Run:
-    """One measured transient, resampled onto a uniform grid.
-
-    `y` is (n_grid, n_gas) in the mechanism's own gas order, so a mechanism with
-    different species needs no change here. `observed` is the measured trace of
-    `observed_species` that the fit is scored against.
-
-    `censored` marks points where `observed` is a bound rather than a
-    measurement -- the source pipeline clamped them -- and `censoring_bound` is
-    the value it clamped to. Carried on the run rather than looked up later
-    because a residual function cannot ask a dataset document anything.
-    """
-
-    label: str
-    temperature_K: float
-    dt: float
-    y: np.ndarray
-    observed: np.ndarray
-    observed_species: str = "CO2"
-    censored: np.ndarray = None
-    censoring_bound: float = None
-    #: Absolute times of the INTEGRATOR grid rows; ``len == y.shape[0]``.
-    grid_t: np.ndarray = None
-    #: Absolute times of the OBSERVED samples; ``len == len(observed)``.
-    #:
-    #: These are the fitted channel's OWN stamps, not the integrator grid: the
-    #: residual carries one entry per measurement and the model is interpolated
-    #: down to it. Scoring on the integrator grid instead makes the objective a
-    #: function of `dt` and shrinks every standard error by sqrt(oversampling).
-    #: See `data.run_from` for the measurements.
-    #:
-    #: Defaults to `grid_t` when omitted, which is right for a SYNTHETIC run
-    #: whose observed trace was generated on the grid, and is why the tests that
-    #: build a `Run` positionally still mean what they meant.
-    observed_t: np.ndarray = None
-
-    def __post_init__(self):
-        n_grid = np.asarray(self.y).shape[0]
-        if self.grid_t is None:
-            self.grid_t = np.arange(n_grid) * self.dt
-        self.grid_t = np.asarray(self.grid_t, dtype=float)
-        if len(self.grid_t) != n_grid:
-            raise ValueError(
-                f"{self.label}: {len(self.grid_t)} grid times for {n_grid} "
-                "driving-signal rows")
-        n = len(self.observed)
-        if self.observed_t is None:
-            # No stamps given: the observation is taken to sit on the integrator
-            # grid, which is what a synthetic run means -- and then the lengths
-            # must match, exactly as before this field existed.
-            if n_grid != n:
-                raise ValueError(
-                    f"{self.label}: driving signal has {n_grid} rows "
-                    f"but the observed trace has {n}; channel lengths differ. "
-                    "Pass `observed_t` if the observation has its own stamps."
-                )
-            self.observed_t = self.grid_t
-        self.observed_t = np.asarray(self.observed_t, dtype=float)
-        if len(self.observed_t) != n:
-            raise ValueError(
-                f"{self.label}: {len(self.observed_t)} observed times for {n} "
-                "observed values")
-        if n < 16:
-            raise ValueError(f"{self.label}: only {n} samples; too few to fit")
-        if self.censored is not None:
-            self.censored = np.asarray(self.censored, dtype=bool)
-            if len(self.censored) != n:
-                raise ValueError(
-                    f"{self.label}: censoring mask has {len(self.censored)} entries "
-                    f"but the observed trace has {n}"
-                )
-            if self.censored.any() and self.censoring_bound is None:
-                raise ValueError(
-                    f"{self.label}: {int(self.censored.sum())} points are marked "
-                    "censored but no censoring_bound was given. A one-sided "
-                    "residual needs the bound; without it the mask cannot be used "
-                    "and silently ignoring it would be the bug this guards."
-                )
-
-    @property
-    def scored_on_grid(self) -> bool:
-        """True when the observed trace sits on the integrator grid itself.
-
-        Synthetic runs generate the observation on the grid, so interpolating
-        would be a no-op; real ones do not, and the residual must be taken at the
-        measurement stamps.
-        """
-        return (self.observed_t is self.grid_t
-                or (len(self.observed_t) == len(self.grid_t)
-                    and np.array_equal(self.observed_t, self.grid_t)))
-
-    @property
-    def censored_fraction(self) -> float:
-        if self.censored is None:
-            return 0.0
-        return float(self.censored.mean())
 
 
 @dataclass
@@ -441,167 +315,6 @@ class FitResult:
             "multistart_refused": int(self.multistart_refused),
             "message": self.message,
         }
-
-
-def resample(t, values, dt):
-    """Put an irregularly sampled channel on a uniform grid.
-
-    Necessary because the integrator takes a fixed step, and honest because the
-    source really is irregular: the MS cycle wanders between 277 and 359 ms
-    against a 280 ms nominal. Linear interpolation, which is what the reference
-    notebook uses.
-    """
-    t = np.asarray(t, dtype=float)
-    values = np.asarray(values, dtype=float)
-    grid = np.arange(t[0], t[-1], dt)
-    return grid, np.interp(grid, t, values)
-
-
-def _make_residual(mech, run, censoring="ignore", solver=None):
-    """Residual function for one mechanism and one run, differentiable in JAX.
-
-    Two treatments of a censored point, and the difference is not cosmetic.
-
-    `ignore` is what ordinary least squares does: the clamp value is treated as
-    an exact observation. Every censored point then pulls the model toward the
-    bound from one side only -- a clamped point can be "missed" from above but
-    never from below -- so the pull does not average out, and the parameters the
-    channel informs are biased toward it. This is the default because it is what
-    the previous fits did, and changing a default silently would change every
-    artifact id that depends on it.
-
-    `one_sided` says what the datum actually asserts, and the statement is about
-    the ESTIMATOR rather than about the concentration. The recorded value sits on
-    a floor; what that tells you is that the calibrated estimate fell at or below
-    the floor. The concentration itself is non-negative -- zero is its LOWER
-    bound, not an upper one -- and the estimate can dip beneath it because the
-    estimate is sensitivity x (counts - background) plus noise, not a
-    concentration. So a model prediction at or below the floor is consistent with
-    the observation and contributes nothing; only a prediction above it is a
-    misfit. That is the censored-least-squares residual, and it removes the
-    one-directional pull without inventing a value for the point.
-
-    The `max(., 0)` is not differentiable at the bound, which is fine here:
-    trust-region least squares needs a subgradient, and the kink is measure-zero
-    in the parameters. Using a smooth surrogate would trade a real property for
-    a cosmetic one.
-
-    WHEN THIS IS A NO-OP, which is worth knowing before reaching for it. The
-    one-sided residual differs from the plain one only where the model predicts
-    BELOW the bound. For the PSU CO-oxidation data the bound is exactly zero and
-    the irreversible mechanism's CO2 production is a rate constant times a
-    non-negative coverage, so the prediction is never below it and the two
-    treatments coincide exactly. The consequence is not a limitation of this code
-    but a fact about the data: **a clamp at zero cannot be repaired by a better
-    likelihood when the model cannot predict below zero.** Undoing it requires
-    the pre-clamp value, which means the raw counts.
-
-    It does bite in two cases that will arrive. A bound above zero -- an
-    instrument detection limit rather than a background subtraction -- leaves room
-    for the model to sit under it. And a mechanism whose net production can go
-    negative, such as the reversible-closure variant where CO2 readsorption is
-    free, can predict below zero at a bound of zero.
-    """
-    if censoring not in CENSORING_TREATMENTS:
-        raise ValueError(
-            f"censoring must be one of {CENSORING_TREATMENTS}, got {censoring!r}"
-        )
-    _integrate, production = _int.compile_integrator(
-        mech, solver or _int.DEFAULT_SOLVER)
-    n_k = mech.n_constants
-    theta0 = _int.clean_surface(mech)
-    y = jnp.asarray(run.y)
-    observed = jnp.asarray(run.observed)
-
-    # A closed reverse constant is computed at THIS RUN's temperature from the
-    # gas tables and the other constants, inside the traced function -- so its
-    # dependence on the fitted parameters flows through the Jacobian and the
-    # covariance sees the coupling. Built once per run: the closure map is an
-    # affine function of the log-constants whose coefficients depend only on
-    # (mechanism, temperature).
-    cmap = _thermo.closure_map(mech, run.temperature_K) if mech.derived_names else None
-
-    use_mask = (censoring == "one_sided" and run.censored is not None
-                and run.censored.any())
-    if use_mask:
-        mask = jnp.asarray(run.censored)
-        bound = float(run.censoring_bound)
-
-    # The model is integrated on the grid and READ AT THE MEASUREMENT TIMES.
-    # Built once, outside `predict`, so the branch is a compile-time constant and
-    # a synthetic run whose observation already sits on the grid pays nothing.
-    if run.scored_on_grid:
-        def _at_observed(rate):
-            return rate
-    else:
-        grid_t = jnp.asarray(run.grid_t)
-        obs_t = jnp.asarray(run.observed_t)
-
-        def _at_observed(rate):
-            return jnp.interp(obs_t, grid_t, rate)
-
-    def _require_full_vector(log10_params):
-        """JAX CLAMPS an out-of-range index instead of raising. Guard the slot.
-
-        `log10_params[n_k]` is the scale. Hand this closure a vector of only
-        `n_k` entries -- the constants without the scale, which is the natural
-        mistake because every other API here takes exactly that -- and NumPy
-        would raise IndexError while `jnp` silently returns element `n_k - 1`.
-        The scale then reads the last RATE CONSTANT, the residual is computed
-        for a different model, and nothing anywhere says so.
-
-        It cost a full profile-likelihood run on 2026-09-04: every walk was
-        minimising the wrong function, and the only symptom was the profiler's
-        own `reference_moved` coming back at 100% -- a diagnostic that exists
-        for an unrelated reason and happened to catch this.
-
-        Costs nothing at run time: shapes are static under tracing, so this
-        raises while the graph is being built, not per evaluation.
-        """
-        shape = getattr(log10_params, "shape", None)
-        n = shape[0] if shape else len(log10_params)
-        if n != n_k + 1:
-            raise ValueError(
-                f"this residual takes {n_k + 1} values -- {n_k} log10 rate "
-                f"constants and then log10_scale -- but got {n}. A short vector "
-                "does not raise under JAX: the scale slot would silently read "
-                f"{'the last rate constant' if n == n_k else 'another element'}."
-            )
-
-    def predict(log10_params):
-        _require_full_vector(log10_params)
-        if cmap is not None:
-            k = cmap.extend_log10(log10_params[:n_k])
-        else:
-            k = 10.0 ** log10_params[:n_k]
-        scale = 10.0 ** log10_params[n_k]
-        return _at_observed(
-            scale * production(k, y, run.dt, theta0, run.observed_species))
-
-    def residual(log10_params):
-        _require_full_vector(log10_params)
-        plain = predict(log10_params) - observed
-        if not use_mask:
-            return plain
-        # A clamped datum says the calibrated ESTIMATE fell at or below the
-        # floor. A prediction at or below the floor is consistent with that, so
-        # there is nothing to penalise; only a prediction above it is a miss.
-        # (This is the sign of d/dmu of -log P(estimate <= floor), which
-        # increases with mu.)
-        one_sided = jnp.maximum(predict(log10_params) - bound, 0.0)
-        return jnp.where(mask, one_sided, plain)
-
-    def newton_worst(log10_params):
-        # The integrator's convergence certificate at one parameter vector.
-        _require_full_vector(log10_params)
-        if cmap is not None:
-            k = cmap.extend_log10(log10_params[:n_k])
-        else:
-            k = 10.0 ** log10_params[:n_k]
-        _traj, worst = _integrate(k, y, run.dt, theta0)
-        return float(worst)
-
-    return predict, residual, newton_worst
 
 
 def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
@@ -1146,3 +859,5 @@ def fit_run_estimable(mech, run, *, rule="magnitude-break", censoring="ignore",
         "r_squared_subset": float(refit.r_squared),
     }
     return refit, decision
+
+

@@ -37,19 +37,18 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import axial as _ax
-from . import campaign as _campaign
-from . import data as _data
+from tcat_kinetics import axial as _ax
+from . import joint as _campaign
+from tcat_kinetics import data as _data
 from . import derivcheck as _derivcheck
 from . import fit as _fit
-from . import inlet as _inlet
-from . import thermo as _thermo
+from tcat_kinetics import inlet as _inlet
+from tcat_kinetics import thermo as _thermo
+from tcat_kinetics.data import FIT_CHANNELS  # noqa: F401 -- moved down 2026-09-08; re-exported for callers
+from tcat_kinetics.thermo import (  # noqa: F401 -- the closure algebra is thermo's, not the fitter's;
+    _make_mf_extend, _pp_closure_extend, closure_extend,  # re-exported because callers reached the helpers here
+)
 
-#: Which channels each fitting mode scores. Oxygen is deliberately absent from
-#: both: the reference implementation carries it in the residual with a zero
-#: weight (WO2 = ... * 0 in objlqsf.m), i.e. PSU fit CO and CO2 only, and this
-#: module makes that choice explicit rather than inherited.
-FIT_CHANNELS = {"co2": ("CO2",), "co-and-co2": ("CO", "CO2")}
 
 
 @dataclass
@@ -204,7 +203,7 @@ ADAPTIVE_SOLVER = "kvaerno5-diffrax"
 # scheme's non-solution attractor, not the fitter's default.
 def _compile_adaptive(mech, bed, grid, operators, *, velocity="psu-variable",
                       rate_basis="per-catalyst-mass", rtol=1e-6, inlet_knots=None):
-    from . import adaptive as _adaptive
+    from tcat_kinetics import adaptive as _adaptive
 
     try:                                             # diffrax is imported lazily inside
         return _adaptive.compile_kvaerno5_integrator(
@@ -378,50 +377,6 @@ def _outlet_traces(prepared: Prepared, k, names) -> dict:
     return {name: traces[:, gas_index[name]] for name in names}
 
 
-def _pp_closure_extend(mech, temperature_K: float, pressure_Pa: float):
-    """Extend free constants with the closed ones, on the PARTIAL-PRESSURE basis.
-
-    `thermo.closure_map` speaks the mole-fraction basis. Rather than deriving a
-    second closure from scratch -- and risking a silent algebra divergence -- the
-    free constants are converted mf<->pp around the existing map: k_mf = k_pp * P
-    for every constant whose rate multiplies a gas activity, unchanged otherwise.
-    The conversion of each DERIVED constant is applied the same way on the way
-    out. Verified against the reference's own saved Kr and closed k_-4 at 186 C
-    (0.01%) before anything fits with it.
-    """
-    import copy
-
-    import jax.numpy as jnp
-
-    from . import mechanism as _mech_mod
-
-    # closure_map refuses a partial-pressure mechanism outright (it computes on
-    # the mole-fraction basis). Build the mole-fraction TWIN of this mechanism --
-    # same steps, same closure structure, different units on the constants -- and
-    # convert around it. The twin never leaves this function.
-    document = copy.deepcopy(mech.document)
-    document["mechanism"]["activity_basis"] = "mole_fraction"
-    twin = _mech_mod.from_document(document)
-    cmap = _thermo.closure_map(twin, temperature_K, pressure_Pa=pressure_Pa)
-    if cmap is None:
-        return None
-
-    gas_order = np.zeros(mech.n_slots)
-    for step in mech.steps:
-        if step["gas_reactant"] is not None:
-            gas_order[step["forward_index"]] = 1.0
-        if step["reverse_index"] is not None and step["gas_product"] is not None:
-            gas_order[step["reverse_index"]] = 1.0
-    log10_p = float(np.log10(pressure_Pa))
-    to_mf = jnp.asarray(gas_order[:mech.n_constants] * log10_p)
-    from_mf = jnp.asarray(gas_order * log10_p)
-
-    def extend_log10(log10_k_free_pp):
-        # ClosureMap.extend_log10 returns LINEAR constants; recover logs safely.
-        full_mf = cmap.extend_log10(log10_k_free_pp + to_mf)
-        return jnp.log10(jnp.clip(full_mf, 1e-300, None)) - from_mf
-
-    return extend_log10
 
 
 # --------------------------------------------------------------------------- #
@@ -691,35 +646,8 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     )
 
 
-def closure_extend(mech, temperature_K: float, pressure_Pa: float):
-    """Free log10 constants -> the FULL slot vector, closure included, or None.
-
-    The one place that decides which basis's closure applies. It was two copies
-    of the same conditional at two call sites; the simultaneous transcription is
-    the third caller and a third copy is how the two bases drift apart.
-
-    The returned map is AFFINE in log10 space, in both bases, and that is a
-    property callers may rely on: `ClosureMap` is affine by construction (the
-    adsorbate solve is linear in the log-K's) and the partial-pressure wrapper
-    only adds and subtracts constant column shifts around it.
-    """
-    if not mech.derived_names:
-        return None
-    if mech.activity_basis == "partial_pressure":
-        return _pp_closure_extend(mech, temperature_K, pressure_Pa)
-    return _make_mf_extend(mech, temperature_K)
 
 
-def _make_mf_extend(mech, temperature_K):
-    cmap = _thermo.closure_map(mech, temperature_K)
-    if cmap is None:
-        return None
-    import jax.numpy as jnp
-
-    def extend_log10(log10_free):
-        return jnp.log10(jnp.clip(cmap.extend_log10(log10_free), 1e-300, None))
-
-    return extend_log10
 
 
 def fit_campaign_axial(mech, reactor, prepared_runs, *, mode="co-and-co2",
