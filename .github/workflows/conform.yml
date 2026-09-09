@@ -1,0 +1,48 @@
+name: conform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  conform:
+    runs-on: ubuntu-latest
+    env:
+      TCAT_STANDARD_EXAMPLES: ${{ github.workspace }}/../tcat-data-standard/examples
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Clone the data standard beside this repository
+        run: |
+          git clone --depth 1 https://github.com/TransientCatalysis/tcat-data-standard.git \
+            "${GITHUB_WORKSPACE}/../tcat-data-standard"
+      - name: Install the standards, the tcat siblings, and this package
+        # Private repositories; the org-level TCAT_HUB_TOKEN secret grants read access.
+        env:
+          HUB_TOKEN: ${{ secrets.TCAT_HUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "git+https://github.com/TransientCatalysis/tcat-data-standard.git@main"
+          python -m pip install "git+https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/tcat-tool-standard.git@main"
+          python -m pip install "git+https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/tcat-kinetics.git@main"
+          python -m pip install "git+https://github.com/jkitchin/discopt-mkm"
+          python -m pip install -e ".[fit,dev]"
+      - name: Unit tests
+        run: pytest -q -m "not slow"
+
+      - name: Conformance
+        # Black-box, against the installed command; this is the gate.
+        run: tcat-conform tcat-fit --as tcat-fit
+
+      - name: The fingerprint index is current
+        # The index from a source digest in provenance back to a commit. Re-run
+        # `tcat-spoke fingerprint` in any commit that touches src/.
+        run: tcat-spoke fingerprint --check .

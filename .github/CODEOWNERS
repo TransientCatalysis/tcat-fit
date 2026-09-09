@@ -1,0 +1,9 @@
+# GENERATED from .tcat-spoke.json by `tcat-spoke codeowners`. Do not edit by hand.
+#
+# Edit the `stewards` block in the manifest instead. The metadata and the GitHub
+# permission are generated from one source so that they cannot drift -- and when
+# they drift, the one that is wrong is always the one nobody is looking at.
+#
+# Check it in CI with `tcat-spoke codeowners --check`.
+
+*	@ajmedford

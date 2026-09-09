@@ -30,7 +30,11 @@ from tcat_tool.sdk.contract import RunContext, Tool, ToolError, entry_point
 from tcat_tool.sdk.ensemble import Ensemble
 from . import axial_fit as axial_fit_mod, fit as fitting, product
 from tcat_kinetics import data, integrate as _int, mechanism as mech_mod
-from tcat_kinetics._cli import SPOKE, _short_name  # noqa: F401
+from tcat_kinetics._cli import _short_name  # noqa: F401
+
+#: This repository, stamped into every record this tool writes (not hashed:
+#: the identity is the source digest; this says where that source lives).
+SPOKE = "tcat-fit"
 from tcat_kinetics.thermo_model import build_from_spec, spec_thermodynamics
 from .joint import default_start, fit_joint, measure_tau, warm_start_for
 
