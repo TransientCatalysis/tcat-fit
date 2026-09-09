@@ -334,7 +334,7 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
             "independent check (calorimetry or chemisorption on THIS "
             "catalyst) has not been run."
         ),
-        "example_use": "tcat-analysis-coox/examples/prbs_co_oxidation_from_raw.ipynb",
+        "example_use": "tcat-analysis-coox/examples/03_fit.ipynb",
         "access_status": access,
         "license": license_,
         "notes": (
