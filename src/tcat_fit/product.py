@@ -21,7 +21,7 @@ import re
 
 import numpy as np
 
-from tcat_standard import make_artifact_id
+from tcat_data import make_artifact_id
 
 from tcat_fit.fit import IDENTIFIABLE_HALF_WIDTH_DECADES
 from tcat_kinetics.integrate import N_NEWTON

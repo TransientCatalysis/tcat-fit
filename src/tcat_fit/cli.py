@@ -26,8 +26,8 @@ import argparse
 import json
 import numpy as np
 from tcat_fit import __version__  # noqa: E402
-from tcat_analysis.sdk.contract import RunContext, Tool, ToolError, entry_point
-from tcat_analysis.sdk.ensemble import Ensemble
+from tcat_tool.sdk.contract import RunContext, Tool, ToolError, entry_point
+from tcat_tool.sdk.ensemble import Ensemble
 from . import axial_fit as axial_fit_mod, fit as fitting, product
 from tcat_kinetics import data, integrate as _int, mechanism as mech_mod
 from tcat_kinetics._cli import SPOKE, _short_name  # noqa: F401
@@ -890,7 +890,7 @@ def _write_joint_ensemble(ctx, mech, model, result):
 
 
 def _write_joint_model(ctx, mech, model, result, tau, dataset_documents):
-    from tcat_standard import validate_model
+    from tcat_data import validate_model
 
     document = product.build_joint_model_document(
         mech=mech, model=model, result=result, tau=tau,
@@ -921,7 +921,7 @@ def _write_model(ctx, mech, results, log10_scale, dataset_documents):
     """
     import zlib
 
-    from tcat_standard import validate_model
+    from tcat_data import validate_model
 
     anchor = max(results, key=lambda r: r.temperature_K)
     seed = zlib.crc32(f"{mech.spec_id}:{anchor.label}".encode())
