@@ -186,7 +186,7 @@ def build_model_document(*, mech, results, log10_scale, dataset_documents,
             ),
         },
         "limitations": _limitations(mech, results, log10_scale, max_corr),
-        "example_use": "tcat-analysis-coox/pipeline/run_pipeline.py",
+        "example_use": "tcat-campaign-coox/pipeline/run_pipeline.py",
         "access_status": access,
         "license": license_,
         "notes": (
@@ -334,7 +334,7 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
             "independent check (calorimetry or chemisorption on THIS "
             "catalyst) has not been run."
         ),
-        "example_use": "tcat-analysis-coox/examples/03_fit.ipynb",
+        "example_use": "tcat-campaign-coox/examples/03_fit.ipynb",
         "access_status": access,
         "license": license_,
         "notes": (

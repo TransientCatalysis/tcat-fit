@@ -178,7 +178,7 @@ class Prepared:
 #: k_-5, a null direction at PSU's optimum with sensitivity norm 6e-8). Its
 #: certificate slot carries the number of REJECTED steps, or +inf if the solve
 #: did not finish. The tolerance is the tool's hashed `rtol`. diffrax is an
-#: optional dependency (`pip install "tcat-analysis-coox[adaptive]"`): the
+#: optional dependency (`pip install "tcat-campaign-coox[adaptive]"`): the
 #: solver is registered but refuses with the install instruction when absent.
 ADAPTIVE_SOLVER = "kvaerno5-diffrax"
 
@@ -212,7 +212,7 @@ def _compile_adaptive(mech, bed, grid, operators, *, velocity="psu-variable",
     except ImportError as exc:
         raise ValueError(
             f"solver {ADAPTIVE_SOLVER!r} needs diffrax: "
-            "pip install 'tcat-analysis-coox[adaptive]'") from exc
+            "pip install 'tcat-campaign-coox[adaptive]'") from exc
 
 
 AXIAL_SOLVERS = {

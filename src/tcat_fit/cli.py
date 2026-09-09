@@ -1176,7 +1176,7 @@ FIT = Tool(
     hashed_parameters=_fit_hashed,
     artifact_name=_fit_name,
     default_durability="durable",
-    notes="tcat-analysis-coox. Eight-constant variant; see mechanism.py.",
+    notes="tcat-campaign-coox. Eight-constant variant; see mechanism.py.",
 )
 
 

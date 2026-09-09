@@ -31,7 +31,7 @@ tcat-fit = "tcat_fit.cli:fit_main"
 [project.urls]
 Homepage = "https://github.com/TransientCatalysis/tcat-fit"
 "Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
-"Campaign that uses it" = "https://github.com/TransientCatalysis/tcat-analysis-coox"
+"Campaign that uses it" = "https://github.com/TransientCatalysis/tcat-campaign-coox"
 
 [tool.setuptools.packages.find]
 where = ["src"]
