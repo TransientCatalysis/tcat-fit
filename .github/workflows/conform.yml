@@ -15,8 +15,8 @@ jobs:
     env:
       TCAT_STANDARD_EXAMPLES: ${{ github.workspace }}/../tcat-data-standard/examples
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
       - name: Clone the data standard beside this repository
@@ -33,7 +33,23 @@ jobs:
           python -m pip install "git+https://github.com/TransientCatalysis/tcat-data-standard.git@main"
           python -m pip install "git+https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/tcat-tool-standard.git@main"
           python -m pip install "git+https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/tcat-kinetics.git@main"
-          python -m pip install "git+https://github.com/jkitchin/discopt-mkm"
+      - name: Install the third-party numerics and this package
+        # DELIBERATELY a separate step, with NO token in scope. `pip install`
+        # runs the target's build backend as arbitrary code, so a third-party
+        # URL must never share a step with a credential: one bad commit
+        # upstream would otherwise read every private repository in the org,
+        # because TCAT_HUB_TOKEN is organisation-level by design.
+        #
+        # Pinned to a commit for the reason a manifest entry carries a
+        # checksum -- `@main` is whatever that branch points at today, and
+        # nothing here would notice it moving. Bumping this is a deliberate
+        # act: read the diff first. Pinned 2026-09-20 (upstream HEAD of
+        # 2026-08-24). discopt-mkm is MIT and not on PyPI. Do NOT add
+        # `pounce`: that PyPI name is an unrelated file downloader, and the
+        # solver ships inside discopt.
+        run: |
+          set -euo pipefail
+          python -m pip install "git+https://github.com/jkitchin/discopt-mkm@9e0af16189c4e1c7dfb90dc626062ddc31906e3f"
           python -m pip install -e ".[fit,dev]"
       - name: Unit tests
         run: pytest -q -m "not slow"
