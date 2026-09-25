@@ -34,7 +34,11 @@ jobs:
               url="https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/$1.git"
             fi
             if [ -z "$b" ] || [ "$b" = main ]; then echo main; return 0; fi
-            git ls-remote --exit-code --heads "$url" "refs/heads/$b" >/dev/null 2>&1 || rc=$?
+            # From OUTSIDE the checkout: actions/checkout writes this repository's own
+            # GITHUB_TOKEN into the checkout's local git config as an Authorization
+            # extra-header, which git would send instead of the org token in the URL
+            # (measured: exit 128 on the private hub). pip clones elsewhere, so it never saw it.
+            git -C "${RUNNER_TEMP:-/tmp}" ls-remote --exit-code --heads "$url" "refs/heads/$b" >/dev/null 2>&1 || rc=$?
             case "$rc" in
               0) echo "::notice::$1 installed from branch $b, not main" >&2; echo "$b" ;;
               2) echo main ;;
