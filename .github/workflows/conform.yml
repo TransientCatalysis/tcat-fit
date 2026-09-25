@@ -16,12 +16,43 @@ jobs:
       TCAT_STANDARD_EXAMPLES: ${{ github.workspace }}/../tcat-data-standard/examples
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Define tcat_ref (sibling branch matching)
+        # Repository-local code, and NO credential in this step: it only writes the
+        # function; the install steps that call it already hold HUB_TOKEN.
+        run: |
+          cat > "$RUNNER_TEMP/tcat_ref.sh" <<'TCAT_REF'
+          # Cross-repository changes (COLLABORATION.md): on a pull request, a sibling is
+          # installed from the branch of the SAME NAME when that branch exists, so a change
+          # spanning several repositories goes green in each of them before any merges;
+          # otherwise from main. Existence is checked explicitly, never by falling back on
+          # an install FAILURE -- that would test main whenever the branch is broken, and
+          # report green on code nobody asked about.
+          tcat_ref() {
+            local b="${GITHUB_HEAD_REF:-}" rc=0
+            local url="https://github.com/TransientCatalysis/$1.git"
+            if [ -n "${HUB_TOKEN:-}" ]; then
+              url="https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/$1.git"
+            fi
+            if [ -z "$b" ] || [ "$b" = main ]; then echo main; return 0; fi
+            # From OUTSIDE the checkout: actions/checkout writes this repository's own
+            # GITHUB_TOKEN into the checkout's local git config as an Authorization
+            # extra-header, which git would send instead of the org token in the URL
+            # (measured: exit 128 on the private hub). pip clones elsewhere, so it never saw it.
+            git -C "${RUNNER_TEMP:-/tmp}" ls-remote --exit-code --heads "$url" "refs/heads/$b" >/dev/null 2>&1 || rc=$?
+            case "$rc" in
+              0) echo "::notice::$1 installed from branch $b, not main" >&2; echo "$b" ;;
+              2) echo main ;;
+              *) echo "::error::could not query $1 for branch $b (git exit $rc)" >&2; return 1 ;;
+            esac
+          }
+          TCAT_REF
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
       - name: Clone the data standard beside this repository
         run: |
-          git clone --depth 1 https://github.com/TransientCatalysis/tcat-data-standard.git \
+          . "$RUNNER_TEMP/tcat_ref.sh"
+          git clone --depth 1 --branch "$(tcat_ref tcat-data-standard)" https://github.com/TransientCatalysis/tcat-data-standard.git \
             "${GITHUB_WORKSPACE}/../tcat-data-standard"
       - name: Install the standards, the tcat siblings, and this package
         # Private repositories; the org-level TCAT_HUB_TOKEN secret grants read access.
@@ -29,10 +60,11 @@ jobs:
           HUB_TOKEN: ${{ secrets.TCAT_HUB_TOKEN }}
         run: |
           set -euo pipefail
+          . "$RUNNER_TEMP/tcat_ref.sh"
           python -m pip install --upgrade pip
-          python -m pip install "git+https://github.com/TransientCatalysis/tcat-data-standard.git@main"
-          python -m pip install "git+https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/tcat-tool-standard.git@main"
-          python -m pip install "git+https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/tcat-kinetics.git@main"
+          python -m pip install "git+https://github.com/TransientCatalysis/tcat-data-standard.git@$(tcat_ref tcat-data-standard)"
+          python -m pip install "git+https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/tcat-tool-standard.git@$(tcat_ref tcat-tool-standard)"
+          python -m pip install "git+https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/tcat-kinetics.git@$(tcat_ref tcat-kinetics)"
       - name: Install the third-party numerics and this package
         # DELIBERATELY a separate step, with NO token in scope. `pip install`
         # runs the target's build backend as arbitrary code, so a third-party
