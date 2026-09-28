@@ -51,8 +51,10 @@ def test_the_f_form_threshold_for_d_removed_parameters_reduces_to_the_profile_th
 
 def test_the_campaign_still_reads_the_threshold_off_its_profile_module():
     """The move is pure motion: `tcat_coox.profile` re-exports the three names."""
-    pytest.importorskip("tcat_coox")
-    from tcat_coox import profile as pf
+    # The submodule, not the package: in CI a sibling checkout leaves an empty
+    # `tcat_coox` namespace importable, and skipping on the package name lets
+    # the test run and fail on an import instead of skipping.
+    pf = pytest.importorskip("tcat_coox.profile")
 
     assert pf.f_form_threshold is threshold.f_form_threshold
     assert pf.effective_n is threshold.effective_n
