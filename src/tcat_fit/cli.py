@@ -456,9 +456,30 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
                 "cover the same temperatures."
             )
         anchor_k = dict(zip(entry["constants"], entry["log10_k"]))
-        # A quasi-equilibrated step's K{i} is the limit of the anchor's
-        # k{i}/k_{i}: seed it from the ratio, so a reduced mechanism re-enters
-        # the fitter warm from the fit it was reduced against.
+        # A reduced mechanism records how each of its constants relates to its
+        # parent's (`extensions.parameter_lineage`, written by tcat-reduce):
+        # `same`, a `ratio` (K = k/k_-, a Briggs-Haldane Q = k_-p/k_j) or a
+        # `product` (a lumped K k). Seeding from it puts the child at the
+        # EMBEDDING POINT of the fit it was reduced against, under any move --
+        # without it a lumped constant started at its lower bound and the
+        # anchored refit landed at R2 -0.5 (notebook 5, rung 4, 2026-09-28).
+        lineage = (mech.document.get("extensions") or {}).get("parameter_lineage") or {}
+        for name in mech.constant_names:
+            if name in anchor_k or name not in lineage:
+                continue
+            kind, of = lineage[name].get("kind"), lineage[name].get("of", [])
+            if not all(o in anchor_k for o in of):
+                continue
+            if kind == "same" and len(of) == 1:
+                anchor_k[name] = anchor_k[of[0]]
+            elif kind == "ratio" and len(of) == 2:
+                anchor_k[name] = anchor_k[of[0]] - anchor_k[of[1]]
+            elif kind == "product":
+                anchor_k[name] = float(sum(anchor_k[o] for o in of))
+            else:
+                continue
+            ctx.log(f"seeded {name} as the {kind} of {of} from the anchor ({anchor_k[name]:.3f})")
+        # The two older rules stay for specifications written by hand.
         for name in mech.constant_names:
             if name.startswith("K") and name not in anchor_k:
                 i = name[1:]
@@ -466,10 +487,6 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
                     anchor_k[name] = anchor_k[f"k{i}"] - anchor_k[f"k_{i}"]
                     ctx.log(f"seeded {name} = log10 k{i} - log10 k_{i} from the anchor "
                             f"({anchor_k[name]:.3f})")
-        # A Briggs-Haldane lump's denominator constant is a RATIO of two of the
-        # anchor's constants; the specification records which in the term's
-        # notes as `<numerator> / <denominator>` (written by tcat-reduce), so
-        # the seed is their log10 difference.
         for step in mech.document["mechanism"]["steps"]:
             for term in (step.get("rate_law") or {}).get("denominator", {}).get("terms", []):
                 name = term["constant"]

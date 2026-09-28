@@ -127,3 +127,39 @@ def test_a_scoring_fit_without_guards_reports_no_interval_rather_than_an_unverif
     assert result.jacobian_source == "skipped" and not any(result.identifiable)
     assert np.isinf(result.log10_k_stderr).all() and np.isfinite(result.residual_sum_of_squares)
     assert result.geometry["flat_directions"] == [] and "skipped" in result.geometry["note"]
+
+
+def test_the_anchor_seeds_a_lumped_product_constant_from_its_recorded_lineage():
+    """A lumped constant K4 k5 has no name rule; the specification's
+    `extensions.parameter_lineage` says what it is, and the seed follows it."""
+    pytest.importorskip("jax")
+    from tcat_fit.cli import _embedded_seeds
+    from tcat_kinetics import mechanism as mech_mod
+
+    doc = json.loads(PARENT.read_text("utf-8"))
+    doc["mechanism"]["steps"][3] = {"equation": "CO* + O* -> CO2 + 2 *", "reversible": False,
+                                    "rate_law": {"site_exponent": -1}}
+    del doc["mechanism"]["steps"][4]
+    doc["mechanism"]["adsorbates"] = [a for a in doc["mechanism"]["adsorbates"] if a["name"] != "CO2*"]
+    doc["free_parameters"] = [p for p in doc["free_parameters"] if p["name"] not in ("k_4", "k5", "k_5")]
+    doc["extensions"] = {"parameter_lineage": {"k4": {"kind": "product", "of": ["K4", "k5"]},
+                                               "k3": {"kind": "same", "of": ["k3"]}}}
+    mech = mech_mod.from_document(doc)
+
+    @dataclass
+    class Run:
+        label: str
+        temperature_K: float
+
+    class Ctx:
+        lines: list = []
+
+        def log(self, msg):
+            self.lines.append(msg)
+
+    anchor = {"runs": [{"temperature_K": 459.15,
+                        "constants": ["k1", "k_1", "k2", "k_2", "k3", "k_3", "K4", "k5"],
+                        "log10_k": [3.4, 0.6, -0.3, -3.0, 0.2, 5.0, -1.7, 7.5], "log10_scale": -3.8}]}
+    seeds = _embedded_seeds(Ctx(), mech, [Run("b29-186", 459.15)], anchor)
+    seed = dict(zip(mech.constant_names, seeds[0][:-1]))
+    assert seed["k4"] == pytest.approx(-1.7 + 7.5) and seed["k3"] == 0.2
