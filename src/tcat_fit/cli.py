@@ -456,6 +456,16 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
                 "cover the same temperatures."
             )
         anchor_k = dict(zip(entry["constants"], entry["log10_k"]))
+        # A quasi-equilibrated step's K{i} is the limit of the anchor's
+        # k{i}/k_{i}: seed it from the ratio, so a reduced mechanism re-enters
+        # the fitter warm from the fit it was reduced against.
+        for name in mech.constant_names:
+            if name.startswith("K") and name not in anchor_k:
+                i = name[1:]
+                if f"k{i}" in anchor_k and f"k_{i}" in anchor_k:
+                    anchor_k[name] = anchor_k[f"k{i}"] - anchor_k[f"k_{i}"]
+                    ctx.log(f"seeded {name} = log10 k{i} - log10 k_{i} from the anchor "
+                            f"({anchor_k[name]:.3f})")
         unmatched = [n for n in anchor_k if n not in mech.constant_names]
         if unmatched:
             ctx.log(f"anchor constants not in this mechanism, ignored: "

@@ -49,6 +49,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from tcat_kinetics import integrate as _int
+from tcat_kinetics import mechanism as _mech_mod
 from tcat_kinetics import thermo, waveform
 from tcat_kinetics.data import LOG10_SCALE_BOUNDS
 from tcat_kinetics.thermo_model import (  # noqa: F401 -- model-level constants, one definition
@@ -118,6 +119,9 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     the start then reproduces none of the K's exactly, by design.
     """
     mech = model.mech
+    # `thermo_model.build` refuses an equilibrated mechanism before a model
+    # exists, so this is defence in depth for a JointThermoModel built by hand.
+    _mech_mod.require_kinetic_steps(mech, "the joint warm start (joint.warm_start)")
     rt_ln10 = mech.gas_constant * temperature_K * LN10
     ia, ie, ih, is_, iscale = model.slices()
 

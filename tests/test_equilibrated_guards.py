@@ -1,0 +1,102 @@
+"""What tcat-fit does with a quasi-equilibrated mechanism: seed its K, refuse the rest.
+
+A reduced mechanism (tcat-reduce's output) carries `K{i}` where its parent had
+`k{i}` and `k_{i}`; the anchor path seeds it from the parent's ratio so the
+child re-enters the fitter warm. The simultaneous transcription and the joint
+model have no slot for a multiplier and refuse by name, because under JAX
+``k[None]`` broadcasts instead of raising (fragile 45).
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tcat_fit import threshold
+
+SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+PARENT = SPECS / "model-spec-co-ox-reversible-full.json"
+
+pytestmark = pytest.mark.skipif(not PARENT.exists(), reason="spec examples not generated")
+
+
+def _child(pos):
+    from tcat_kinetics import mechanism as mech_mod
+
+    doc = json.loads(PARENT.read_text("utf-8"))
+    doc["mechanism"]["steps"][pos]["constraint"] = {"kind": "equilibrated"}
+    return mech_mod.from_document(doc)
+
+
+def test_the_f_form_threshold_for_d_removed_parameters_reduces_to_the_profile_threshold_at_one():
+    from scipy import stats
+
+    n_eff, p = 130.0, 8
+    dof = n_eff - p
+    profile = 1.0 + float(stats.f.ppf(0.95, 1, dof)) / dof
+    assert threshold.f_form_threshold(n_eff, p) == pytest.approx(profile)
+    assert threshold.f_form_threshold(n_eff, p, n_removed=1) == pytest.approx(profile)
+    # Removing three parameters at once is a wider gate than removing one, and
+    # narrower than three one-parameter gates compounded.
+    three = threshold.f_form_threshold(n_eff, p, n_removed=3)
+    assert profile < three < profile ** 3
+    with pytest.raises(ValueError, match="n_removed"):
+        threshold.f_form_threshold(n_eff, p, n_removed=0)
+
+
+def test_the_campaign_still_reads_the_threshold_off_its_profile_module():
+    """The move is pure motion: `tcat_coox.profile` re-exports the three names."""
+    pytest.importorskip("tcat_coox")
+    from tcat_coox import profile as pf
+
+    assert pf.f_form_threshold is threshold.f_form_threshold
+    assert pf.effective_n is threshold.effective_n
+    assert pf.integrated_autocorrelation is threshold.integrated_autocorrelation
+
+
+def test_the_anchor_seeds_a_K_slot_from_the_parents_forward_and_reverse_by_name():
+    pytest.importorskip("jax")
+    from tcat_fit.cli import _embedded_seeds
+
+    @dataclass
+    class Run:
+        label: str
+        temperature_K: float
+
+    class Ctx:
+        def __init__(self):
+            self.lines = []
+
+        def log(self, msg):
+            self.lines.append(msg)
+
+    mech = _child(2)                                   # K3 replaces k3, k_3
+    names = ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k_4", "k5", "k_5"]
+    values = [6.6, 2.3, 4.0, 0.9, 3.9, 5.4, 3.6, 2.4, 3.0, 1.0]
+    anchor = {"runs": [{"temperature_K": 459.15, "constants": names,
+                        "log10_k": values, "log10_scale": -3.8}]}
+    ctx = Ctx()
+    seeds = _embedded_seeds(ctx, mech, [Run("b29-186", 459.15)], anchor)
+    assert len(seeds) == 1
+    seed = dict(zip(mech.constant_names, seeds[0][:-1]))
+    assert seed["K3"] == pytest.approx(3.9 - 5.4)
+    assert seed["k1"] == 6.6 and seed["k_5"] == 1.0
+    assert seeds[0][-1] == -3.8
+    assert any("seeded K3" in line for line in ctx.lines)
+    # k3 and k_3 are reported as ignored, not silently dropped.
+    assert any("k3" in line and "ignored" in line for line in ctx.lines)
+
+
+def test_the_simultaneous_transcription_refuses_an_equilibrated_step_by_name():
+    pytest.importorskip("jax")
+    from tcat_fit import simultaneous
+
+    mech = _child(0)
+    with pytest.raises(ValueError, match="S1 CO adsorption") as err:
+        simultaneous._step_rates(mech, np.ones(mech.n_constants), [0.0] * 4, [0.0] * 3)
+    assert "simultaneous transcription" in str(err.value)
