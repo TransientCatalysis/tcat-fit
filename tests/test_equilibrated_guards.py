@@ -102,3 +102,28 @@ def test_the_simultaneous_transcription_refuses_an_equilibrated_step_by_name():
     with pytest.raises(ValueError, match="S1 CO adsorption") as err:
         simultaneous._step_rates(mech, np.ones(mech.n_constants), [0.0] * 4, [0.0] * 3)
     assert "simultaneous transcription" in str(err.value)
+
+
+def test_a_scoring_fit_without_guards_reports_no_interval_rather_than_an_unverified_one():
+    """`guards=False` returns the point and the residual only: stderr inf, nothing
+    identifiable, jacobian_source 'skipped'. A consumer that reads an interval
+    off such a result reads infinity, never a number nobody audited."""
+    pytest.importorskip("jax")
+    import json
+
+    from tcat_fit import fit as F
+    from tcat_kinetics import data, mechanism as mech_mod
+
+    spec = json.loads((SPECS / "model-spec-co-ox-irreversible.json").read_text("utf-8"))
+    mech = mech_mod.from_document(spec)
+    n = 201
+    co = 0.01 + 0.004 * np.sign(np.sin(np.arange(n) * 0.05))
+    y = np.column_stack([co, np.full(n, 0.19), np.full(n, 0.001)])
+    rng = np.random.default_rng(0)
+    run = data.Run(label="synthetic", temperature_K=460.0, dt=0.05, y=y,
+                   observed=rng.uniform(0.0, 1e-3, n), grid_t=np.arange(n) * 0.05,
+                   observed_t=np.arange(n) * 0.05)
+    result = F.fit_run(mech, run, n_multistart=1, max_nfev=5, guards=False)
+    assert result.jacobian_source == "skipped" and not any(result.identifiable)
+    assert np.isinf(result.log10_k_stderr).all() and np.isfinite(result.residual_sum_of_squares)
+    assert result.geometry["flat_directions"] == [] and "skipped" in result.geometry["note"]

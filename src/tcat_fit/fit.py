@@ -318,8 +318,16 @@ class FitResult:
 
 
 def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
-            x0=None, max_nfev=400, pins=None, censoring="ignore", solver=None):
+            x0=None, max_nfev=400, pins=None, censoring="ignore", solver=None,
+            guards=True):
     """Fit one mechanism to one run. Returns a FitResult.
+
+    ``guards=False`` skips the post-fit machinery -- the derivative audit, the
+    guarded covariance, the linearisation and rise checks, the geometry -- and
+    returns a result whose intervals are ABSENT (stderr inf, nothing
+    identifiable, `jacobian_source` "skipped", empty geometry) rather than
+    unverified. For scoring a candidate by its residual only, where the winner
+    is refitted with the guards on before anything reads its intervals.
 
     `fix_log10_scale` holds the scale factor at a value fitted elsewhere -- used
     to fit an anchor temperature first and then refit the others with the shared
@@ -476,6 +484,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     # Jacobian, never on whatever the optimiser happened to be holding. The
     # audit costs 4p residual evaluations; the alternative cost two orders of
     # magnitude on every soft interval, silently (measured 2026-08-29).
+    if not guards:
+        return _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names, pack,
+                                 _predict, newton_worst, resid, n_k, free_positions, censoring)
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
                                        np.asarray(best.jac))
     lo_f, hi_f = lo[free_positions], hi[free_positions]
@@ -601,8 +612,39 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     return result
 
 
+def _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names, pack,
+                      _predict, newton_worst, resid, n_k, free_positions, censoring):
+    """A FitResult with the point estimate and residual only; every interval absent."""
+    observed = np.asarray(run.observed)
+    plain = np.asarray(_predict(pack(best.x))) - observed
+    ss_res = float(plain @ plain)
+    ss_tot = float(((observed - observed.mean()) ** 2).sum())
+    full_values = np.asarray(pack(best.x))
+    stderr = np.full(n_k + 1, np.inf)
+    stderr[[i for i in range(n_k + 1) if i not in free_positions]] = 0.0
+    return FitResult(
+        spec_id=mech.spec_id, label=run.label, temperature_K=run.temperature_K,
+        log10_k=full_values[:n_k], log10_k_stderr=stderr[:n_k],
+        log10_scale=float(full_values[n_k]),
+        r_squared=1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan"),
+        n_points=len(observed), correlation=np.zeros((len(free_positions),) * 2),
+        converged=bool(best.success), covariance=np.full((n_k + 1, n_k + 1), np.nan),
+        log10_scale_stderr=float(stderr[n_k]), scale_was_free=bool(n_k not in pins),
+        pinned_indices=sorted(pins), pinned={slot_names[i]: pins[i] for i in sorted(pins)},
+        residual_sum_of_squares=ss_res, objective_sum_of_squares=float(resid @ resid),
+        censoring=censoring, constant_names=mech.constant_names, message=str(best.message),
+        identifiable=[False] * n_k, jacobian_source="skipped",
+        derivative_audit={"verdict": "skipped"},
+        beyond_linearization=[True] * (n_k + 1), direction_half_widths=[], direction_rises=[],
+        geometry={"free": [], "refused_by_guard": [], "null_columns": [], "flat_directions": [],
+                  "note": "guards skipped: a scoring fit, no intervals"},
+        newton_residual_max=newton_worst(pack(best.x)),
+        multistart_total=len(starts), multistart_refused=len(inadmissible),
+    )
+
+
 def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
-                 censoring="ignore", seeds=None, solver=None):
+                 censoring="ignore", seeds=None, solver=None, guards=True):
     """Fit one mechanism to every run, sharing one site-count scale factor.
 
     The anchor run is fitted with the scale free; the others are then refitted
@@ -630,7 +672,7 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
     anchor = fit_run(mech, runs[anchor_index],
                      x0=None if seeds is None else [seeds[anchor_index]],
                      n_multistart=n_multistart,
-                     max_nfev=max_nfev, censoring=censoring, solver=solver)
+                     max_nfev=max_nfev, censoring=censoring, solver=solver, guards=guards)
     results = {anchor_index: anchor}
 
     order = sorted(range(len(runs)),
@@ -645,7 +687,7 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
         results[i] = fit_run(
             mech, runs[i], x0=x0, fix_log10_scale=anchor.log10_scale,
             n_multistart=max(2, n_multistart // 2), max_nfev=max_nfev,
-            censoring=censoring, solver=solver,
+            censoring=censoring, solver=solver, guards=guards,
         )
 
     return [results[i] for i in range(len(runs))], anchor.log10_scale

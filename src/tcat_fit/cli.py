@@ -466,6 +466,19 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
                     anchor_k[name] = anchor_k[f"k{i}"] - anchor_k[f"k_{i}"]
                     ctx.log(f"seeded {name} = log10 k{i} - log10 k_{i} from the anchor "
                             f"({anchor_k[name]:.3f})")
+        # A Briggs-Haldane lump's denominator constant is a RATIO of two of the
+        # anchor's constants; the specification records which in the term's
+        # notes as `<numerator> / <denominator>` (written by tcat-reduce), so
+        # the seed is their log10 difference.
+        for step in mech.document["mechanism"]["steps"]:
+            for term in (step.get("rate_law") or {}).get("denominator", {}).get("terms", []):
+                name = term["constant"]
+                ratio = (term.get("ratio_of") or {})
+                if name in mech.constant_names and name not in anchor_k \
+                        and ratio.get("numerator") in anchor_k and ratio.get("denominator") in anchor_k:
+                    anchor_k[name] = anchor_k[ratio["numerator"]] - anchor_k[ratio["denominator"]]
+                    ctx.log(f"seeded {name} = log10 {ratio['numerator']} - log10 "
+                            f"{ratio['denominator']} from the anchor ({anchor_k[name]:.3f})")
         unmatched = [n for n in anchor_k if n not in mech.constant_names]
         if unmatched:
             ctx.log(f"anchor constants not in this mechanism, ignored: "
