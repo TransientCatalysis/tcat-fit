@@ -36,7 +36,7 @@ from tcat_kinetics._cli import _short_name  # noqa: F401
 #: the identity is the source digest; this says where that source lives).
 SPOKE = "tcat-fit"
 from tcat_kinetics.thermo_model import build_from_spec, spec_thermodynamics
-from .joint import default_start, fit_joint, measure_tau, warm_start_for
+from .joint import default_start, fit_joint, measure_tau, warm_start_for, warm_start_from_parent
 
 
 MODEL_FAMILY = "microkinetic"
@@ -465,9 +465,13 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
         # anchored refit landed at R2 -0.5 (notebook 5, rung 4, 2026-09-28).
         lineage = (mech.document.get("extensions") or {}).get("parameter_lineage") or {}
         for name in mech.constant_names:
-            if name in anchor_k or name not in lineage:
-                continue
-            kind, of = lineage[name].get("kind"), lineage[name].get("of", [])
+            rule = lineage.get(name)
+            if rule is None or (rule.get("kind") == "same" and rule.get("of") == [name]):
+                continue                         # copied by name, if the anchor has it
+            # The lineage OVERRIDES a same-named anchor constant: after a
+            # Briggs-Haldane lump the child's k_-p is k_-p k_-j / k_j of the
+            # parent, a different quantity under the parent's name.
+            kind, of = rule.get("kind"), rule.get("of", [])
             if not all(o in anchor_k for o in of):
                 continue
             if kind == "same" and len(of) == 1:
@@ -475,7 +479,11 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
             elif kind == "ratio" and len(of) == 2:
                 anchor_k[name] = anchor_k[of[0]] - anchor_k[of[1]]
             elif kind == "product":
-                anchor_k[name] = float(sum(anchor_k[o] for o in of))
+                over = lineage[name].get("over", [])
+                if not all(o in anchor_k for o in over):
+                    continue
+                anchor_k[name] = (float(sum(anchor_k[o] for o in of))
+                                  - float(sum(anchor_k[o] for o in over)))
             else:
                 continue
             ctx.log(f"seeded {name} as the {kind} of {of} from the anchor ({anchor_k[name]:.3f})")
@@ -748,7 +756,25 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     multistart = int(ctx.parameters.get("multistart", 8))
     max_nfev = int(ctx.parameters.get("max_nfev", 600))
 
-    if anchor_report is not None:
+    if anchor_report is not None and "runs" not in anchor_report:
+        # A JOINT anchor: the parent of a reduced mechanism, fitted jointly.
+        # The child starts at the parent's optimum through its parameter
+        # lineage -- the embedding point in the joint space (joint.warm_start_from_parent).
+        parent_dir = next(ctx.input_path(i) for i in range(1, len(ctx.inputs))
+                          if (ctx.input_path(i) / "report.json").exists()
+                          and not (ctx.input_path(i) / "dataset.json").exists())
+        parent_mech = mech_mod.from_document(_parent_spec_document(ctx, parent_dir))
+        parent_model = build_from_spec(parent_mech, runs)
+        if list(parent_model.names) != list(anchor_report["parameters"]):
+            raise ToolError(
+                "the joint anchor's parameters do not match the model this tool builds for its "
+                f"specification: anchor {anchor_report['parameters']}, built {list(parent_model.names)}")
+        x0 = warm_start_from_parent(model, parent_model, np.asarray(anchor_report["theta"]))
+        matched = [n for n in model.names if n in anchor_report["parameters"]]
+        ctx.log(f"joint anchor: {len(matched)} of {model.n_params} parameters copied by name; "
+                + (f"Briggs-Haldane pairs regressed for {list(model.q_names)}" if model.q_names else
+                   "no Briggs-Haldane constant"))
+    elif anchor_report is not None:
         # Anchor in ONE per-temperature basin -- the mid-campaign run, whose
         # fitted constants and equilibrium ladder seed (dH, dS) via the same
         # least-squares projection the warm start documents.
@@ -865,6 +891,19 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
 
     _write_joint_ensemble(ctx, mech, model, result)
     _write_joint_model(ctx, mech, model, result, tau, dataset_documents)
+
+
+def _parent_spec_document(ctx, parent_dir) -> dict:
+    """The specification a joint anchor was fitted against: input 0 of its provenance."""
+    from tcat_tool.sdk.provenance import read_record
+
+    record = read_record(parent_dir)
+    spec_id = (record.get("inputs") or [None])[0]
+    if spec_id is None:
+        raise ToolError("the joint anchor's provenance names no specification at input 0")
+    from pathlib import Path
+
+    return _read_spec(Path(ctx.store.get(spec_id)))
 
 
 def _at_bounds(result, model, rel_tol: float = 1e-4) -> list:

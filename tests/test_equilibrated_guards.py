@@ -163,3 +163,84 @@ def test_the_anchor_seeds_a_lumped_product_constant_from_its_recorded_lineage():
     seeds = _embedded_seeds(Ctx(), mech, [Run("b29-186", 459.15)], anchor)
     seed = dict(zip(mech.constant_names, seeds[0][:-1]))
     assert seed["k4"] == pytest.approx(-1.7 + 7.5) and seed["k3"] == 0.2
+
+
+def test_the_joint_warm_start_from_a_parent_copies_by_lineage_and_regresses_a_briggs_haldane_pair():
+    """A child joint model starts at its parent's joint optimum: shared physical
+    parameters by name (through the lineage where a step was renumbered), and a
+    Q pair from the Arrhenius line through the parent's log10 Q at the run
+    temperatures -- exact when the parent ratio is a pure Arrhenius ratio."""
+    from tcat_kinetics import mechanism as mech_mod
+    from tcat_kinetics.thermo import LN10
+    from tcat_kinetics.thermo_model import build_from_spec
+    from tcat_fit import joint
+
+    thermo_spec = SPECS / "model-spec-co-ox-thermo.json"
+    if not thermo_spec.exists():
+        pytest.skip("thermo example not generated")
+    parent_doc = json.loads(thermo_spec.read_text("utf-8"))
+    child_doc = copy.deepcopy(parent_doc)
+    # a hand-written Briggs-Haldane child: S4+S5 merged, CO2* gone, Q4a = k_4 / k5
+    child_doc["mechanism"]["steps"][3] = {
+        "equation": "CO* + O* -> CO2 + 2 *", "reversible": True, "name": "S4+S5",
+        "rate_law": {"denominator": {"constant_term": 1.0,
+                                     "terms": [{"constant": "Q4a", "factors": {"*": 1}}]}}}
+    del child_doc["mechanism"]["steps"][4]
+    child_doc["mechanism"]["adsorbates"] = [a for a in child_doc["mechanism"]["adsorbates"] if a["name"] != "CO2*"]
+    child_doc["free_parameters"] = [p for p in child_doc["free_parameters"]
+                                    if not p["name"].endswith("_k5") and not p["name"].endswith("CO2*")]
+    child_doc["extensions"] = {"parameter_lineage": {
+        **{n: {"kind": "same", "of": [n]} for n in ("k1", "k_1", "k2", "k_2", "k3", "k_3", "k4")},
+        "Q4a": {"kind": "ratio", "of": ["k_4", "k5"]}}}
+
+    class Run:
+        def __init__(self, T):
+            self.temperature_K = T
+            self.label = f"T{T:.0f}"
+
+    runs = [Run(459.15), Run(464.15), Run(473.15)]
+    parent = build_from_spec(mech_mod.from_document(parent_doc), runs)
+    child = build_from_spec(mech_mod.from_document(child_doc), runs)
+    rng = np.random.default_rng(5)
+    theta_p = parent.lower + rng.uniform(0.3, 0.7, parent.n_params) * (parent.upper - parent.lower)
+    theta_c = joint.warm_start_from_parent(child, parent, theta_p)
+    for name in child.names:
+        if name in parent.names and not name.startswith("log10_scale"):
+            assert theta_c[child.names.index(name)] == pytest.approx(theta_p[parent.names.index(name)], abs=0.5)
+    # the pair reproduces the parent's log10 Q at each run temperature
+    p_names = tuple(parent.mech.constant_names) + tuple(parent.mech.derived_names)
+    R = child.mech.gas_constant
+    dH = theta_c[child.names.index("dH_Q4a")] * 1000.0
+    dS = theta_c[child.names.index("dS_Q4a")]
+    for r, run in enumerate(runs):
+        k = dict(zip(p_names, np.asarray(parent.log10_constants(theta_p, run.temperature_K, parent.gas_terms[r]))))
+        want = k["k_4"] - k["k5"]
+        got = dS / (R * LN10) - dH / (R * run.temperature_K * LN10)
+        assert got == pytest.approx(want, abs=0.05), (run.temperature_K, got, want)
+
+
+def test_the_anchor_seeds_a_product_lineage_with_a_divisor_and_overrides_the_same_name():
+    """After a Briggs-Haldane lump the child's k_-4 is the parent's k_-4 k_-5 / k5:
+    the lineage rule fires even though the anchor has a constant of that name."""
+    from tcat_kinetics import mechanism as mech_mod
+    from tcat_fit import cli
+
+    class Ctx:
+        def log(self, *_a, **_k):
+            pass
+
+    class Run:
+        temperature_K = 459.15
+        label = "a"
+
+    child_doc = json.loads((SPECS / "model-spec-co-ox-reversible-full.json").read_text("utf-8"))
+    child_doc["extensions"] = {"parameter_lineage": {
+        "k_4": {"kind": "product", "of": ["k_4", "k_5"], "over": ["k5"]}}}
+    mech = mech_mod.from_document(child_doc)
+    entry = {"temperature_K": 459.15, "constants": list(mech.constant_names),
+             "log10_k": [1.0] * mech.n_constants, "log10_scale": -3.0}
+    for name, value in (("k_4", 3.0), ("k_5", 2.0), ("k5", 0.5)):
+        entry["log10_k"][entry["constants"].index(name)] = value
+    seeds = cli._embedded_seeds(Ctx(), mech, [Run()], {"runs": [entry]})
+    assert seeds[0][mech.constant_names.index("k_4")] == pytest.approx(3.0 + 2.0 - 0.5)
+    assert seeds[0][mech.constant_names.index("k5")] == pytest.approx(0.5)

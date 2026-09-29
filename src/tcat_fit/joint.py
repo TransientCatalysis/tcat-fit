@@ -43,6 +43,7 @@ September meeting agenda, deliberately cheap because mechanisms are data.
 
 from __future__ import annotations
 
+import re
 import zlib
 from dataclasses import dataclass, field
 
@@ -119,9 +120,6 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     the start then reproduces none of the K's exactly, by design.
     """
     mech = model.mech
-    # `thermo_model.build` refuses an equilibrated mechanism before a model
-    # exists, so this is defence in depth for a JointThermoModel built by hand.
-    _mech_mod.require_kinetic_steps(mech, "the joint warm start (joint.warm_start)")
     rt_ln10 = mech.gas_constant * temperature_K * LN10
     ia, ie, ih, is_, iscale = model.slices()
 
@@ -129,9 +127,13 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     theta[iscale] = log10_scale
     theta[ie] = ea_kJ
     log10A = theta[ia]
-    for s, step in enumerate(mech.steps):
+    kinetic = [mech.steps[i] for i in model.kinetic_positions] if model.kinetic_positions else mech.steps
+    for s, step in enumerate(kinetic):
         fwd = mech.constant_names[step["forward_index"]]
-        log10A[s] = fitted_log10k[fwd] + ea_kJ * 1000.0 / rt_ln10
+        if fwd in fitted_log10k:
+            log10A[s] = fitted_log10k[fwd] + ea_kJ * 1000.0 / rt_ln10
+        else:
+            log10A[s] = 6.0
 
     # Parent-frame adsorbate dG's from whichever equilibrium constants the
     # per-temperature fit actually determined, by least squares over the
@@ -141,13 +143,21 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     run_index = int(np.argmin([abs(r.temperature_K - temperature_K)
                                for r in model.runs]))
     for s, step in enumerate(mech.steps):
-        fwd = mech.constant_names[step["forward_index"]]
-        rev_idx = step["reverse_index"]
-        rev = (mech.constant_names[rev_idx]
-               if rev_idx is not None and rev_idx < mech.n_constants else None)
-        if fwd not in fitted_log10k or rev not in fitted_log10k:
-            continue
-        log10_K = fitted_log10k[fwd] - fitted_log10k[rev]
+        if step["equilibrium_index"] is not None:
+            # an equilibrated step's fitted K is its own ladder rung
+            K_name = mech.constant_names[step["equilibrium_index"]] \
+                if step["equilibrium_index"] < mech.n_constants else None
+            if K_name not in fitted_log10k:
+                continue
+            log10_K = fitted_log10k[K_name]
+        else:
+            fwd = mech.constant_names[step["forward_index"]]
+            rev_idx = step["reverse_index"]
+            rev = (mech.constant_names[rev_idx]
+                   if rev_idx is not None and rev_idx < mech.n_constants else None)
+            if fwd not in fitted_log10k or rev not in fitted_log10k:
+                continue
+            log10_K = fitted_log10k[fwd] - fitted_log10k[rev]
         rows.append(model.ads_stoich[s])
         rhs.append(-rt_ln10 * (log10_K + model.delta_nu[s] * LOG10_PR)
                    - model.gas_terms[run_index][s])
@@ -175,6 +185,70 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     # Interior by a SMALL margin -- enough to be off a corner where the scaled
     # gradient vanishes, small enough not to move the anchor. An earlier margin
     # of five units silently shifted the fastest forward constants by decades.
+    margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
+    return np.clip(theta, model.lower + margin, model.upper - margin)
+
+
+_PHYSICAL_STEP = re.compile(r"^(log10A|Ea|dSact|dHact)_(k\d+)$")
+
+
+def warm_start_from_parent(model, parent_model, theta_parent, *, lineage=None) -> np.ndarray:
+    """A REDUCED joint model's start at its parent's joint optimum: the embedding point.
+
+    Every physical parameter the child shares with the parent is copied by name,
+    through `extensions.parameter_lineage` where the reduction renumbered a step
+    (`k5` of the child was `k6` of the parent). An equilibrated step needs nothing:
+    its K comes from the thermochemistry the two models share. A Briggs-Haldane
+    constant is a RATIO of parent rate constants, so its (dH_Q, dS_Q) come from
+    evaluating that ratio at every run temperature under the parent's optimum and
+    regressing log10 Q against 1/T -- exact for a pure Arrhenius ratio, and within
+    the gas tables' curvature otherwise. At this point the child reproduces the
+    parent's residual in the limit, which is what lets a refit measure what the
+    limit COSTS rather than where a cold multistart happened to land (the same
+    rule as `tcat_reduce.network.Rewrite.warm_start`, in the other parameter space).
+    """
+    mech = model.mech
+    lineage = dict(lineage if lineage is not None else
+                   (mech.document.get("extensions") or {}).get("parameter_lineage") or {})
+    parent_value = dict(zip(parent_model.names, np.asarray(theta_parent, dtype=float)))
+    theta = default_start(model)
+    matched = []
+    for j, name in enumerate(model.names):
+        m = _PHYSICAL_STEP.match(name)
+        if m and m.group(2) in lineage and lineage[m.group(2)].get("kind") == "same":
+            source = f"{m.group(1)}_{lineage[m.group(2)]['of'][0]}"
+        else:
+            source = name
+        if source in parent_value:
+            theta[j] = parent_value[source]
+            matched.append(name)
+
+    if model.q_names:
+        # The parent's full slot vector at each run temperature, by name.
+        p_names = tuple(parent_model.mech.constant_names) + tuple(parent_model.mech.derived_names)
+        rt = mech.gas_constant * LN10
+        iqh, iqs = model.q_slices()
+        for q_index, q in enumerate(model.q_names):
+            rule = lineage.get(q)
+            if not rule or rule.get("kind") != "ratio":
+                continue
+            of = rule["of"]
+            inv_t, log10_q = [], []
+            for r, run in enumerate(parent_model.runs):
+                k = np.asarray(parent_model.log10_constants(
+                    np.asarray(theta_parent), run.temperature_K, parent_model.gas_terms[r]))
+                by_name = dict(zip(p_names, k))
+                if not all(o in by_name for o in of):
+                    break
+                inv_t.append(1.0 / run.temperature_K)
+                log10_q.append(by_name[of[0]] - by_name[of[1]])
+            if len(inv_t) < 2:
+                continue
+            # log10 Q = a - b/T  ->  dS_Q = a R ln10, dH_Q = b R ln10 (J/mol -> kJ/mol)
+            b, a = np.polyfit(inv_t, log10_q, 1)
+            theta[iqh.start + q_index] = -b * rt / 1000.0
+            theta[iqs.start + q_index] = a * rt
+            matched.append(q)
     margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
     return np.clip(theta, model.lower + margin, model.upper - margin)
 
@@ -260,7 +334,8 @@ def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
     index = int(np.argmin([abs(r.temperature_K - temperature_K)
                            for r in model.runs]))
     anchors = np.asarray(model.prefactor_log10)[index]
-    forwards = [mech.constant_names[s["forward_index"]] for s in mech.steps]
+    kinetic = [mech.steps[i] for i in model.kinetic_positions] if model.kinetic_positions else mech.steps
+    forwards = [mech.constant_names[s["forward_index"]] for s in kinetic]
     missing = [n for n in forwards if n not in fitted_log10k]
     if missing:
         raise KeyError(f"the anchor carries no {missing}")
