@@ -589,7 +589,9 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
                 run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
         return jnp.concatenate(parts)
 
-    held = dict(pins or {})
+    # The model's own gauge (a quasi-steady species' unmeasurable pair) is held
+    # like any pin, always: moving it would move nothing the data see.
+    held = {**dict(getattr(model, "held", {}) or {}), **dict(pins or {})}
     unknown = sorted(set(held) - set(model.names))
     if unknown:
         raise KeyError(f"cannot pin {unknown}: this model has {list(model.names)}")

@@ -733,6 +733,10 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         "gas_parents": model.gas_parents,
         "gas_data_source": mech.document["thermodynamics"]["gas_data_source"],
         "parameters": list(result.names),
+        # A quasi-steady species' gauge: held at the spec's values, not
+        # estimated, and not a parameter any count may include (READ from the
+        # model, fragile 48).
+        "held": {k: float(v) for k, v in (getattr(model, "held", {}) or {}).items()},
         "theta": [float(v) for v in result.theta],
         "stderr": [float(v) for v in stderr],
         "stderr_tau_inflated": [float(v) for v in stderr_tau],
@@ -897,6 +901,10 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         "gas_parents": model.gas_parents,
         "gas_data_source": mech.document["thermodynamics"]["gas_data_source"],
         "parameters": list(result.names),
+        # A quasi-steady species' gauge: held at the spec's values, not
+        # estimated, and not a parameter any count may include (READ from the
+        # model, fragile 48).
+        "held": {k: float(v) for k, v in (getattr(model, "held", {}) or {}).items()},
         "theta": [float(v) for v in result.theta],
         "stderr": [float(v) for v in stderr],
         "stderr_tau_inflated": [float(v) for v in stderr_tau],
