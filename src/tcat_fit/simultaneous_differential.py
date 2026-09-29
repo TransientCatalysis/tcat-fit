@@ -143,6 +143,7 @@ def check_supported(mech, censoring: str = "ignore") -> None:
     Each refusal is contract: a specification fitted under a silently different
     treatment would put an incomparable number under its id.
     """
+    _mech_mod.require_no_quasi_steady(mech, f"the {SOLVER_NAME} transcription")
     if censoring != "ignore":
         raise ValueError(
             f"censoring={censoring!r} puts a kink (max(0, model - bound)) in a "

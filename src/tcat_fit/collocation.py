@@ -246,6 +246,9 @@ class ReferenceEvaluator:
         self.plan = plan
         self.run = run
         self.temperature_K = float(temperature_K)
+        from tcat_kinetics.mechanism import require_no_quasi_steady
+
+        require_no_quasi_steady(mech, "the collocation transcription")
         n_ads = len(mech.adsorbates)
         eq_positions = list(mech.equilibrated_steps)
         lumped = any(s["rate_sites"] < 0 for s in mech.steps)
