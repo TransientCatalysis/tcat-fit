@@ -957,8 +957,7 @@ def prepare(mech, run, *, element_s: float = DEFAULT_ELEMENT_S, ncp: int = DEFAU
                          f"window [{scoring_from:.3f}, {tf:.3f}] s; too few to fit")
     plan = _col.make_plan(boundaries, ncp, grid_t=grid_t, y=run.y, stamps=stamps, observed=observed)
     ref = _col.ReferenceEvaluator(mech, plan, run.temperature_K, initial_theta=initial_theta,
-                                  observed_species=run.observed_species)
-    ref.run = run
+                                  observed_species=run.observed_species, run=run)
     # The fine march covers the WHOLE first element (every boundary-layer
     # sub-element): stopping at the layer's end left the third sub-element
     # filled from the 50 ms march and the initial infeasibility at ~900

@@ -236,7 +236,7 @@ class ReferenceEvaluator:
     """
 
     def __init__(self, mech, plan: CollocationPlan, temperature_K: float, *,
-                 initial_theta=None, observed_species: str = "CO2"):
+                 initial_theta=None, observed_species: str = "CO2", run=None):
         import jax
         import jax.numpy as jnp
 
@@ -244,6 +244,7 @@ class ReferenceEvaluator:
 
         self.mech = mech
         self.plan = plan
+        self.run = run
         self.temperature_K = float(temperature_K)
         n_ads = len(mech.adsorbates)
         eq_positions = list(mech.equilibrated_steps)

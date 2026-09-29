@@ -749,6 +749,9 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
                         for (label, _), a in zip(families, attempts)},
         "jacobian_was_finite": bool(result.jacobian_was_finite),
         "jacobian_source": result.jacobian_source,
+        "newton_residual_max": result.newton_residual_max,
+        "optimality": result.optimality,
+        "n_restarts": int(result.n_restarts),
         # Whether each variance may be quoted as an interval -- a separate claim
         # from the variance itself, carried so no reader has to infer it from
         # the magnitude. See derivcheck.beyond_linearization.
@@ -911,6 +914,9 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
                         for (label, _), a in zip(families, attempts)},
         "jacobian_was_finite": bool(result.jacobian_was_finite),
         "jacobian_source": result.jacobian_source,
+        "newton_residual_max": result.newton_residual_max,
+        "optimality": result.optimality,
+        "n_restarts": int(result.n_restarts),
         # Whether each variance may be quoted as an interval -- a separate claim
         # from the variance itself, carried so no reader has to infer it from
         # the magnitude. See derivcheck.beyond_linearization.

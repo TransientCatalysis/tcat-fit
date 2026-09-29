@@ -406,11 +406,19 @@ def rank_joint(model, result):
 
     from . import estimability as _es
 
-    _integrate, production = _int.compile_integrator(model.mech)
+    integrate, production = _int.compile_integrator(model.mech)
     clean = _int.clean_surface(model.mech)
     ys = [jnp.asarray(r.y) for r in model.runs]
     obs = [jnp.asarray(r.observed) for r in model.runs]
     _, _, _, _, iscale = model.slices()
+
+    def certificate(theta):
+        worst = 0.0
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K, model.gas_terms[i])
+            _traj, w = integrate(k, ys[i], run.dt, clean)
+            worst = max(worst, float(w))
+        return worst
 
     def residual(theta):
         parts = []
@@ -500,6 +508,17 @@ class JointFitResult:
     #: covariance rows are zero, which is why they must be reported as held and
     #: never read as "determined to zero uncertainty".
     pinned: dict = field(default_factory=dict)
+    #: The integrator's convergence certificate at the optimum: the worst
+    #: backward-Euler residual over EVERY run's trajectory. Until 2026-09-29 the
+    #: joint path carried none, so a joint child could be accepted on a
+    #: trajectory that solved nothing (fragile 47 on this path).
+    newton_residual_max: float = None
+    #: scipy's first-order optimality at the returned point (the scaled
+    #: gradient's infinity norm), and how many winner restarts it took to stop
+    #: improving. A child ratio below one means its parent stopped short of its
+    #: own floor; this is the number that says whether a fit did.
+    optimality: float = None
+    n_restarts: int = 0
 
     def stderr(self, tau: float = 1.0) -> np.ndarray:
         """Marginal errors, inflated by the residual autocorrelation time.
@@ -512,9 +531,24 @@ class JointFitResult:
         return np.sqrt(np.clip(np.diag(self.covariance), 0, np.inf) * tau)
 
 
+#: Winner restarts, and the relative cost gain below which they stop. Three
+#: rounds at half the budget each; the loop ends early when a round gains
+#: less than the tolerance or declines.
+RESTART_ROUNDS = 3
+RESTART_STOP_RTOL = 1e-4
+
+
 def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
-              seed_label="joint-thermo", pins=None) -> JointFitResult:
+              seed_label="joint-thermo", pins=None, guards=True) -> JointFitResult:
     """Fit the campaign jointly. Multistart around x0, crc32-seeded.
+
+    ``guards=False`` returns the point and the residual only -- no winner
+    polish, no derivative audit, no covariance, no rise test, no geometry --
+    with every interval ABSENT (infinite stderr, `jacobian_source` "skipped").
+    For scoring a reduction candidate by its residual, where the winner is
+    refitted with the guards on before anything reads an interval: measured
+    on the per-temperature path, the guards are what makes a fit cost 84 s a
+    temperature (handoff section 3, PI 2026-09-28).
 
     `pins` maps parameter NAME to a held value, and holding is implemented by
     REMOVAL from the optimisation vector rather than by narrowing its bounds --
@@ -531,11 +565,19 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     import jax.numpy as jnp
     from scipy import optimize
 
-    _integrate, production = _int.compile_integrator(model.mech)
+    integrate, production = _int.compile_integrator(model.mech)
     clean = _int.clean_surface(model.mech)
     ys = [jnp.asarray(r.y) for r in model.runs]
     obs = [jnp.asarray(r.observed) for r in model.runs]
     _, _, _, _, iscale = model.slices()
+
+    def certificate(theta):
+        worst = 0.0
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K, model.gas_terms[i])
+            _traj, w = integrate(k, ys[i], run.dt, clean)
+            worst = max(worst, float(w))
+        return worst
 
     def residual(theta):
         parts = []
@@ -592,16 +634,55 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     if best is None:
         raise RuntimeError(f"all {len(starts)} joint-fit starts failed")
 
+    if not guards:
+        resid = best.fun
+        n = len(resid)
+        theta_full = np.asarray(pack(best.x))
+        per_run_r2, pos = [], 0
+        for run in model.runs:
+            m = len(run.observed)
+            r, o = resid[pos:pos + m], np.asarray(run.observed)
+            pos += m
+            per_run_r2.append(1.0 - float(r @ r) / float(((o - o.mean()) ** 2).sum()))
+        cov = np.full((model.n_params, model.n_params), np.nan)
+        return JointFitResult(
+            theta=theta_full, covariance=cov, names=model.names,
+            pinned={n_: float(v) for n_, v in sorted(held.items())},
+            per_run_r2=per_run_r2, rss=float(resid @ resid), n_points=n,
+            converged=bool(best.success), message=str(best.message),
+            newton_residual_max=certificate(jnp.asarray(theta_full)),
+            optimality=float(best.optimality),
+            n_starts_tried=len(starts), start_costs=costs,
+            jacobian_was_finite=bool(np.isfinite(np.asarray(best.jac)).all()),
+            jacobian_source="skipped", derivative_audit={"verdict": "skipped"},
+            beyond_linearization=[True] * model.n_params, direction_rises=[],
+            geometry={"free": [], "refused_by_guard": [], "null_columns": [],
+                      "flat_directions": [], "note": "guards skipped: a scoring fit, no intervals"},
+            direction_half_widths=[])
+
     # Restart at the winner (trust-region re-expansion; the same measured
-    # 5-18% under-convergence as the axial fitters), then the audited
-    # covariance through the shared guard -- see derivcheck.py.
+    # 5-18% under-convergence as the axial fitters) -- and AGAIN while it
+    # keeps paying. One restart was the rule until 2026-09-29, and notebook 5
+    # measured its cost: the 19-parameter joint parent's children refitted to
+    # 0.53 of its residual, i.e. the parent had stopped far short of its own
+    # basin floor and every rung's ratio was read against a number that was
+    # not the floor. A restart loop is the cheap half of the cure; the number
+    # of rounds and the final first-order optimality are recorded so a reader
+    # can see whether the fit stopped or was stopped.
     declines = []
-    polish = _fit.restart_at_winner(residual_np, best.x, jac_np,
-                                    (lower, upper),
-                                    max(max_nfev // 2, 50),
-                                    log=declines.append)
-    if polish is not None and polish.cost <= best.cost:
+    n_restarts = 0
+    for _round in range(RESTART_ROUNDS):
+        polish = _fit.restart_at_winner(residual_np, best.x, jac_np,
+                                        (lower, upper),
+                                        max(max_nfev // 2, 50),
+                                        log=declines.append)
+        if polish is None or polish.cost > best.cost:
+            break
+        gain = (best.cost - polish.cost) / max(best.cost, 1e-300)
         best = polish
+        n_restarts += 1
+        if gain < RESTART_STOP_RTOL:
+            break
 
     resid = best.fun
     n = len(resid)
@@ -646,6 +727,11 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     geometry = _derivcheck.solution_geometry(
         audit.jacobian, s2, [model.names[i] for i in free_positions],
         unusable_extra=refused_columns, at_bounds=active)
+    # The exact Hessian against the Gauss-Newton one, per live direction (see
+    # fit._curvature_report and derivcheck.curvature_certificate).
+    curvature = _fit._curvature_report(residual, pack, np.asarray(best.x), audit.jacobian, s2,
+                                       [model.names[i] for i in free_positions],
+                                       refused_columns, active)
     if artifact.any():
         cov_free[artifact, :] = 0.0
         cov_free[:, artifact] = 0.0
@@ -676,11 +762,14 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         n_starts_tried=len(starts), start_costs=costs,
         jacobian_was_finite=jac_finite,
         jacobian_source=audit.jacobian_source,
-        derivative_audit=audit.as_dict(),
+        derivative_audit={**audit.as_dict(), "curvature": curvature},
         beyond_linearization=[bool(v) for v in beyond],
         direction_rises=direction_rises,
         geometry=geometry,
         direction_half_widths=direction_half_widths,
+        newton_residual_max=certificate(jnp.asarray(theta_full)),
+        optimality=float(best.optimality),
+        n_restarts=n_restarts,
     )
 
 

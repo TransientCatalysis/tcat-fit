@@ -246,6 +246,11 @@ class FitResult:
     #: Worst backward-Euler residual over the fitted trajectory at the optimum
     #: -- the integrator's convergence certificate.
     newton_residual_max: float = None
+    #: scipy's first-order optimality (scaled gradient infinity norm) at the
+    #: returned point. A reduction child that refits BELOW its parent's residual
+    #: says the parent stopped short (notebook 5, ratios 0.53-0.92); this is the
+    #: number that says so before a child has to.
+    optimality: float = None
     #: How many multistarts the admissibility gate refused, of how many ran.
     #: Without these a reader cannot tell a fit where every start converged
     #: from one whose winner is merely the best of what survived -- the gate
@@ -311,6 +316,7 @@ class FitResult:
             "newton_residual_max": (float(self.newton_residual_max)
                                     if self.newton_residual_max is not None
                                     else None),
+            "optimality": (float(self.optimality) if self.optimality is not None else None),
             "multistart_total": int(self.multistart_total),
             "multistart_refused": int(self.multistart_refused),
             "message": self.message,
@@ -555,6 +561,15 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         audit.jacobian, s2, slot_names_free,
         unusable_extra=refused_columns, at_bounds=active)
 
+    # THE CURVATURE THE INTERVAL STANDS ON. The integrator is second-order
+    # differentiable through its implicit steps (forward-over-forward through
+    # custom_root, measured 2026-09-29), so the exact Hessian of the objective
+    # is one more pass, and derivcheck.curvature_certificate reads it against
+    # the Gauss-Newton one the covariance is built from. Recorded, not gated:
+    # the first B29 re-run measures it.
+    curvature = _curvature_report(residual_fn, pack, best.x, audit.jacobian, s2,
+                                  slot_names_free, refused_columns, active)
+
     denom = np.outer(stderr, stderr)
     with np.errstate(divide="ignore", invalid="ignore"):
         corr = np.where(denom > 0, cov / denom, 0.0)
@@ -619,18 +634,37 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         identifiable=[bool(h < IDENTIFIABLE_HALF_WIDTH_DECADES) and i not in pins
                       for i, h in enumerate(half_width)],
         jacobian_source=audit.jacobian_source,
-        derivative_audit=audit.as_dict(),
+        derivative_audit={**audit.as_dict(), "curvature": curvature},
         beyond_linearization=[bool(v) for v in full_beyond],
         direction_half_widths=direction_half_widths,
         direction_rises=direction_rises,
         geometry=geometry,
         newton_residual_max=newton_worst(pack(best.x)),
+        optimality=float(best.optimality),
         multistart_total=len(starts),
         multistart_refused=len(inadmissible),
     )
     if mech.derived_names:
         result.derived_constants = _thermo.derived_constants_report(mech, result)
     return result
+
+
+def _curvature_report(residual_fn, pack, x_free, jacobian, s2, names, unusable, at_bounds):
+    """`derivcheck.curvature_certificate` on the exact Hessian of 0.5 sum r^2 over
+    the FREE parameters. A Hessian that cannot be formed (a non-finite second
+    derivative at a stiff corner) is reported as such rather than raised: the
+    certificate is evidence about the intervals, not a gate on the fit."""
+    def half_sse(free):
+        r = residual_fn(pack(free))
+        return 0.5 * jnp.sum(r * r)
+
+    try:
+        hessian = np.asarray(jax.jacfwd(jax.jacfwd(half_sse))(jnp.asarray(x_free, dtype=float)))
+    except Exception as exc:  # noqa: BLE001 -- a report field, never a crash
+        return {"kept": [], "ratios": [], "min_eigenvalue": None, "flagged": [], "negative": [],
+                "note": f"the exact Hessian could not be formed: {type(exc).__name__}: {exc}"}
+    return _derivcheck.curvature_certificate(hessian, jacobian, s2, names,
+                                             unusable_extra=unusable, at_bounds=at_bounds)
 
 
 def _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names, pack,
@@ -660,6 +694,7 @@ def _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names, p
         geometry={"free": [], "refused_by_guard": [], "null_columns": [], "flat_directions": [],
                   "note": "guards skipped: a scoring fit, no intervals"},
         newton_residual_max=newton_worst(pack(best.x)),
+        optimality=float(best.optimality),
         multistart_total=len(starts), multistart_refused=len(inadmissible),
     )
 
