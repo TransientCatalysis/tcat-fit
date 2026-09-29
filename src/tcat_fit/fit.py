@@ -319,8 +319,14 @@ class FitResult:
 
 def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
             x0=None, max_nfev=400, pins=None, censoring="ignore", solver=None,
-            guards=True):
+            guards=True, simultaneous_options=None):
     """Fit one mechanism to one run. Returns a FitResult.
+
+    ``solver="collocation-simultaneous"`` routes the whole call to the
+    simultaneous transcription (`simultaneous_differential`), which returns a
+    FitResult of the same shape; `simultaneous_options` carries its hashed
+    knobs (`element_s`, `ncp`, `window_s`, `nlp_backend`). Every other solver
+    name is a marching integrator (`integrate.NEWTON_BUDGETS`).
 
     ``guards=False`` skips the post-fit machinery -- the derivative audit, the
     guarded covariance, the linearisation and rise checks, the geometry -- and
@@ -353,6 +359,21 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     `pinned` by name and value, which keeps the provenance visible even though
     it is not yet in the artifact id.
     """
+    # The simultaneous name is compared as a string on purpose: `simultaneous`
+    # imports this module, so importing it here at the top would be circular,
+    # and the name is `simultaneous.SOLVER_NAME`.
+    if solver == "collocation-simultaneous":
+        from . import simultaneous_differential as _sd
+
+        return _sd.fit_run_simultaneous_differential(
+            mech, run, seed_label=seed_label, n_multistart=n_multistart,
+            fix_log10_scale=fix_log10_scale, x0=x0, max_nfev=max_nfev, pins=pins,
+            censoring=censoring, guards=guards, **(simultaneous_options or {}))
+    if simultaneous_options:
+        raise ValueError(
+            f"simultaneous_options {sorted(simultaneous_options)} were passed under the "
+            f"marching solver {solver or _int.DEFAULT_SOLVER!r}, which would ignore them; a "
+            "hashed knob must be READ (fragile 47)")
     _predict, residual_fn, newton_worst = _make_residual(
         mech, run, censoring, solver=solver)
     n_k = mech.n_constants
@@ -644,7 +665,8 @@ def _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names, p
 
 
 def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
-                 censoring="ignore", seeds=None, solver=None, guards=True):
+                 censoring="ignore", seeds=None, solver=None, guards=True,
+                 simultaneous_options=None):
     """Fit one mechanism to every run, sharing one site-count scale factor.
 
     The anchor run is fitted with the scale free; the others are then refitted
@@ -672,7 +694,8 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
     anchor = fit_run(mech, runs[anchor_index],
                      x0=None if seeds is None else [seeds[anchor_index]],
                      n_multistart=n_multistart,
-                     max_nfev=max_nfev, censoring=censoring, solver=solver, guards=guards)
+                     max_nfev=max_nfev, censoring=censoring, solver=solver, guards=guards,
+                     simultaneous_options=simultaneous_options)
     results = {anchor_index: anchor}
 
     order = sorted(range(len(runs)),
@@ -688,6 +711,7 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
             mech, runs[i], x0=x0, fix_log10_scale=anchor.log10_scale,
             n_multistart=max(2, n_multistart // 2), max_nfev=max_nfev,
             censoring=censoring, solver=solver, guards=guards,
+            simultaneous_options=simultaneous_options,
         )
 
     return [results[i] for i in range(len(runs))], anchor.log10_scale

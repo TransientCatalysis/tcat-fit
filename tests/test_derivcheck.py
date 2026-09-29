@@ -380,7 +380,7 @@ def test_no_minting_path_refuses_columns_on_the_discarded_tangent():
     src = Path(__file__).resolve().parent.parent / "src" / "tcat_fit"
     offenders = []
     # campaign.py's fit half became joint.py when the packages were laid out (2026-09-08)
-    for name in ("fit.py", "axial_fit.py", "joint.py"):
+    for name in ("fit.py", "axial_fit.py", "joint.py", "simultaneous_differential.py"):
         text = (src / name).read_text()
         for call in re.finditer(r"guarded_covariance\((?:[^()]|\([^()]*\))*\)", text):
             body = call.group(0)

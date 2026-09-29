@@ -29,6 +29,8 @@ from tcat_fit import __version__  # noqa: E402
 from tcat_tool.sdk.contract import RunContext, Tool, ToolError, entry_point
 from tcat_tool.sdk.ensemble import Ensemble
 from . import axial_fit as axial_fit_mod, fit as fitting, product
+from . import simultaneous as simultaneous_mod
+from . import simultaneous_differential as simdiff_mod
 from tcat_kinetics import data, integrate as _int, mechanism as mech_mod
 from tcat_kinetics._cli import _short_name  # noqa: F401
 
@@ -179,6 +181,11 @@ def _fit_hashed(args, params: dict) -> dict:
         del out["element_s"]
     if "ncp" in out and int(out["ncp"]) == 3:
         del out["ncp"]
+    # The NLP backend of the differential transcription, same rule: the two
+    # backends solve one system but a nonconvex NLP has local optima, so an
+    # explicit non-default backend hashes; the default spelling is removed.
+    if out.get("nlp_backend") == simdiff_mod.DEFAULT_BACKEND:
+        del out["nlp_backend"]
     return out
 
 
@@ -397,13 +404,31 @@ def _fit(ctx: RunContext) -> None:
             "gradientless path names its Newton budget because the budget "
             f"changes the trajectory. Use one of {sorted(_int.NEWTON_BUDGETS)} "
             f"(default {_int.DEFAULT_SOLVER}).")
-    if solver not in _int.NEWTON_BUDGETS:
-        raise ToolError(
-            f"unknown gradientless solver {solver!r}; expected one of "
-            f"{sorted(_int.NEWTON_BUDGETS)}")
-    ctx.log(f"solver {solver} "
-            f"(Newton budget {_int.NEWTON_BUDGETS[solver]}, admissibility "
-            f"{_int.NEWTON_ADMISSIBLE:g})")
+    # The simultaneous transcription's knobs are hashed whenever passed
+    # (`_fit_hashed`), so the path that runs must READ them and the path that
+    # cannot must refuse them (fragile 47): a hashed parameter the computation
+    # ignores is one computation under several ids.
+    simultaneous_options = _simultaneous_options(ctx)
+    if solver == simultaneous_mod.SOLVER_NAME:
+        ctx.log(f"solver {solver} on the differential reactor: the coverage ODEs "
+                "transcribed whole (radau collocation) and solved with the constants "
+                f"as one NLP; backend {simultaneous_options.get('nlp_backend', simdiff_mod.DEFAULT_BACKEND)}"
+                + (f", element_s={simultaneous_options['element_s']}" if 'element_s' in simultaneous_options else "")
+                + (f", ncp={simultaneous_options['ncp']}" if 'ncp' in simultaneous_options else "")
+                + (f", window_s={simultaneous_options['window_s']}" if 'window_s' in simultaneous_options else ""))
+    else:
+        if solver not in _int.NEWTON_BUDGETS:
+            raise ToolError(
+                f"unknown gradientless solver {solver!r}; expected one of "
+                f"{sorted(_int.NEWTON_BUDGETS) + [simultaneous_mod.SOLVER_NAME]}")
+        if simultaneous_options:
+            raise ToolError(
+                f"{sorted(simultaneous_options)} are parameters of the "
+                f"{simultaneous_mod.SOLVER_NAME} solver and the marching solver {solver!r} "
+                "would ignore them; a hashed parameter must be read, so they are refused")
+        ctx.log(f"solver {solver} "
+                f"(Newton budget {_int.NEWTON_BUDGETS[solver]}, admissibility "
+                f"{_int.NEWTON_ADMISSIBLE:g})")
 
     seeds = None
     if anchor_report is not None:
@@ -417,6 +442,7 @@ def _fit(ctx: RunContext) -> None:
         censoring=censoring,
         seeds=seeds,
         solver=solver,
+        simultaneous_options=simultaneous_options or None,
     )
     for r in results:
         ctx.log(f"{r.label}: R2={r.r_squared:.4f}, "
@@ -424,6 +450,23 @@ def _fit(ctx: RunContext) -> None:
 
     _write_ensemble(ctx, mech, results, log10_scale)
     _write_model(ctx, mech, results, log10_scale, dataset_documents)
+
+
+def _simultaneous_options(ctx) -> dict:
+    """The simultaneous transcription's hashed knobs, as passed, typed."""
+    out = {}
+    if "element_s" in ctx.parameters:
+        out["element_s"] = float(ctx.parameters["element_s"])
+    if "ncp" in ctx.parameters:
+        out["ncp"] = int(ctx.parameters["ncp"])
+    if "window_s" in ctx.parameters:
+        out["window_s"] = float(ctx.parameters["window_s"])
+    if "nlp_backend" in ctx.parameters:
+        backend = str(ctx.parameters["nlp_backend"])
+        if backend not in simdiff_mod.BACKENDS:
+            raise ToolError(f"nlp_backend must be one of {simdiff_mod.BACKENDS}, got {backend!r}")
+        out["nlp_backend"] = backend
+    return out
 
 
 def _embedded_seeds(ctx, mech, runs, anchor_report):
@@ -752,6 +795,19 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     actual deliverable (M9), which is why this path mints artifacts like any
     other fit rather than living in a notebook.
     """
+    # This path integrates with the default marching solver and implements no
+    # other. Until 2026-09-29 it never read `solver`, so a joint spec fitted
+    # with `solver=collocation-simultaneous` would have minted a shooting fit
+    # under a simultaneous id -- the hole fragile 47 names.
+    joint_solver = ctx.parameters.get("solver")
+    if joint_solver not in (None, _int.DEFAULT_SOLVER):
+        raise ToolError(
+            f"the joint (arrhenius-detailed-balance) path integrates with "
+            f"{_int.DEFAULT_SOLVER!r} and implements no other solver; refusing to mint "
+            f"under solver={joint_solver!r}, which it did not run")
+    if _simultaneous_options(ctx):
+        raise ToolError("element_s / ncp / window_s / nlp_backend are parameters of the "
+                        "collocation-simultaneous solver, which the joint path does not run")
     model = build_from_spec(mech, runs)
     multistart = int(ctx.parameters.get("multistart", 8))
     max_nfev = int(ctx.parameters.get("max_nfev", 600))

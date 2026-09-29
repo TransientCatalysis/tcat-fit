@@ -19,7 +19,10 @@ dependencies = [
 
 [project.optional-dependencies]
 fit = ["numpy", "scipy", "jax>=0.4", "discopt>=0.8"]
-simultaneous = ["pounce-solver>=0.10"]
+# The simultaneous (collocation) solver's two NLP backends: pounce behind discopt's
+# DAEBuilder, and Pyomo writing an .nl file for an Ipopt BINARY that is not a Python
+# dependency (name it with TCAT_IPOPT or put `ipopt` on PATH; IP-DILIGENCE.md).
+simultaneous = ["pounce-solver>=0.10", "pyomo>=6.7"]
 dev = ["pytest>=7"]
 
 [project.scripts]
