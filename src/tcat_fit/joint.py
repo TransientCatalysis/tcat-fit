@@ -208,6 +208,15 @@ def warm_start_from_parent(model, parent_model, theta_parent, *, lineage=None) -
     rule as `tcat_reduce.network.Rewrite.warm_start`, in the other parameter space).
     """
     mech = model.mech
+    if getattr(model, "inner", None) is not None or getattr(parent_model, "inner", None) is not None:
+        # A child in energy-landscape coordinates (a quasi-steady species): both
+        # models share the parent's step STRUCTURE, so the parent's point is
+        # carried into structure coordinates and decomposed along the child's own
+        # coordinates plus the directions its limits removed -- exact, the
+        # embedding point (thermo_model.JointThermoModel.from_structure).
+        theta = model.from_structure(parent_model.to_structure(theta_parent))
+        margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
+        return np.clip(theta, model.lower + margin, model.upper - margin)
     lineage = dict(lineage if lineage is not None else
                    (mech.document.get("extensions") or {}).get("parameter_lineage") or {})
     parent_value = dict(zip(parent_model.names, np.asarray(theta_parent, dtype=float)))
