@@ -617,7 +617,7 @@ def test_the_joint_path_refuses_a_solver_it_does_not_run():
     from tcat_fit.cli import ToolError, _fit_joint
 
     ctx = SimpleNamespace(parameters={"solver": "collocation-simultaneous"}, log=lambda s: None)
-    with pytest.raises(ToolError, match="did not run"):
+    with pytest.raises(ToolError, match="does not run"):
         _fit_joint(ctx, None, None, None, None)
     ctx = SimpleNamespace(parameters={"element_s": 0.3}, log=lambda s: None)
     with pytest.raises(ToolError, match="collocation-simultaneous"):

@@ -427,7 +427,7 @@ def rank_joint(model, result):
 
     from . import estimability as _es
 
-    integrate, production = _int.compile_integrator(model.mech)
+    integrate, production = model.integrator()
     clean = _int.clean_surface(model.mech)
     ys = [jnp.asarray(r.y) for r in model.runs]
     obs = [jnp.asarray(r.observed) for r in model.runs]
@@ -468,7 +468,7 @@ def measure_tau(model, result) -> tuple[float, list[float]]:
     Runs whose re-integration is non-finite are excluded rather than allowed
     to poison the median with a NaN.
     """
-    _integrate, production = _int.compile_integrator(model.mech)
+    _integrate, production = model.integrator()
     clean = _int.clean_surface(model.mech)
     _, _, _, _, iscale = model.slices()
     taus = []
@@ -586,7 +586,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     import jax.numpy as jnp
     from scipy import optimize
 
-    integrate, production = _int.compile_integrator(model.mech)
+    integrate, production = model.integrator()
     clean = _int.clean_surface(model.mech)
     ys = [jnp.asarray(r.y) for r in model.runs]
     obs = [jnp.asarray(r.observed) for r in model.runs]

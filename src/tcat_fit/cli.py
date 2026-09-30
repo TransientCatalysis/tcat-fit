@@ -354,6 +354,26 @@ def _fit(ctx: RunContext) -> None:
                     f"{runs[-1].temperature_K - 273.15:.0f} C, "
                     f"{len(runs[-1].observed)} grid points")
         _report_censoring(ctx, document, censoring)
+    # THE WINDOW. `pulses=N` fits the first N pulses of each run with the dead
+    # time before the first pulse discarded (data.window_pulses: a short
+    # simulated buffer, nothing scored before the first edge). Hashed like every
+    # parameter, and READ here or refused (fragile 47).
+    if ctx.parameters.get("pulses") is not None:
+        n_pulses = int(ctx.parameters["pulses"])
+        if reactor_block:
+            raise ToolError(
+                "pulses is implemented for the differential (gradientless) reactor; the axial "
+                "bed's inlet reconstruction and transcription window differently (window_s)")
+        if n_pulses < 1:
+            raise ToolError(f"pulses must be a positive integer, got {n_pulses}")
+        try:
+            runs = [data.window_pulses(r, mech.gas, n_pulses) for r in runs]
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        for r in runs:
+            ctx.log(f"windowed {r.label} to its first {n_pulses} pulses: integrated from "
+                    f"{r.grid_t[0]:.1f} s, scored {r.observed_t[0]:.1f}-{r.observed_t[-1]:.1f} s "
+                    f"({len(r.observed)} stamps)")
     if not runs:
         raise ToolError(
             "no concentration traces given. Input 0 is the model specification; "
@@ -417,18 +437,19 @@ def _fit(ctx: RunContext) -> None:
                 + (f", ncp={simultaneous_options['ncp']}" if 'ncp' in simultaneous_options else "")
                 + (f", window_s={simultaneous_options['window_s']}" if 'window_s' in simultaneous_options else ""))
     else:
-        if solver not in _int.NEWTON_BUDGETS:
+        if solver not in _int.MARCHING_SOLVERS:
             raise ToolError(
                 f"unknown gradientless solver {solver!r}; expected one of "
-                f"{sorted(_int.NEWTON_BUDGETS) + [simultaneous_mod.SOLVER_NAME]}")
+                f"{sorted(_int.MARCHING_SOLVERS) + [simultaneous_mod.SOLVER_NAME]}")
         if simultaneous_options:
             raise ToolError(
                 f"{sorted(simultaneous_options)} are parameters of the "
                 f"{simultaneous_mod.SOLVER_NAME} solver and the marching solver {solver!r} "
                 "would ignore them; a hashed parameter must be read, so they are refused")
         ctx.log(f"solver {solver} "
-                f"(Newton budget {_int.NEWTON_BUDGETS[solver]}, admissibility "
-                f"{_int.NEWTON_ADMISSIBLE:g})")
+                + (f"(Newton budget {_int._budget(solver)}, " if solver != _int.KVAERNO3_SOLVER
+                   else f"(error-controlled, rtol {_int.KVAERNO3_RTOL:g}, ")
+                + f"admissibility {_int.NEWTON_ADMISSIBLE:g})")
 
     seeds = None
     if anchor_report is not None:
@@ -807,15 +828,17 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     # with `solver=collocation-simultaneous` would have minted a shooting fit
     # under a simultaneous id -- the hole fragile 47 names.
     joint_solver = ctx.parameters.get("solver")
-    if joint_solver not in (None, _int.DEFAULT_SOLVER):
+    if joint_solver not in (None, *_int.MARCHING_SOLVERS):
         raise ToolError(
-            f"the joint (arrhenius-detailed-balance) path integrates with "
-            f"{_int.DEFAULT_SOLVER!r} and implements no other solver; refusing to mint "
-            f"under solver={joint_solver!r}, which it did not run")
+            f"the joint (arrhenius-detailed-balance) path marches with one of "
+            f"{list(_int.MARCHING_SOLVERS)} (default {_int.DEFAULT_SOLVER!r}); refusing to mint "
+            f"under solver={joint_solver!r}, which it does not run")
+    if joint_solver is not None:
+        ctx.log(f"joint path solver {joint_solver}")
     if _simultaneous_options(ctx):
         raise ToolError("element_s / ncp / window_s / nlp_backend are parameters of the "
                         "collocation-simultaneous solver, which the joint path does not run")
-    model = build_from_spec(mech, runs)
+    model = build_from_spec(mech, runs, solver=joint_solver)
     multistart = int(ctx.parameters.get("multistart", 8))
     max_nfev = int(ctx.parameters.get("max_nfev", 600))
 
@@ -827,7 +850,7 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
                           if (ctx.input_path(i) / "report.json").exists()
                           and not (ctx.input_path(i) / "dataset.json").exists())
         parent_mech = mech_mod.from_document(_parent_spec_document(ctx, parent_dir))
-        parent_model = build_from_spec(parent_mech, runs)
+        parent_model = build_from_spec(parent_mech, runs, solver=joint_solver)
         if list(parent_model.names) != list(anchor_report["parameters"]):
             raise ToolError(
                 "the joint anchor's parameters do not match the model this tool builds for its "
