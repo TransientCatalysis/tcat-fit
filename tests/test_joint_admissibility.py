@@ -99,7 +99,9 @@ def test_the_reverse_barrier_rows_are_the_forward_barrier_minus_the_reaction_ent
 
     doc = _json.loads(SPEC.read_text("utf-8"))
     base = _model()
-    assert base.constraint_A is None                      # absent flag: no rows
+    unflagged = dict(doc, thermodynamics={k: v for k, v in doc["thermodynamics"].items()
+                                          if k != "reverse_barriers"})
+    assert build_from_spec(mech_mod.from_document(unflagged), list(base.runs)).constraint_A is None
     doc["thermodynamics"]["reverse_barriers"] = "non-negative"
     model = build_from_spec(mech_mod.from_document(doc), list(base.runs))
     assert len(model.constraint_names) == 5
