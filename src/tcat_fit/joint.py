@@ -215,8 +215,7 @@ def warm_start_from_parent(model, parent_model, theta_parent, *, lineage=None) -
         # coordinates plus the directions its limits removed -- exact, the
         # embedding point (thermo_model.JointThermoModel.from_structure).
         theta = model.from_structure(parent_model.to_structure(theta_parent))
-        margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
-        return np.clip(theta, model.lower + margin, model.upper - margin)
+        return _clip_embedding(model, theta)
     lineage = dict(lineage if lineage is not None else
                    (mech.document.get("extensions") or {}).get("parameter_lineage") or {})
     parent_value = dict(zip(parent_model.names, np.asarray(theta_parent, dtype=float)))
@@ -258,8 +257,21 @@ def warm_start_from_parent(model, parent_model, theta_parent, *, lineage=None) -
             theta[iqh.start + q_index] = -b * rt / 1000.0
             theta[iqs.start + q_index] = a * rt
             matched.append(q)
-    margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
-    return np.clip(theta, model.lower + margin, model.upper - margin)
+    return _clip_embedding(model, theta)
+
+
+def _clip_embedding(model, theta):
+    """Clip an EMBEDDING point to the box, and no further.
+
+    The other warm starts pull a start 2% of the range inside every bound, which
+    suits a start assembled from per-temperature estimates. An embedding point
+    must not move: the child at it IS the parent in the limit, and moving a
+    parameter sitting on its bound (the joint parent's scale at -1.5, CO2*'s
+    pair at +50 / -250) is a different model. Measured 2026-09-29: the inward
+    margin put the joint vanish(CO2*) child 1.25% above its parent where the
+    limit is flat to 1e-13, and the gate rejected it. scipy only needs a
+    FEASIBLE start (on the bound is feasible; TRF steps inside by 1e-10)."""
+    return np.clip(np.asarray(theta, dtype=float), model.lower, model.upper)
 
 
 def natural_scales(model, temperature_K: float) -> np.ndarray:
