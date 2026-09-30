@@ -75,7 +75,12 @@ def _gas(n=N):
 
 def _synthetic_run(mech, log10_k=TRUE, log10_scale=LOG10_SCALE, noise=0.02, seed=1):
     y = _gas()
-    _integ, production = it.compile_integrator(mech)
+    # Backward Euler, named: every tolerance in this file was measured against data
+    # from it (and the transcription's fills march with it). Under SDIRK2 data -- the
+    # fitting default since 2026-09-29 -- the held-parameter fit from TRUE + 0.2 ran
+    # Ipopt to its iteration cap at violation 0.34: the square wave's fronts again
+    # (LESSONS 54), not the transcription.
+    _integ, production = it.compile_integrator(mech, it.BACKWARD_EULER_SOLVER)
     prod = np.asarray(production(jnp.asarray(10.0 ** log10_k), jnp.asarray(y), DT,
                                  jnp.zeros(len(mech.adsorbates)), "CO2"))
     obs = 10.0 ** log10_scale * prod

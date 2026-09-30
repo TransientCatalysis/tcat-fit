@@ -354,26 +354,25 @@ def _fit(ctx: RunContext) -> None:
                     f"{runs[-1].temperature_K - 273.15:.0f} C, "
                     f"{len(runs[-1].observed)} grid points")
         _report_censoring(ctx, document, censoring)
-    # THE WINDOW. `pulses=N` fits the first N pulses of each run with the dead
-    # time before the first pulse discarded (data.window_pulses: a short
-    # simulated buffer, nothing scored before the first edge). Hashed like every
-    # parameter, and READ here or refused (fragile 47).
-    if ctx.parameters.get("pulses") is not None:
-        n_pulses = int(ctx.parameters["pulses"])
+    # THE WINDOW. `start_time` / `end_time` (s, the record's clock) score only the
+    # stamps between them; the integrator starts data.PULSE_BUFFER_S earlier from
+    # a clean surface (data.window). Hashed like every parameter, and READ here or
+    # refused (fragile 47).
+    start_time, end_time = ctx.parameters.get("start_time"), ctx.parameters.get("end_time")
+    if start_time is not None or end_time is not None:
         if reactor_block:
             raise ToolError(
-                "pulses is implemented for the differential (gradientless) reactor; the axial "
-                "bed's inlet reconstruction and transcription window differently (window_s)")
-        if n_pulses < 1:
-            raise ToolError(f"pulses must be a positive integer, got {n_pulses}")
+                "start_time/end_time are implemented for the differential (gradientless) "
+                "reactor; the axial bed's inlet reconstruction and transcription window "
+                "differently (window_s)")
         try:
-            runs = [data.window_pulses(r, mech.gas, n_pulses) for r in runs]
+            runs = [data.window(r, None if start_time is None else float(start_time),
+                                None if end_time is None else float(end_time)) for r in runs]
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         for r in runs:
-            ctx.log(f"windowed {r.label} to its first {n_pulses} pulses: integrated from "
-                    f"{r.grid_t[0]:.1f} s, scored {r.observed_t[0]:.1f}-{r.observed_t[-1]:.1f} s "
-                    f"({len(r.observed)} stamps)")
+            ctx.log(f"windowed {r.label}: integrated from {r.grid_t[0]:.1f} s, scored "
+                    f"{r.observed_t[0]:.1f}-{r.observed_t[-1]:.1f} s ({len(r.observed)} stamps)")
     if not runs:
         raise ToolError(
             "no concentration traces given. Input 0 is the model specification; "
@@ -422,7 +421,7 @@ def _fit(ctx: RunContext) -> None:
         raise ToolError(
             "solver 'backward-euler-damped' is the AXIAL name; the "
             "gradientless path names its Newton budget because the budget "
-            f"changes the trajectory. Use one of {sorted(_int.NEWTON_BUDGETS)} "
+            f"changes the trajectory. Use one of {list(_int.MARCHING_SOLVERS)} "
             f"(default {_int.DEFAULT_SOLVER}).")
     # The simultaneous transcription's knobs are hashed whenever passed
     # (`_fit_hashed`), so the path that runs must READ them and the path that

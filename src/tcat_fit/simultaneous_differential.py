@@ -713,7 +713,7 @@ def march(mech, run, log10_free, *, solver=None, fine_startup_s: float | None = 
     """The backward-Euler trajectory at `log10_free`, plus the fine startup."""
     import jax.numpy as jnp
 
-    solver = solver or _int.DEFAULT_SOLVER
+    solver = solver or _int.BACKWARD_EULER_SOLVER
     integrate, production = _int.compile_integrator(mech, solver)
     k = jnp.asarray(_extend_log10(mech, run.temperature_K, log10_free))
     y = jnp.asarray(run.y)
@@ -1020,14 +1020,16 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
     (`element_s`, `ncp`, `window_s`, `nlp_backend`), returning a `fit.FitResult`
     of the same shape, so `fit_campaign`, the tool's writers and `tcat-reduce`'s
     scoring consume it unchanged. `solver` names the MARCHING integrator used
-    for warm starts and the re-verification (`integrate.DEFAULT_SOLVER` when
+    for warm starts and the re-verification (`integrate.BACKWARD_EULER_SOLVER` when
     None); the fit's own solver is `SOLVER_NAME`. `max_nfev` caps the NLP at
     ten iterations per residual evaluation of the shooting budget.
     """
     check_supported(mech, censoring)
     if nlp_backend not in BACKENDS:
         raise ValueError(f"unknown nlp_backend {nlp_backend!r}; expected one of {BACKENDS}")
-    solver = solver or _int.DEFAULT_SOLVER
+    # backward Euler, whatever the fitting default: the fills are measured for its
+    # trajectory (fragile 21) and the warm-start march is not what is fitted
+    solver = solver or _int.BACKWARD_EULER_SOLVER
     if solver not in _int.NEWTON_BUDGETS:
         raise ValueError(f"unknown marching solver {solver!r} for the warm start; expected "
                          f"one of {sorted(_int.NEWTON_BUDGETS)}")
