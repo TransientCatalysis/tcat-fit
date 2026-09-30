@@ -62,11 +62,13 @@ def _fit_arguments(p: argparse.ArgumentParser) -> None:
     # their parameters, truthfully.
     p.add_argument("--solver", default=None,
                    help="transient integrator (identity includes the derivative "
-                        "rule). Axial specs also accept kvaerno5-diffrax: the same "
-                        "equations under an error-controlled ESDIRK method whose "
-                        "tolerance is --rtol (needs diffrax); and "
-                        "collocation-simultaneous: the whole trajectory and the "
-                        "constants solved together as one NLP, conservative bed only")
+                        "rule). Gradientless specs: sdirk2-damped-20x40 (default), "
+                        "backward-euler-damped-20x20, backward-euler-damped-6x6, "
+                        "kvaerno3-diffrax-rtol1e-3, or collocation-simultaneous (the "
+                        "coverage ODEs transcribed whole). Axial specs: "
+                        "backward-euler-damped (default), kvaerno5-diffrax (an "
+                        "error-controlled ESDIRK whose tolerance is --rtol), and "
+                        "collocation-simultaneous (conservative bed only)")
     p.add_argument("--rtol", type=float, default=1e-8,
                    help="relative tolerance of an error-controlled solver "
                         "(kvaerno5-diffrax); otherwise used only when "
@@ -758,10 +760,6 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         "gas_parents": model.gas_parents,
         "gas_data_source": mech.document["thermodynamics"]["gas_data_source"],
         "parameters": list(result.names),
-        # A quasi-steady species' gauge: held at the spec's values, not
-        # estimated, and not a parameter any count may include (READ from the
-        # model, fragile 48).
-        "held": {k: float(v) for k, v in (getattr(model, "held", {}) or {}).items()},
         "theta": [float(v) for v in result.theta],
         "stderr": [float(v) for v in stderr],
         "stderr_tau_inflated": [float(v) for v in stderr_tau],
@@ -827,10 +825,10 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     actual deliverable (M9), which is why this path mints artifacts like any
     other fit rather than living in a notebook.
     """
-    # This path integrates with the default marching solver and implements no
-    # other. Until 2026-09-29 it never read `solver`, so a joint spec fitted
-    # with `solver=collocation-simultaneous` would have minted a shooting fit
-    # under a simultaneous id -- the hole fragile 47 names.
+    # This path runs the marching solvers only. Until 2026-09-29 it never read
+    # `solver`, so a joint spec fitted with `solver=collocation-simultaneous`
+    # would have minted a shooting fit under a simultaneous id -- the hole
+    # fragile 47 names.
     joint_solver = ctx.parameters.get("solver")
     if joint_solver not in (None, *_int.MARCHING_SOLVERS):
         raise ToolError(
@@ -941,10 +939,6 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         "gas_parents": model.gas_parents,
         "gas_data_source": mech.document["thermodynamics"]["gas_data_source"],
         "parameters": list(result.names),
-        # A quasi-steady species' gauge: held at the spec's values, not
-        # estimated, and not a parameter any count may include (READ from the
-        # model, fragile 48).
-        "held": {k: float(v) for k, v in (getattr(model, "held", {}) or {}).items()},
         "theta": [float(v) for v in result.theta],
         "stderr": [float(v) for v in stderr],
         "stderr_tau_inflated": [float(v) for v in stderr_tau],
