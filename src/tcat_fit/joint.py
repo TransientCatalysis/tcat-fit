@@ -95,7 +95,7 @@ def warm_start_for(model, fitted_log10k: dict, temperature_K: float, **kwargs):
     if model.parameterisation == "tst-detailed-balance":
         return warm_start_tst(model, fitted_log10k, temperature_K,
                               **{k: v for k, v in kwargs.items()
-                                 if k in ("barrier_fraction", "log10_scale")})
+                                 if k in ("barrier_fraction", "log10_scale", "unseen")})
     return warm_start(model, fitted_log10k, temperature_K, **kwargs)
 
 
@@ -311,9 +311,15 @@ def natural_scales(model, temperature_K: float) -> np.ndarray:
     return scales
 
 
+#: How far below its transition-state anchor an UNSEEN constant is seeded when
+#: the anchor fit left it above the anchor (decades). Its value is flat in the
+#: fit either way; half a decade keeps the seed interior to dS# <= 0.
+UNSEEN_ANCHOR_MARGIN = 0.5
+
+
 def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
                    barrier_fraction: float = 0.5,
-                   log10_scale: float = -3.5) -> np.ndarray:
+                   log10_scale: float = -3.5, unseen=()) -> np.ndarray:
     """`warm_start` for the TST parameterisation, matching the same anchor.
 
     The adsorbate ladder is reused verbatim from `warm_start` (via an Arrhenius
@@ -366,6 +372,17 @@ def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
     theta[is_] = borrowed[is_]
     theta[iscale] = log10_scale
 
+    # A constant the anchor fit could NOT see (its column refused by the guard)
+    # carries no information about its value, so where it sits above its anchor
+    # it is seeded just below it rather than refused. Measured 2026-09-30: the
+    # 186 C per-temperature fit left k5 (CO2 desorption) on its box ceiling at
+    # 10^13.0, 0.02 decades above kT/h. A constant the data DID see above its
+    # anchor is still refused below -- that is the finding this function exists
+    # to surface.
+    fitted_log10k = dict(fitted_log10k)
+    for s_pos, n in enumerate(forwards):
+        if n in unseen and n in fitted_log10k and float(fitted_log10k[n]) > anchors[s_pos] - UNSEEN_ANCHOR_MARGIN:
+            fitted_log10k[n] = float(anchors[s_pos] - UNSEEN_ANCHOR_MARGIN)
     head_room = np.array([(anchors[s] - float(fitted_log10k[n])) * rt_ln10 / 1000.0
                           for s, n in enumerate(forwards)])
     over = {n: float(head_room[s]) for s, n in enumerate(forwards)
@@ -642,8 +659,16 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         starts.append(np.clip(starts[0] + rng.normal(0, 1, n_free)
                               * scale_jitter, lower, upper))
 
-    best, costs = None, []
-    for start in starts:
+    # The minimum over ADMISSIBLE starts only (fragile 47), as `fit.fit_run` has
+    # taken it since 2026-09-04. This fitter took the minimum over every start
+    # until 2026-09-30: a joint O* child walked to a trajectory with a worst
+    # residual of 1.3e3 whose RSS sat 12% BELOW its converged parent's, and was
+    # returned as converged -- an unconverged trajectory can fit the data better
+    # than any solution of the equations.
+    certify = lambda free: certificate(pack(jnp.asarray(free)))
+    admissible = lambda c: np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE
+    best, costs, refused = None, [], []
+    for i, start in enumerate(starts):
         try:
             sol = optimize.least_squares(residual_np, start, jac=jac_np,
                                          bounds=(lower, upper),
@@ -652,9 +677,21 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
             costs.append(float("nan"))
             continue
         costs.append(float(sol.cost))
-        if np.isfinite(sol.cost) and (best is None or sol.cost < best.cost):
+        if not np.isfinite(sol.cost):
+            continue
+        cert = certify(sol.x)
+        if not admissible(cert):
+            refused.append((cert, i))
+            continue
+        if best is None or sol.cost < best.cost:
             best = sol
     if best is None:
+        if refused:
+            raise RuntimeError(
+                f"all {len(starts)} joint-fit starts reached INADMISSIBLE trajectories (worst "
+                f"Newton residual at best {min(c for c, _i in refused):.3g} against "
+                f"{_int.NEWTON_ADMISSIBLE:g}): they are not solutions of the model, and their "
+                "cost is not evidence about the parameters")
         raise RuntimeError(f"all {len(starts)} joint-fit starts failed")
 
     if not guards:
@@ -700,6 +737,9 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
                                         max(max_nfev // 2, 50),
                                         log=declines.append)
         if polish is None or polish.cost > best.cost:
+            break
+        if not admissible(certify(polish.x)):
+            declines.append("restart reached an inadmissible trajectory; kept the admissible winner")
             break
         gain = (best.cost - polish.cost) / max(best.cost, 1e-300)
         best = polish

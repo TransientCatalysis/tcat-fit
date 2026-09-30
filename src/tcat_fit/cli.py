@@ -38,7 +38,8 @@ from tcat_kinetics._cli import _short_name  # noqa: F401
 #: the identity is the source digest; this says where that source lives).
 SPOKE = "tcat-fit"
 from tcat_kinetics.thermo_model import build_from_spec, spec_thermodynamics
-from .joint import default_start, fit_joint, measure_tau, warm_start_for, warm_start_from_parent
+from .joint import (UNSEEN_ANCHOR_MARGIN, default_start, fit_joint, measure_tau, warm_start_for,
+                    warm_start_from_parent)
 
 
 MODEL_FAMILY = "microkinetic"
@@ -705,9 +706,13 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         anchor_runs = sorted(anchor_report["runs"],
                              key=lambda r: r["temperature_K"])
         mid = anchor_runs[len(anchor_runs) // 2]
+        unseen = tuple((mid.get("geometry") or {}).get("refused_by_guard", []))
         x0 = warm_start_for(
             model, dict(zip(mid["constants"], mid["log10_k"])),
-            mid["temperature_K"], log10_scale=mid["log10_scale"])
+            mid["temperature_K"], log10_scale=mid["log10_scale"], unseen=unseen)
+        if unseen:
+            ctx.log(f"anchor constants the anchor fit could not see (refused by its guard), "
+                    f"seeded at most {UNSEEN_ANCHOR_MARGIN} decades below a TST anchor: {list(unseen)}")
         ctx.log(f"warm start anchored in {mid.get('label', '?')}")
     else:
         x0 = default_start(model)
@@ -866,9 +871,13 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         anchor_runs = sorted(anchor_report["runs"],
                              key=lambda r: r["temperature_K"])
         mid = anchor_runs[len(anchor_runs) // 2]
+        unseen = tuple((mid.get("geometry") or {}).get("refused_by_guard", []))
         x0 = warm_start_for(
             model, dict(zip(mid["constants"], mid["log10_k"])),
-            mid["temperature_K"], log10_scale=mid["log10_scale"])
+            mid["temperature_K"], log10_scale=mid["log10_scale"], unseen=unseen)
+        if unseen:
+            ctx.log(f"anchor constants the anchor fit could not see (refused by its guard), "
+                    f"seeded at most {UNSEEN_ANCHOR_MARGIN} decades below a TST anchor: {list(unseen)}")
     else:
         x0 = default_start(model)
     x0_physical = x0.copy()
@@ -890,11 +899,20 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
                 "start must be 'best', 'anchored' or 'physical-scale', "
                 f"got {start_choice!r}")
 
-    attempts = [fit_joint(
-                    model, start, n_multistart=max(1, multistart // 2),
-                    max_nfev=max_nfev,
-                    seed_label=f"{mech.spec_id}:{label}")
-                for label, start in families]
+    # A family whose every start reaches a non-solution is REFUSED by the fitter
+    # (fragile 47); it is logged and the other family decides. Both refused is
+    # a refusal of the fit.
+    attempts, kept_families = [], []
+    for label, start in families:
+        try:
+            attempts.append(fit_joint(model, start, n_multistart=max(1, multistart // 2),
+                                      max_nfev=max_nfev, seed_label=f"{mech.spec_id}:{label}"))
+            kept_families.append((label, start))
+        except RuntimeError as exc:
+            ctx.log(f"start {label}: refused -- {exc}")
+    if not attempts:
+        raise ToolError("every start family of the joint fit was refused; see the log")
+    families = tuple(kept_families)
     # Select by index, never by list.index(result): the result dataclass holds
     # numpy arrays, so its __eq__ is ambiguous and only an identity hit would
     # survive -- which is exactly why this worked whenever the first family won

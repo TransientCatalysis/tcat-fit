@@ -41,8 +41,17 @@ def _gas(n=N):
     return np.column_stack([co, np.full(n, 0.19), np.full(n, 0.001)])
 
 
-def _run(mech, temperature_K=460.0, seed=1, log10_k=TRUE, label="synthetic"):
-    y = _gas()
+def _smooth_gas(n=N):
+    """Switches with a finite rise, as every measured feed has: the joint fixture's
+    trajectories must be solutions (the joint fitter refuses non-solutions since
+    2026-09-30), and on the instantaneous square wave the backward-Euler step at the
+    fronts certifies at 1.5e-6 from the joint default start."""
+    co = 0.01 + 0.004 * np.tanh(4.0 * np.sin(np.arange(n) * 0.05))
+    return np.column_stack([co, np.full(n, 0.19), np.full(n, 0.001)])
+
+
+def _run(mech, temperature_K=460.0, seed=1, log10_k=TRUE, label="synthetic", gas=None):
+    y = _gas() if gas is None else gas
     _integ, production = it.compile_integrator(mech)
     prod = np.asarray(production(jnp.asarray(10.0 ** log10_k), jnp.asarray(y), DT,
                                  jnp.zeros(len(mech.adsorbates)), "CO2"))
@@ -58,9 +67,24 @@ def _joint_model():
     from tcat_kinetics.thermo_model import build_from_spec
 
     mech = mech_mod.from_document(json.loads(THERMO.read_text("utf-8")))
-    runs = [_run(mech_mod.from_document(json.loads(IRREV.read_text("utf-8"))), T, seed=s, label=f"T{T:.0f}")
+    runs = [_run(mech_mod.from_document(json.loads(IRREV.read_text("utf-8"))), T, seed=s, label=f"T{T:.0f}",
+                 gas=_smooth_gas())
             for T, s in ((459.15, 1), (464.15, 2), (473.15, 3))]
-    return build_from_spec(mech, runs)
+    model = build_from_spec(mech, runs)
+    # The data come from the model that is fitted (fragile 53), at its own default
+    # start: every point an optimiser visits near it is then a solution, so these
+    # tests read what a joint fit RECORDS rather than where a cold start wanders
+    # (from the per-T mechanism's data the first steps reached a 1.3e-6
+    # certificate, which the fitter refuses since 2026-09-30).
+    x0 = joint.default_start(model)
+    integrate, production = model.integrator()
+    clean = it.clean_surface(model.mech)
+    for i, run in enumerate(model.runs):
+        k = 10.0 ** model.log10_constants(jnp.asarray(x0), run.temperature_K, model.gas_terms[i])
+        prod = np.asarray(production(k, jnp.asarray(run.y), run.dt, clean, "CO2"))
+        obs = 10.0 ** x0[-1] * prod
+        run.observed = obs + np.random.default_rng(i).normal(0, 0.02 * obs.max(), len(obs))
+    return model
 
 
 # ------------------------------------------------------------- the joint fit
