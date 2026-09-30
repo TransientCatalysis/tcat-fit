@@ -965,6 +965,8 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         "newton_residual_max": result.newton_residual_max,
         "optimality": result.optimality,
         "n_restarts": int(result.n_restarts),
+        "constraints": list(getattr(model, "constraint_names", ()) or ()),
+        "active_constraints": list(result.active_constraints),
         # Whether each variance may be quoted as an interval -- a separate claim
         # from the variance itself, carried so no reader has to infer it from
         # the magnitude. See derivcheck.beyond_linearization.

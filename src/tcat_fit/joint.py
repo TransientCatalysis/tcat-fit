@@ -560,6 +560,9 @@ class JointFitResult:
     #: Trial points the optimiser was refused because their trajectory was not a
     #: solution of the model (step rejection, fit_joint).
     rejected_steps: int = 0
+    #: Linear constraints (the model's `constraint_names`) holding with equality at
+    #: the optimum: the covariance is conditioned on them, as a parameter at its bound.
+    active_constraints: list = field(default_factory=list)
 
     def stderr(self, tau: float = 1.0) -> np.ndarray:
         """Marginal errors, inflated by the residual autocorrelation time.
@@ -577,6 +580,95 @@ class JointFitResult:
 #: less than the tolerance or declines.
 RESTART_ROUNDS = 3
 RESTART_STOP_RTOL = 1e-4
+
+
+#: A linear constraint whose slack at the optimum is below this (in its own units,
+#: kJ/mol for a reverse barrier) is ACTIVE: held with equality.
+CONSTRAINT_ACTIVE_TOL = 1e-3
+
+
+def _project_feasible(x0, lower, upper, A, b):
+    """The nearest point to x0 (in box-scaled distance) satisfying A x >= b inside the box."""
+    from scipy.optimize import minimize
+
+    w = np.maximum(np.asarray(upper) - np.asarray(lower), 1e-12)
+    if np.all(A @ x0 >= b - 1e-12):
+        return np.asarray(x0, dtype=float)
+    res = minimize(lambda x: float(np.sum(((x - x0) / w) ** 2)), np.clip(x0, lower, upper),
+                   jac=lambda x: 2.0 * (x - x0) / w ** 2, method="SLSQP",
+                   bounds=list(zip(lower, upper)),
+                   constraints=[{"type": "ineq", "fun": lambda x: A @ x - b, "jac": lambda x: A}],
+                   options={"ftol": 1e-14, "maxiter": 500})
+    x = np.clip(res.x, lower, upper)
+    if not np.all(A @ x >= b - 1e-8):
+        raise ValueError("no point inside the parameter box satisfies the model's linear constraints "
+                         f"(worst violation {float(np.min(A @ x - b)):.3g})")
+    return x
+
+
+def _constrained_least_squares(residual_np, jac_np, x0, lower, upper, A, b, max_nfev):
+    """Least squares under box bounds and linear inequalities A x >= b: scipy's
+    trust-constr on 0.5 |r|^2 in box-scaled coordinates, with the Gauss-Newton
+    Hessian (the constraints are linear, so they add no curvature). A trial point
+    whose residual is not finite -- a non-solution, under step rejection -- reads
+    as a very large cost, so its step is refused. Returns what `least_squares`
+    would: x, fun, jac, cost, optimality, success, message."""
+    from types import SimpleNamespace
+    from scipy.optimize import Bounds, LinearConstraint, minimize
+
+    lower, upper = np.asarray(lower, dtype=float), np.asarray(upper, dtype=float)
+    w = np.maximum(upper - lower, 1e-12)
+    to_x = lambda z: lower + w * z
+    cache = {}
+
+    def evaluate(z):
+        key = z.tobytes()
+        if key not in cache:
+            cache.clear()
+            r = residual_np(to_x(z))
+            cache[key] = r
+        return cache[key]
+
+    def fun(z):
+        r = evaluate(z)
+        return 0.5 * float(r @ r) if np.isfinite(r).all() else 1e30
+
+    def grad(z):
+        r = evaluate(z)
+        if not np.isfinite(r).all():
+            return np.zeros_like(z)
+        return (np.asarray(jac_np(to_x(z))).T @ r) * w
+
+    def hess(z):
+        Jz = np.asarray(jac_np(to_x(z))) * w
+        return Jz.T @ Jz
+
+    z0 = np.clip((np.asarray(x0, dtype=float) - lower) / w, 0.0, 1.0)
+    res = minimize(fun, z0, jac=grad, hess=hess, method="trust-constr",
+                   bounds=Bounds(np.zeros_like(z0), np.ones_like(z0)),
+                   constraints=[LinearConstraint(A * w, b - A @ lower, np.inf)],
+                   options={"maxiter": int(max_nfev), "gtol": 1e-10, "xtol": 1e-12, "verbose": 0})
+    x = np.clip(to_x(res.x), lower, upper)
+    r = residual_np(x)
+    return SimpleNamespace(x=x, fun=r, jac=np.asarray(jac_np(x)), cost=0.5 * float(r @ r),
+                           optimality=float(res.optimality), success=res.status in (1, 2),
+                           message=f"trust-constr: {res.message}", status=res.status)
+
+
+def _condition_on(cov, A):
+    """A Gaussian covariance conditioned on A theta being held fixed: the linear-
+    constraint form of a parameter at its bound. Only the finite block is touched,
+    and a constraint row that reaches a non-finite entry is left out."""
+    cov = np.array(cov, dtype=float)
+    finite = np.isfinite(np.diag(cov)) & np.isfinite(cov).all(axis=1)
+    rows = [a for a in A if np.all(a[~finite] == 0.0) and np.any(a[finite] != 0.0)]
+    if not rows:
+        return cov
+    Af = np.vstack(rows)[:, finite]
+    S = cov[np.ix_(finite, finite)]
+    K = S @ Af.T @ np.linalg.pinv(Af @ S @ Af.T)
+    cov[np.ix_(finite, finite)] = S - K @ Af @ S
+    return cov
 
 
 def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
@@ -687,6 +779,17 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     while len(starts) < n_multistart:
         starts.append(np.clip(starts[0] + rng.normal(0, 1, n_free)
                               * scale_jitter, lower, upper))
+    # LINEAR CONSTRAINTS (the model's reverse barriers, 2026-09-30): restricted to
+    # the free parameters, a held one moving to the right-hand side; every start is
+    # projected onto the feasible set, and the fit runs under trust-constr.
+    constraints = None
+    if getattr(model, "constraint_A", None) is not None and len(model.constraint_A):
+        A_full, b_full = np.asarray(model.constraint_A, dtype=float), np.asarray(model.constraint_b, dtype=float)
+        held_positions = [i for i in range(model.n_params) if i not in free_positions]
+        A_c = A_full[:, free_positions]
+        b_c = b_full - (A_full[:, held_positions] @ full0[held_positions] if held_positions else 0.0)
+        constraints = (A_c, b_c)
+        starts = [_project_feasible(s_, lower, upper, A_c, b_c) for s_ in starts]
 
     # The minimum over ADMISSIBLE starts only (fragile 47), as `fit.fit_run` has
     # taken it since 2026-09-04. This fitter took the minimum over every start
@@ -700,9 +803,13 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     for i, start in enumerate(starts):
         start_point[0] = np.asarray(start, dtype=float)
         try:
-            sol = optimize.least_squares(residual_np, start, jac=jac_np,
-                                         bounds=(lower, upper),
-                                         x_scale="jac", max_nfev=max_nfev)
+            if constraints is None:
+                sol = optimize.least_squares(residual_np, start, jac=jac_np,
+                                             bounds=(lower, upper),
+                                             x_scale="jac", max_nfev=max_nfev)
+            else:
+                sol = _constrained_least_squares(residual_np, jac_np, start, lower, upper,
+                                                 *constraints, max_nfev)
         except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
             costs.append(float("nan"))
             errors.append(f"start {i}: {type(exc).__name__}: {exc}")
@@ -762,7 +869,8 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     # can see whether the fit stopped or was stopped.
     declines = []
     n_restarts = 0
-    for _round in range(RESTART_ROUNDS):
+    for _round in range(RESTART_ROUNDS if constraints is None else 0):
+        # (an unconstrained polish would leave the constrained feasible set)
         polish = _fit.restart_at_winner(residual_np, best.x, jac_np,
                                         (lower, upper),
                                         max(max_nfev // 2, 50),
@@ -834,6 +942,13 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     # Scatter back to full length so a pinned fit reports the same SHAPE as an
     # unpinned one and a held parameter reads as zero uncertainty rather than
     # as missing -- which is what lets the two be compared row by row.
+    active_constraints = []
+    if constraints is not None:
+        slack = constraints[0] @ np.asarray(best.x) - constraints[1]
+        on = [i for i, v in enumerate(slack) if v < CONSTRAINT_ACTIVE_TOL]
+        active_constraints = [model.constraint_names[i] for i in on]
+        if on:
+            cov_free = _condition_on(cov_free, constraints[0][on])
     cov = np.zeros((model.n_params, model.n_params))
     cov[np.ix_(free_positions, free_positions)] = cov_free
     beyond = np.zeros(model.n_params, dtype=bool)
@@ -864,6 +979,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         newton_residual_max=certificate(jnp.asarray(theta_full)),
         optimality=float(best.optimality),
         n_restarts=n_restarts,
+        active_constraints=active_constraints,
     )
 
 
