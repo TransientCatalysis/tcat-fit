@@ -557,6 +557,9 @@ class JointFitResult:
     #: own floor; this is the number that says whether a fit did.
     optimality: float = None
     n_restarts: int = 0
+    #: Trial points the optimiser was refused because their trajectory was not a
+    #: solution of the model (step rejection, fit_joint).
+    rejected_steps: int = 0
 
     def stderr(self, tau: float = 1.0) -> np.ndarray:
         """Marginal errors, inflated by the residual autocorrelation time.
@@ -646,9 +649,35 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     full_residual = residual
     residual = lambda free: full_residual(pack(free))
 
-    residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
+    raw_residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
     jac = jax.jit(jax.jacfwd(residual))
     jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
+    # STEP REJECTION on non-solutions. A trust-region step does not know whether
+    # the model can be solved where it lands, and where it cannot the residual is
+    # not a residual of the model. Measured 2026-09-30: the joint saturated-surface
+    # child walked from a certificate of 3e-11 to one of 7e11, at a point where no
+    # integrator and no Newton budget finds a solution (SDIRK2 and backward Euler,
+    # 20x20 to 60x120) -- the optimiser's doing, not the chemistry's. A trial point
+    # whose trajectory fails the certificate returns a NON-FINITE residual, which
+    # scipy's trust-region method already treats as a failed step (it shrinks the
+    # radius and retries); a large finite stand-in was tried first and broke its
+    # scaling. The search stays where the model is solvable; admissible points
+    # are untouched.
+    # The START is never refused -- an embedding point may itself be a
+    # non-solution, and the optimiser must be allowed to leave it; the minimum
+    # is still taken over admissible ENDPOINTS only.
+    rejected_steps = [0]
+    start_point = [None]
+
+    def residual_np(v):
+        r = raw_residual_np(v)
+        if start_point[0] is not None and np.array_equal(np.asarray(v), start_point[0]):
+            return r
+        c = certificate(pack(jnp.asarray(v)))
+        if np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE:
+            return r
+        rejected_steps[0] += 1
+        return np.full_like(r, np.nan)
 
     lower, upper = model.lower[free_positions], model.upper[free_positions]
     n_free = len(free_positions)
@@ -667,14 +696,16 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     # than any solution of the equations.
     certify = lambda free: certificate(pack(jnp.asarray(free)))
     admissible = lambda c: np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE
-    best, costs, refused = None, [], []
+    best, costs, refused, errors = None, [], [], []
     for i, start in enumerate(starts):
+        start_point[0] = np.asarray(start, dtype=float)
         try:
             sol = optimize.least_squares(residual_np, start, jac=jac_np,
                                          bounds=(lower, upper),
                                          x_scale="jac", max_nfev=max_nfev)
-        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
             costs.append(float("nan"))
+            errors.append(f"start {i}: {type(exc).__name__}: {exc}")
             continue
         costs.append(float(sol.cost))
         if not np.isfinite(sol.cost):
@@ -692,7 +723,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
                 f"Newton residual at best {min(c for c, _i in refused):.3g} against "
                 f"{_int.NEWTON_ADMISSIBLE:g}): they are not solutions of the model, and their "
                 "cost is not evidence about the parameters")
-        raise RuntimeError(f"all {len(starts)} joint-fit starts failed")
+        raise RuntimeError(f"all {len(starts)} joint-fit starts failed:\n  " + "\n  ".join(errors))
 
     if not guards:
         resid = best.fun
@@ -712,7 +743,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
             converged=bool(best.success), message=str(best.message),
             newton_residual_max=certificate(jnp.asarray(theta_full)),
             optimality=float(best.optimality),
-            n_starts_tried=len(starts), start_costs=costs,
+            n_starts_tried=len(starts), start_costs=costs, rejected_steps=rejected_steps[0],
             jacobian_was_finite=bool(np.isfinite(np.asarray(best.jac)).all()),
             jacobian_source="skipped", derivative_audit={"verdict": "skipped"},
             beyond_linearization=[True] * model.n_params, direction_rises=[],
@@ -822,7 +853,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         per_run_r2=per_run_r2, rss=float(resid @ resid), n_points=n,
         converged=bool(best.success),
         message="; ".join([str(best.message)] + declines),
-        n_starts_tried=len(starts), start_costs=costs,
+        n_starts_tried=len(starts), start_costs=costs, rejected_steps=rejected_steps[0],
         jacobian_was_finite=jac_finite,
         jacobian_source=audit.jacobian_source,
         derivative_audit={**audit.as_dict(), "curvature": curvature},

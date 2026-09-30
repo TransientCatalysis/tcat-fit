@@ -47,3 +47,14 @@ def test_an_admissible_joint_fit_still_returns_its_certificate():
     model = _model()
     res = joint.fit_joint(model, joint.default_start(model), n_multistart=1, max_nfev=3, guards=False)
     assert res.newton_residual_max <= it.NEWTON_ADMISSIBLE
+
+
+def test_a_trial_point_that_is_not_a_solution_is_rejected_and_counted(monkeypatch):
+    """Step rejection: with the threshold below the start's own certificate every
+    trial point is refused, the fit cannot move, and the refusal is a raise --
+    never a returned non-solution."""
+    model = _model()
+    x0 = joint.default_start(model)
+    monkeypatch.setattr(it, "NEWTON_ADMISSIBLE", 1e-30)
+    with pytest.raises(RuntimeError, match="INADMISSIBLE|failed"):
+        joint.fit_joint(model, x0, n_multistart=1, max_nfev=5, guards=False)
