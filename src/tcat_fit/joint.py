@@ -586,6 +586,10 @@ RESTART_STOP_RTOL = 1e-4
 #: kJ/mol for a reverse barrier) is ACTIVE: held with equality.
 CONSTRAINT_ACTIVE_TOL = 1e-3
 
+#: A trust-region optimum within this of a linear constraint (kJ/mol) is polished
+#: under trust-constr, which then puts it ON the constraint when that is optimal.
+CONSTRAINT_POLISH_SLACK = 1.0
+
 
 def _project_feasible(x0, lower, upper, A, b):
     """The nearest point to x0 (in box-scaled distance) satisfying A x >= b inside the box."""
@@ -629,25 +633,33 @@ def _constrained_least_squares(residual_np, jac_np, x0, lower, upper, A, b, max_
             cache[key] = r
         return cache[key]
 
+    # The objective is normalised to 1 at the start and the interior-point barrier
+    # starts small. Measured 2026-09-30: with 0.5 |r|^2 ~ 5e-5 against trust-constr's
+    # default initial barrier of 0.1, the solver minimised the BARRIER, walked every
+    # parameter to the centre of its box, and reported R2 -1 as converged.
+    z0 = np.clip((np.asarray(x0, dtype=float) - lower) / w, 0.0, 1.0)
+    r0 = residual_np(to_x(z0))
+    norm = max(0.5 * float(r0 @ r0), 1e-300) if np.isfinite(r0).all() else 1.0
+
     def fun(z):
         r = evaluate(z)
-        return 0.5 * float(r @ r) if np.isfinite(r).all() else 1e30
+        return 0.5 * float(r @ r) / norm if np.isfinite(r).all() else 1e30
 
     def grad(z):
         r = evaluate(z)
         if not np.isfinite(r).all():
             return np.zeros_like(z)
-        return (np.asarray(jac_np(to_x(z))).T @ r) * w
+        return (np.asarray(jac_np(to_x(z))).T @ r) * w / norm
 
     def hess(z):
         Jz = np.asarray(jac_np(to_x(z))) * w
-        return Jz.T @ Jz
+        return Jz.T @ Jz / norm
 
-    z0 = np.clip((np.asarray(x0, dtype=float) - lower) / w, 0.0, 1.0)
     res = minimize(fun, z0, jac=grad, hess=hess, method="trust-constr",
                    bounds=Bounds(np.zeros_like(z0), np.ones_like(z0)),
                    constraints=[LinearConstraint(A * w, b - A @ lower, np.inf)],
-                   options={"maxiter": int(max_nfev), "gtol": 1e-10, "xtol": 1e-12, "verbose": 0})
+                   options={"maxiter": int(max_nfev), "gtol": 1e-10, "xtol": 1e-12, "verbose": 0,
+                            "initial_barrier_parameter": 1e-8, "initial_tr_radius": 0.05})
     x = np.clip(to_x(res.x), lower, upper)
     r = residual_np(x)
     return SimpleNamespace(x=x, fun=r, jac=np.asarray(jac_np(x)), cost=0.5 * float(r @ r),
@@ -761,10 +773,15 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     rejected_steps = [0]
     start_point = [None]
 
+    feasible = [None]                                  # set below when the model carries constraints
+
     def residual_np(v):
         r = raw_residual_np(v)
         if start_point[0] is not None and np.array_equal(np.asarray(v), start_point[0]):
             return r
+        if feasible[0] is not None and not feasible[0](np.asarray(v)):
+            rejected_steps[0] += 1                     # outside the linear constraints: a failed step
+            return np.full_like(r, np.nan)
         c = certificate(pack(jnp.asarray(v)))
         if np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE:
             return r
@@ -790,6 +807,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         b_c = b_full - (A_full[:, held_positions] @ full0[held_positions] if held_positions else 0.0)
         constraints = (A_c, b_c)
         starts = [_project_feasible(s_, lower, upper, A_c, b_c) for s_ in starts]
+        feasible[0] = lambda v: bool(np.all(A_c @ v >= b_c - 1e-9))
 
     # The minimum over ADMISSIBLE starts only (fragile 47), as `fit.fit_run` has
     # taken it since 2026-09-04. This fitter took the minimum over every start
@@ -803,13 +821,20 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     for i, start in enumerate(starts):
         start_point[0] = np.asarray(start, dtype=float)
         try:
-            if constraints is None:
-                sol = optimize.least_squares(residual_np, start, jac=jac_np,
-                                             bounds=(lower, upper),
-                                             x_scale="jac", max_nfev=max_nfev)
-            else:
-                sol = _constrained_least_squares(residual_np, jac_np, start, lower, upper,
-                                                 *constraints, max_nfev)
+            # The trust-region fit, with an infeasible trial point refused like a
+            # non-solution: interior optima are unchanged. Only when a constraint
+            # ends near its bound is the point polished under trust-constr --
+            # which from a FLAT start stops at once (R2 -1, measured 2026-09-30),
+            # so it is never the first solver.
+            sol = optimize.least_squares(residual_np, start, jac=jac_np,
+                                         bounds=(lower, upper),
+                                         x_scale="jac", max_nfev=max_nfev)
+            if constraints is not None and np.isfinite(sol.cost) and \
+                    np.min(constraints[0] @ sol.x - constraints[1]) < CONSTRAINT_POLISH_SLACK:
+                polished = _constrained_least_squares(residual_np, jac_np, sol.x, lower, upper,
+                                                      *constraints, max_nfev)
+                if np.isfinite(polished.cost) and polished.cost <= sol.cost:
+                    sol = polished
         except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
             costs.append(float("nan"))
             errors.append(f"start {i}: {type(exc).__name__}: {exc}")
