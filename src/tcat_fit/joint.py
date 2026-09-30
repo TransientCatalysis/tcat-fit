@@ -189,7 +189,7 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     return np.clip(theta, model.lower + margin, model.upper - margin)
 
 
-_PHYSICAL_STEP = re.compile(r"^(log10A|Ea|dSact|dHact)_(k\d+)$")
+_PHYSICAL_STEP = re.compile(r"^(log10A|Ea|dSact|dHact)_(k\d+'?)$")
 
 
 def warm_start_from_parent(model, parent_model, theta_parent, *, lineage=None) -> np.ndarray:
