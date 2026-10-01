@@ -23,7 +23,7 @@ fit = ["numpy", "scipy", "jax>=0.4", "discopt>=0.8"]
 # DAEBuilder, and Pyomo writing an .nl file for an Ipopt BINARY that is not a Python
 # dependency (name it with TCAT_IPOPT or put `ipopt` on PATH; IP-DILIGENCE.md).
 simultaneous = ["pounce-solver>=0.10", "pyomo>=6.7"]
-dev = ["pytest>=7"]
+dev = ["pytest>=9.1.1"]
 
 [project.scripts]
 # The canonical implementation of a declared tool claims the bare name; a competing
