@@ -114,3 +114,15 @@ def test_the_reverse_barrier_rows_are_the_forward_barrier_minus_the_reaction_ent
     assert model.constraint_A[i4] @ x - model.constraint_b[i4] == pytest.approx(
         by_hand - model.constraint_b[i4], abs=1e-9)
     assert -290.0 < model.constraint_b[i4] < -275.0
+
+
+def test_an_unidentified_anchor_constant_is_unmeasured_whether_or_not_the_guard_refused_it():
+    """The warm start caps an UNMEASURED constant at its TST anchor and refuses a measured
+    one above it. Which check flagged it must not matter: k5 at 191 C on the anchored B29
+    fits was unidentified but not refused, and the joint fit refused to start."""
+    from tcat_fit.cli import _unmeasured
+
+    run = {"constants": ["k1", "k4", "k5"], "identifiable": [True, False, False],
+           "geometry": {"refused_by_guard": ["k4"]}}
+    assert _unmeasured(run) == ("k4", "k5")
+    assert _unmeasured({"constants": ["k1"], "identifiable": [True], "geometry": {}}) == ()

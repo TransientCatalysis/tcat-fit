@@ -708,12 +708,12 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         anchor_runs = sorted(anchor_report["runs"],
                              key=lambda r: r["temperature_K"])
         mid = anchor_runs[len(anchor_runs) // 2]
-        unseen = tuple((mid.get("geometry") or {}).get("refused_by_guard", []))
+        unseen = _unmeasured(mid)
         x0 = warm_start_for(
             model, dict(zip(mid["constants"], mid["log10_k"])),
             mid["temperature_K"], log10_scale=mid["log10_scale"], unseen=unseen)
         if unseen:
-            ctx.log(f"anchor constants the anchor fit could not see (refused by its guard), "
+            ctx.log(f"anchor constants the anchor fit could not see (refused or unidentified), "
                     f"seeded at most {UNSEEN_ANCHOR_MARGIN} decades below a TST anchor: {list(unseen)}")
         ctx.log(f"warm start anchored in {mid.get('label', '?')}")
     else:
@@ -869,12 +869,12 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         anchor_runs = sorted(anchor_report["runs"],
                              key=lambda r: r["temperature_K"])
         mid = anchor_runs[len(anchor_runs) // 2]
-        unseen = tuple((mid.get("geometry") or {}).get("refused_by_guard", []))
+        unseen = _unmeasured(mid)
         x0 = warm_start_for(
             model, dict(zip(mid["constants"], mid["log10_k"])),
             mid["temperature_K"], log10_scale=mid["log10_scale"], unseen=unseen)
         if unseen:
-            ctx.log(f"anchor constants the anchor fit could not see (refused by its guard), "
+            ctx.log(f"anchor constants the anchor fit could not see (refused or unidentified), "
                     f"seeded at most {UNSEEN_ANCHOR_MARGIN} decades below a TST anchor: {list(unseen)}")
     else:
         x0 = default_start(model)
@@ -1010,6 +1010,21 @@ def _parent_spec_document(ctx, parent_dir) -> dict:
     from pathlib import Path
 
     return _read_spec(Path(ctx.store.get(spec_id)))
+
+
+def _unmeasured(run: dict) -> tuple:
+    """The anchor run's constants whose values are not evidence: refused by its guard
+    OR not identifiable.
+
+    Both kinds seed the joint fit just below their transition-state anchor where they
+    sit above it (`joint.warm_start_tst`). Reading only the guard's refusals made the
+    warm start depend on WHICH check flagged an unmeasured constant: on the anchored
+    B29 fits of 2026-09-30, k5 at 191 C was unidentified but not refused, drifted to
+    the TST ceiling, and the joint fit refused to start over 0.03 kJ/mol of head room.
+    A constant the anchor fit identified is still refused there -- that is the finding."""
+    refused = list((run.get("geometry") or {}).get("refused_by_guard", []))
+    unidentified = [n for n, ok in zip(run.get("constants", []), run.get("identifiable", [])) if not ok]
+    return tuple(dict.fromkeys(refused + unidentified))
 
 
 def _at_bounds(result, model, rel_tol: float = 1e-4) -> list:

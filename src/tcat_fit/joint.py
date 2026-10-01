@@ -372,8 +372,8 @@ def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
     theta[is_] = borrowed[is_]
     theta[iscale] = log10_scale
 
-    # A constant the anchor fit could NOT see (its column refused by the guard)
-    # carries no information about its value, so where it sits above its anchor
+    # A constant the anchor fit could NOT see (its column refused by the guard, or
+    # not identifiable -- `cli._unmeasured`) carries no information about its value, so where it sits above its anchor
     # it is seeded just below it rather than refused. Measured 2026-09-30: the
     # 186 C per-temperature fit left k5 (CO2 desorption) on its box ceiling at
     # 10^13.0, 0.02 decades above kT/h. A constant the data DID see above its
