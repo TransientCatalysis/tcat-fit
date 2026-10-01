@@ -43,12 +43,14 @@ September meeting agenda, deliberately cheap because mechanisms are data.
 
 from __future__ import annotations
 
+import re
 import zlib
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from tcat_kinetics import integrate as _int
+from tcat_kinetics import mechanism as _mech_mod
 from tcat_kinetics import thermo, waveform
 from tcat_kinetics.data import LOG10_SCALE_BOUNDS
 from tcat_kinetics.thermo_model import (  # noqa: F401 -- model-level constants, one definition
@@ -93,7 +95,7 @@ def warm_start_for(model, fitted_log10k: dict, temperature_K: float, **kwargs):
     if model.parameterisation == "tst-detailed-balance":
         return warm_start_tst(model, fitted_log10k, temperature_K,
                               **{k: v for k, v in kwargs.items()
-                                 if k in ("barrier_fraction", "log10_scale")})
+                                 if k in ("barrier_fraction", "log10_scale", "unseen")})
     return warm_start(model, fitted_log10k, temperature_K, **kwargs)
 
 
@@ -125,9 +127,13 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     theta[iscale] = log10_scale
     theta[ie] = ea_kJ
     log10A = theta[ia]
-    for s, step in enumerate(mech.steps):
+    kinetic = [mech.steps[i] for i in model.kinetic_positions] if model.kinetic_positions else mech.steps
+    for s, step in enumerate(kinetic):
         fwd = mech.constant_names[step["forward_index"]]
-        log10A[s] = fitted_log10k[fwd] + ea_kJ * 1000.0 / rt_ln10
+        if fwd in fitted_log10k:
+            log10A[s] = fitted_log10k[fwd] + ea_kJ * 1000.0 / rt_ln10
+        else:
+            log10A[s] = 6.0
 
     # Parent-frame adsorbate dG's from whichever equilibrium constants the
     # per-temperature fit actually determined, by least squares over the
@@ -137,13 +143,21 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     run_index = int(np.argmin([abs(r.temperature_K - temperature_K)
                                for r in model.runs]))
     for s, step in enumerate(mech.steps):
-        fwd = mech.constant_names[step["forward_index"]]
-        rev_idx = step["reverse_index"]
-        rev = (mech.constant_names[rev_idx]
-               if rev_idx is not None and rev_idx < mech.n_constants else None)
-        if fwd not in fitted_log10k or rev not in fitted_log10k:
-            continue
-        log10_K = fitted_log10k[fwd] - fitted_log10k[rev]
+        if step["equilibrium_index"] is not None:
+            # an equilibrated step's fitted K is its own ladder rung
+            K_name = mech.constant_names[step["equilibrium_index"]] \
+                if step["equilibrium_index"] < mech.n_constants else None
+            if K_name not in fitted_log10k:
+                continue
+            log10_K = fitted_log10k[K_name]
+        else:
+            fwd = mech.constant_names[step["forward_index"]]
+            rev_idx = step["reverse_index"]
+            rev = (mech.constant_names[rev_idx]
+                   if rev_idx is not None and rev_idx < mech.n_constants else None)
+            if fwd not in fitted_log10k or rev not in fitted_log10k:
+                continue
+            log10_K = fitted_log10k[fwd] - fitted_log10k[rev]
         rows.append(model.ads_stoich[s])
         rhs.append(-rt_ln10 * (log10_K + model.delta_nu[s] * LOG10_PR)
                    - model.gas_terms[run_index][s])
@@ -173,6 +187,91 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     # of five units silently shifted the fastest forward constants by decades.
     margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
     return np.clip(theta, model.lower + margin, model.upper - margin)
+
+
+_PHYSICAL_STEP = re.compile(r"^(log10A|Ea|dSact|dHact)_(k\d+'?)$")
+
+
+def warm_start_from_parent(model, parent_model, theta_parent, *, lineage=None) -> np.ndarray:
+    """A REDUCED joint model's start at its parent's joint optimum: the embedding point.
+
+    Every physical parameter the child shares with the parent is copied by name,
+    through `extensions.parameter_lineage` where the reduction renumbered a step
+    (`k5` of the child was `k6` of the parent). An equilibrated step needs nothing:
+    its K comes from the thermochemistry the two models share. A Briggs-Haldane
+    constant is a RATIO of parent rate constants, so its (dH_Q, dS_Q) come from
+    evaluating that ratio at every run temperature under the parent's optimum and
+    regressing log10 Q against 1/T -- exact for a pure Arrhenius ratio, and within
+    the gas tables' curvature otherwise. At this point the child reproduces the
+    parent's residual in the limit, which is what lets a refit measure what the
+    limit COSTS rather than where a cold multistart happened to land (the same
+    rule as `tcat_reduce.network.Rewrite.warm_start`, in the other parameter space).
+    """
+    mech = model.mech
+    if getattr(model, "inner", None) is not None or getattr(parent_model, "inner", None) is not None:
+        # A child in energy-landscape coordinates (a quasi-steady species): both
+        # models share the parent's step STRUCTURE, so the parent's point is
+        # carried into structure coordinates and decomposed along the child's own
+        # coordinates plus the directions its limits removed -- exact, the
+        # embedding point (thermo_model.JointThermoModel.from_structure).
+        theta = model.from_structure(parent_model.to_structure(theta_parent))
+        return _clip_embedding(model, theta)
+    lineage = dict(lineage if lineage is not None else
+                   (mech.document.get("extensions") or {}).get("parameter_lineage") or {})
+    parent_value = dict(zip(parent_model.names, np.asarray(theta_parent, dtype=float)))
+    theta = default_start(model)
+    matched = []
+    for j, name in enumerate(model.names):
+        m = _PHYSICAL_STEP.match(name)
+        if m and m.group(2) in lineage and lineage[m.group(2)].get("kind") == "same":
+            source = f"{m.group(1)}_{lineage[m.group(2)]['of'][0]}"
+        else:
+            source = name
+        if source in parent_value:
+            theta[j] = parent_value[source]
+            matched.append(name)
+
+    if model.q_names:
+        # The parent's full slot vector at each run temperature, by name.
+        p_names = tuple(parent_model.mech.constant_names) + tuple(parent_model.mech.derived_names)
+        rt = mech.gas_constant * LN10
+        iqh, iqs = model.q_slices()
+        for q_index, q in enumerate(model.q_names):
+            rule = lineage.get(q)
+            if not rule or rule.get("kind") != "ratio":
+                continue
+            of = rule["of"]
+            inv_t, log10_q = [], []
+            for r, run in enumerate(parent_model.runs):
+                k = np.asarray(parent_model.log10_constants(
+                    np.asarray(theta_parent), run.temperature_K, parent_model.gas_terms[r]))
+                by_name = dict(zip(p_names, k))
+                if not all(o in by_name for o in of):
+                    break
+                inv_t.append(1.0 / run.temperature_K)
+                log10_q.append(by_name[of[0]] - by_name[of[1]])
+            if len(inv_t) < 2:
+                continue
+            # log10 Q = a - b/T  ->  dS_Q = a R ln10, dH_Q = b R ln10 (J/mol -> kJ/mol)
+            b, a = np.polyfit(inv_t, log10_q, 1)
+            theta[iqh.start + q_index] = -b * rt / 1000.0
+            theta[iqs.start + q_index] = a * rt
+            matched.append(q)
+    return _clip_embedding(model, theta)
+
+
+def _clip_embedding(model, theta):
+    """Clip an EMBEDDING point to the box, and no further.
+
+    The other warm starts pull a start 2% of the range inside every bound, which
+    suits a start assembled from per-temperature estimates. An embedding point
+    must not move: the child at it IS the parent in the limit, and moving a
+    parameter sitting on its bound (the joint parent's scale at -1.5, CO2*'s
+    pair at +50 / -250) is a different model. Measured 2026-09-29: the inward
+    margin put the joint vanish(CO2*) child 1.25% above its parent where the
+    limit is flat to 1e-13, and the gate rejected it. scipy only needs a
+    FEASIBLE start (on the bound is feasible; TRF steps inside by 1e-10)."""
+    return np.clip(np.asarray(theta, dtype=float), model.lower, model.upper)
 
 
 def natural_scales(model, temperature_K: float) -> np.ndarray:
@@ -212,9 +311,15 @@ def natural_scales(model, temperature_K: float) -> np.ndarray:
     return scales
 
 
+#: How far below its transition-state anchor an UNSEEN constant is seeded when
+#: the anchor fit left it above the anchor (decades). Its value is flat in the
+#: fit either way; half a decade keeps the seed interior to dS# <= 0.
+UNSEEN_ANCHOR_MARGIN = 0.5
+
+
 def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
                    barrier_fraction: float = 0.5,
-                   log10_scale: float = -3.5) -> np.ndarray:
+                   log10_scale: float = -3.5, unseen=()) -> np.ndarray:
     """`warm_start` for the TST parameterisation, matching the same anchor.
 
     The adsorbate ladder is reused verbatim from `warm_start` (via an Arrhenius
@@ -256,7 +361,8 @@ def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
     index = int(np.argmin([abs(r.temperature_K - temperature_K)
                            for r in model.runs]))
     anchors = np.asarray(model.prefactor_log10)[index]
-    forwards = [mech.constant_names[s["forward_index"]] for s in mech.steps]
+    kinetic = [mech.steps[i] for i in model.kinetic_positions] if model.kinetic_positions else mech.steps
+    forwards = [mech.constant_names[s["forward_index"]] for s in kinetic]
     missing = [n for n in forwards if n not in fitted_log10k]
     if missing:
         raise KeyError(f"the anchor carries no {missing}")
@@ -266,6 +372,17 @@ def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
     theta[is_] = borrowed[is_]
     theta[iscale] = log10_scale
 
+    # A constant the anchor fit could NOT see (its column refused by the guard, or
+    # not identifiable -- `cli._unmeasured`) carries no information about its value, so where it sits above its anchor
+    # it is seeded just below it rather than refused. Measured 2026-09-30: the
+    # 186 C per-temperature fit left k5 (CO2 desorption) on its box ceiling at
+    # 10^13.0, 0.02 decades above kT/h. A constant the data DID see above its
+    # anchor is still refused below -- that is the finding this function exists
+    # to surface.
+    fitted_log10k = dict(fitted_log10k)
+    for s_pos, n in enumerate(forwards):
+        if n in unseen and n in fitted_log10k and float(fitted_log10k[n]) > anchors[s_pos] - UNSEEN_ANCHOR_MARGIN:
+            fitted_log10k[n] = float(anchors[s_pos] - UNSEEN_ANCHOR_MARGIN)
     head_room = np.array([(anchors[s] - float(fitted_log10k[n])) * rt_ln10 / 1000.0
                           for s, n in enumerate(forwards)])
     over = {n: float(head_room[s]) for s, n in enumerate(forwards)
@@ -327,11 +444,19 @@ def rank_joint(model, result):
 
     from . import estimability as _es
 
-    _integrate, production = _int.compile_integrator(model.mech)
+    integrate, production = model.integrator()
     clean = _int.clean_surface(model.mech)
     ys = [jnp.asarray(r.y) for r in model.runs]
     obs = [jnp.asarray(r.observed) for r in model.runs]
     _, _, _, _, iscale = model.slices()
+
+    def certificate(theta):
+        worst = 0.0
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K, model.gas_terms[i])
+            _traj, w = integrate(k, ys[i], run.dt, clean)
+            worst = max(worst, float(w))
+        return worst
 
     def residual(theta):
         parts = []
@@ -360,7 +485,7 @@ def measure_tau(model, result) -> tuple[float, list[float]]:
     Runs whose re-integration is non-finite are excluded rather than allowed
     to poison the median with a NaN.
     """
-    _integrate, production = _int.compile_integrator(model.mech)
+    _integrate, production = model.integrator()
     clean = _int.clean_surface(model.mech)
     _, _, _, _, iscale = model.slices()
     taus = []
@@ -421,6 +546,23 @@ class JointFitResult:
     #: covariance rows are zero, which is why they must be reported as held and
     #: never read as "determined to zero uncertainty".
     pinned: dict = field(default_factory=dict)
+    #: The integrator's convergence certificate at the optimum: the worst
+    #: backward-Euler residual over EVERY run's trajectory. Until 2026-09-29 the
+    #: joint path carried none, so a joint child could be accepted on a
+    #: trajectory that solved nothing (fragile 47 on this path).
+    newton_residual_max: float = None
+    #: scipy's first-order optimality at the returned point (the scaled
+    #: gradient's infinity norm), and how many winner restarts it took to stop
+    #: improving. A child ratio below one means its parent stopped short of its
+    #: own floor; this is the number that says whether a fit did.
+    optimality: float = None
+    n_restarts: int = 0
+    #: Trial points the optimiser was refused because their trajectory was not a
+    #: solution of the model (step rejection, fit_joint).
+    rejected_steps: int = 0
+    #: Linear constraints (the model's `constraint_names`) holding with equality at
+    #: the optimum: the covariance is conditioned on them, as a parameter at its bound.
+    active_constraints: list = field(default_factory=list)
 
     def stderr(self, tau: float = 1.0) -> np.ndarray:
         """Marginal errors, inflated by the residual autocorrelation time.
@@ -433,9 +575,125 @@ class JointFitResult:
         return np.sqrt(np.clip(np.diag(self.covariance), 0, np.inf) * tau)
 
 
+#: Winner restarts, and the relative cost gain below which they stop. Three
+#: rounds at half the budget each; the loop ends early when a round gains
+#: less than the tolerance or declines.
+RESTART_ROUNDS = 3
+RESTART_STOP_RTOL = 1e-4
+
+
+#: A linear constraint whose slack at the optimum is below this (in its own units,
+#: kJ/mol for a reverse barrier) is ACTIVE: held with equality.
+CONSTRAINT_ACTIVE_TOL = 1e-3
+
+#: A trust-region optimum within this of a linear constraint (kJ/mol) is polished
+#: under trust-constr, which then puts it ON the constraint when that is optimal.
+CONSTRAINT_POLISH_SLACK = 1.0
+
+
+def _project_feasible(x0, lower, upper, A, b):
+    """The nearest point to x0 (in box-scaled distance) satisfying A x >= b inside the box."""
+    from scipy.optimize import minimize
+
+    w = np.maximum(np.asarray(upper) - np.asarray(lower), 1e-12)
+    if np.all(A @ x0 >= b - 1e-12):
+        return np.asarray(x0, dtype=float)
+    res = minimize(lambda x: float(np.sum(((x - x0) / w) ** 2)), np.clip(x0, lower, upper),
+                   jac=lambda x: 2.0 * (x - x0) / w ** 2, method="SLSQP",
+                   bounds=list(zip(lower, upper)),
+                   constraints=[{"type": "ineq", "fun": lambda x: A @ x - b, "jac": lambda x: A}],
+                   options={"ftol": 1e-14, "maxiter": 500})
+    x = np.clip(res.x, lower, upper)
+    if not np.all(A @ x >= b - 1e-8):
+        raise ValueError("no point inside the parameter box satisfies the model's linear constraints "
+                         f"(worst violation {float(np.min(A @ x - b)):.3g})")
+    return x
+
+
+def _constrained_least_squares(residual_np, jac_np, x0, lower, upper, A, b, max_nfev):
+    """Least squares under box bounds and linear inequalities A x >= b: scipy's
+    trust-constr on 0.5 |r|^2 in box-scaled coordinates, with the Gauss-Newton
+    Hessian (the constraints are linear, so they add no curvature). A trial point
+    whose residual is not finite -- a non-solution, under step rejection -- reads
+    as a very large cost, so its step is refused. Returns what `least_squares`
+    would: x, fun, jac, cost, optimality, success, message."""
+    from types import SimpleNamespace
+    from scipy.optimize import Bounds, LinearConstraint, minimize
+
+    lower, upper = np.asarray(lower, dtype=float), np.asarray(upper, dtype=float)
+    w = np.maximum(upper - lower, 1e-12)
+    to_x = lambda z: lower + w * z
+    cache = {}
+
+    def evaluate(z):
+        key = z.tobytes()
+        if key not in cache:
+            cache.clear()
+            r = residual_np(to_x(z))
+            cache[key] = r
+        return cache[key]
+
+    # The objective is normalised to 1 at the start and the interior-point barrier
+    # starts small. Measured 2026-09-30: with 0.5 |r|^2 ~ 5e-5 against trust-constr's
+    # default initial barrier of 0.1, the solver minimised the BARRIER, walked every
+    # parameter to the centre of its box, and reported R2 -1 as converged.
+    z0 = np.clip((np.asarray(x0, dtype=float) - lower) / w, 0.0, 1.0)
+    r0 = residual_np(to_x(z0))
+    norm = max(0.5 * float(r0 @ r0), 1e-300) if np.isfinite(r0).all() else 1.0
+
+    def fun(z):
+        r = evaluate(z)
+        return 0.5 * float(r @ r) / norm if np.isfinite(r).all() else 1e30
+
+    def grad(z):
+        r = evaluate(z)
+        if not np.isfinite(r).all():
+            return np.zeros_like(z)
+        return (np.asarray(jac_np(to_x(z))).T @ r) * w / norm
+
+    def hess(z):
+        Jz = np.asarray(jac_np(to_x(z))) * w
+        return Jz.T @ Jz / norm
+
+    res = minimize(fun, z0, jac=grad, hess=hess, method="trust-constr",
+                   bounds=Bounds(np.zeros_like(z0), np.ones_like(z0)),
+                   constraints=[LinearConstraint(A * w, b - A @ lower, np.inf)],
+                   options={"maxiter": int(max_nfev), "gtol": 1e-10, "xtol": 1e-12, "verbose": 0,
+                            "initial_barrier_parameter": 1e-8, "initial_tr_radius": 0.05})
+    x = np.clip(to_x(res.x), lower, upper)
+    r = residual_np(x)
+    return SimpleNamespace(x=x, fun=r, jac=np.asarray(jac_np(x)), cost=0.5 * float(r @ r),
+                           optimality=float(res.optimality), success=res.status in (1, 2),
+                           message=f"trust-constr: {res.message}", status=res.status)
+
+
+def _condition_on(cov, A):
+    """A Gaussian covariance conditioned on A theta being held fixed: the linear-
+    constraint form of a parameter at its bound. Only the finite block is touched,
+    and a constraint row that reaches a non-finite entry is left out."""
+    cov = np.array(cov, dtype=float)
+    finite = np.isfinite(np.diag(cov)) & np.isfinite(cov).all(axis=1)
+    rows = [a for a in A if np.all(a[~finite] == 0.0) and np.any(a[finite] != 0.0)]
+    if not rows:
+        return cov
+    Af = np.vstack(rows)[:, finite]
+    S = cov[np.ix_(finite, finite)]
+    K = S @ Af.T @ np.linalg.pinv(Af @ S @ Af.T)
+    cov[np.ix_(finite, finite)] = S - K @ Af @ S
+    return cov
+
+
 def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
-              seed_label="joint-thermo", pins=None) -> JointFitResult:
+              seed_label="joint-thermo", pins=None, guards=True) -> JointFitResult:
     """Fit the campaign jointly. Multistart around x0, crc32-seeded.
+
+    ``guards=False`` returns the point and the residual only -- no winner
+    polish, no derivative audit, no covariance, no rise test, no geometry --
+    with every interval ABSENT (infinite stderr, `jacobian_source` "skipped").
+    For scoring a reduction candidate by its residual, where the winner is
+    refitted with the guards on before anything reads an interval: measured
+    on the per-temperature path, the guards are what makes a fit cost 84 s a
+    temperature (handoff section 3, PI 2026-09-28).
 
     `pins` maps parameter NAME to a held value, and holding is implemented by
     REMOVAL from the optimisation vector rather than by narrowing its bounds --
@@ -452,11 +710,19 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     import jax.numpy as jnp
     from scipy import optimize
 
-    _integrate, production = _int.compile_integrator(model.mech)
+    integrate, production = model.integrator()
     clean = _int.clean_surface(model.mech)
     ys = [jnp.asarray(r.y) for r in model.runs]
     obs = [jnp.asarray(r.observed) for r in model.runs]
     _, _, _, _, iscale = model.slices()
+
+    def certificate(theta):
+        worst = 0.0
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K, model.gas_terms[i])
+            _traj, w = integrate(k, ys[i], run.dt, clean)
+            worst = max(worst, float(w))
+        return worst
 
     def residual(theta):
         parts = []
@@ -485,9 +751,40 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     full_residual = residual
     residual = lambda free: full_residual(pack(free))
 
-    residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
+    raw_residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
     jac = jax.jit(jax.jacfwd(residual))
     jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
+    # STEP REJECTION on non-solutions. A trust-region step does not know whether
+    # the model can be solved where it lands, and where it cannot the residual is
+    # not a residual of the model. Measured 2026-09-30: the joint saturated-surface
+    # child walked from a certificate of 3e-11 to one of 7e11, at a point where no
+    # integrator and no Newton budget finds a solution (SDIRK2 and backward Euler,
+    # 20x20 to 60x120) -- the optimiser's doing, not the chemistry's. A trial point
+    # whose trajectory fails the certificate returns a NON-FINITE residual, which
+    # scipy's trust-region method already treats as a failed step (it shrinks the
+    # radius and retries); a large finite stand-in was tried first and broke its
+    # scaling. The search stays where the model is solvable; admissible points
+    # are untouched.
+    # The START is never refused -- an embedding point may itself be a
+    # non-solution, and the optimiser must be allowed to leave it; the minimum
+    # is still taken over admissible ENDPOINTS only.
+    rejected_steps = [0]
+    start_point = [None]
+
+    feasible = [None]                                  # set below when the model carries constraints
+
+    def residual_np(v):
+        r = raw_residual_np(v)
+        if start_point[0] is not None and np.array_equal(np.asarray(v), start_point[0]):
+            return r
+        if feasible[0] is not None and not feasible[0](np.asarray(v)):
+            rejected_steps[0] += 1                     # outside the linear constraints: a failed step
+            return np.full_like(r, np.nan)
+        c = certificate(pack(jnp.asarray(v)))
+        if np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE:
+            return r
+        rejected_steps[0] += 1
+        return np.full_like(r, np.nan)
 
     lower, upper = model.lower[free_positions], model.upper[free_positions]
     n_free = len(free_positions)
@@ -497,32 +794,120 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     while len(starts) < n_multistart:
         starts.append(np.clip(starts[0] + rng.normal(0, 1, n_free)
                               * scale_jitter, lower, upper))
+    # LINEAR CONSTRAINTS (the model's reverse barriers, 2026-09-30): restricted to
+    # the free parameters, a held one moving to the right-hand side; every start is
+    # projected onto the feasible set, and the fit runs under trust-constr.
+    constraints = None
+    if getattr(model, "constraint_A", None) is not None and len(model.constraint_A):
+        A_full, b_full = np.asarray(model.constraint_A, dtype=float), np.asarray(model.constraint_b, dtype=float)
+        held_positions = [i for i in range(model.n_params) if i not in free_positions]
+        A_c = A_full[:, free_positions]
+        b_c = b_full - (A_full[:, held_positions] @ full0[held_positions] if held_positions else 0.0)
+        constraints = (A_c, b_c)
+        starts = [_project_feasible(s_, lower, upper, A_c, b_c) for s_ in starts]
+        feasible[0] = lambda v: bool(np.all(A_c @ v >= b_c - 1e-9))
 
-    best, costs = None, []
-    for start in starts:
+    # The minimum over ADMISSIBLE starts only (fragile 47), as `fit.fit_run` has
+    # taken it since 2026-09-04. This fitter took the minimum over every start
+    # until 2026-09-30: a joint O* child walked to a trajectory with a worst
+    # residual of 1.3e3 whose RSS sat 12% BELOW its converged parent's, and was
+    # returned as converged -- an unconverged trajectory can fit the data better
+    # than any solution of the equations.
+    certify = lambda free: certificate(pack(jnp.asarray(free)))
+    admissible = lambda c: np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE
+    best, costs, refused, errors = None, [], [], []
+    for i, start in enumerate(starts):
+        start_point[0] = np.asarray(start, dtype=float)
         try:
+            # The trust-region fit, with an infeasible trial point refused like a
+            # non-solution: interior optima are unchanged. Only when a constraint
+            # ends near its bound is the point polished under trust-constr --
+            # which from a FLAT start stops at once (R2 -1, measured 2026-09-30),
+            # so it is never the first solver.
             sol = optimize.least_squares(residual_np, start, jac=jac_np,
                                          bounds=(lower, upper),
                                          x_scale="jac", max_nfev=max_nfev)
-        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+            if constraints is not None and np.isfinite(sol.cost) and \
+                    np.min(constraints[0] @ sol.x - constraints[1]) < CONSTRAINT_POLISH_SLACK:
+                polished = _constrained_least_squares(residual_np, jac_np, sol.x, lower, upper,
+                                                      *constraints, max_nfev)
+                if np.isfinite(polished.cost) and polished.cost <= sol.cost:
+                    sol = polished
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
             costs.append(float("nan"))
+            errors.append(f"start {i}: {type(exc).__name__}: {exc}")
             continue
         costs.append(float(sol.cost))
-        if np.isfinite(sol.cost) and (best is None or sol.cost < best.cost):
+        if not np.isfinite(sol.cost):
+            continue
+        cert = certify(sol.x)
+        if not admissible(cert):
+            refused.append((cert, i))
+            continue
+        if best is None or sol.cost < best.cost:
             best = sol
     if best is None:
-        raise RuntimeError(f"all {len(starts)} joint-fit starts failed")
+        if refused:
+            raise RuntimeError(
+                f"all {len(starts)} joint-fit starts reached INADMISSIBLE trajectories (worst "
+                f"Newton residual at best {min(c for c, _i in refused):.3g} against "
+                f"{_int.NEWTON_ADMISSIBLE:g}): they are not solutions of the model, and their "
+                "cost is not evidence about the parameters")
+        raise RuntimeError(f"all {len(starts)} joint-fit starts failed:\n  " + "\n  ".join(errors))
+
+    if not guards:
+        resid = best.fun
+        n = len(resid)
+        theta_full = np.asarray(pack(best.x))
+        per_run_r2, pos = [], 0
+        for run in model.runs:
+            m = len(run.observed)
+            r, o = resid[pos:pos + m], np.asarray(run.observed)
+            pos += m
+            per_run_r2.append(1.0 - float(r @ r) / float(((o - o.mean()) ** 2).sum()))
+        cov = np.full((model.n_params, model.n_params), np.nan)
+        return JointFitResult(
+            theta=theta_full, covariance=cov, names=model.names,
+            pinned={n_: float(v) for n_, v in sorted(held.items())},
+            per_run_r2=per_run_r2, rss=float(resid @ resid), n_points=n,
+            converged=bool(best.success), message=str(best.message),
+            newton_residual_max=certificate(jnp.asarray(theta_full)),
+            optimality=float(best.optimality),
+            n_starts_tried=len(starts), start_costs=costs, rejected_steps=rejected_steps[0],
+            jacobian_was_finite=bool(np.isfinite(np.asarray(best.jac)).all()),
+            jacobian_source="skipped", derivative_audit={"verdict": "skipped"},
+            beyond_linearization=[True] * model.n_params, direction_rises=[],
+            geometry={"free": [], "refused_by_guard": [], "null_columns": [],
+                      "flat_directions": [], "note": "guards skipped: a scoring fit, no intervals"},
+            direction_half_widths=[])
 
     # Restart at the winner (trust-region re-expansion; the same measured
-    # 5-18% under-convergence as the axial fitters), then the audited
-    # covariance through the shared guard -- see derivcheck.py.
+    # 5-18% under-convergence as the axial fitters) -- and AGAIN while it
+    # keeps paying. One restart was the rule until 2026-09-29, and notebook 5
+    # measured its cost: the 19-parameter joint parent's children refitted to
+    # 0.53 of its residual, i.e. the parent had stopped far short of its own
+    # basin floor and every rung's ratio was read against a number that was
+    # not the floor. A restart loop is the cheap half of the cure; the number
+    # of rounds and the final first-order optimality are recorded so a reader
+    # can see whether the fit stopped or was stopped.
     declines = []
-    polish = _fit.restart_at_winner(residual_np, best.x, jac_np,
-                                    (lower, upper),
-                                    max(max_nfev // 2, 50),
-                                    log=declines.append)
-    if polish is not None and polish.cost <= best.cost:
+    n_restarts = 0
+    for _round in range(RESTART_ROUNDS if constraints is None else 0):
+        # (an unconstrained polish would leave the constrained feasible set)
+        polish = _fit.restart_at_winner(residual_np, best.x, jac_np,
+                                        (lower, upper),
+                                        max(max_nfev // 2, 50),
+                                        log=declines.append)
+        if polish is None or polish.cost > best.cost:
+            break
+        if not admissible(certify(polish.x)):
+            declines.append("restart reached an inadmissible trajectory; kept the admissible winner")
+            break
+        gain = (best.cost - polish.cost) / max(best.cost, 1e-300)
         best = polish
+        n_restarts += 1
+        if gain < RESTART_STOP_RTOL:
+            break
 
     resid = best.fun
     n = len(resid)
@@ -567,6 +952,11 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     geometry = _derivcheck.solution_geometry(
         audit.jacobian, s2, [model.names[i] for i in free_positions],
         unusable_extra=refused_columns, at_bounds=active)
+    # The exact Hessian against the Gauss-Newton one, per live direction (see
+    # fit._curvature_report and derivcheck.curvature_certificate).
+    curvature = _fit._curvature_report(residual, pack, np.asarray(best.x), audit.jacobian, s2,
+                                       [model.names[i] for i in free_positions],
+                                       refused_columns, active)
     if artifact.any():
         cov_free[artifact, :] = 0.0
         cov_free[:, artifact] = 0.0
@@ -575,6 +965,13 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     # Scatter back to full length so a pinned fit reports the same SHAPE as an
     # unpinned one and a held parameter reads as zero uncertainty rather than
     # as missing -- which is what lets the two be compared row by row.
+    active_constraints = []
+    if constraints is not None:
+        slack = constraints[0] @ np.asarray(best.x) - constraints[1]
+        on = [i for i, v in enumerate(slack) if v < CONSTRAINT_ACTIVE_TOL]
+        active_constraints = [model.constraint_names[i] for i in on]
+        if on:
+            cov_free = _condition_on(cov_free, constraints[0][on])
     cov = np.zeros((model.n_params, model.n_params))
     cov[np.ix_(free_positions, free_positions)] = cov_free
     beyond = np.zeros(model.n_params, dtype=bool)
@@ -594,14 +991,18 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         per_run_r2=per_run_r2, rss=float(resid @ resid), n_points=n,
         converged=bool(best.success),
         message="; ".join([str(best.message)] + declines),
-        n_starts_tried=len(starts), start_costs=costs,
+        n_starts_tried=len(starts), start_costs=costs, rejected_steps=rejected_steps[0],
         jacobian_was_finite=jac_finite,
         jacobian_source=audit.jacobian_source,
-        derivative_audit=audit.as_dict(),
+        derivative_audit={**audit.as_dict(), "curvature": curvature},
         beyond_linearization=[bool(v) for v in beyond],
         direction_rises=direction_rises,
         geometry=geometry,
         direction_half_widths=direction_half_widths,
+        newton_residual_max=certificate(jnp.asarray(theta_full)),
+        optimality=float(best.optimality),
+        n_restarts=n_restarts,
+        active_constraints=active_constraints,
     )
 
 

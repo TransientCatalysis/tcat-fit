@@ -29,6 +29,8 @@ from tcat_fit import __version__  # noqa: E402
 from tcat_tool.sdk.contract import RunContext, Tool, ToolError, entry_point
 from tcat_tool.sdk.ensemble import Ensemble
 from . import axial_fit as axial_fit_mod, fit as fitting, product
+from . import simultaneous as simultaneous_mod
+from . import simultaneous_differential as simdiff_mod
 from tcat_kinetics import data, integrate as _int, mechanism as mech_mod
 from tcat_kinetics._cli import _short_name  # noqa: F401
 
@@ -36,7 +38,8 @@ from tcat_kinetics._cli import _short_name  # noqa: F401
 #: the identity is the source digest; this says where that source lives).
 SPOKE = "tcat-fit"
 from tcat_kinetics.thermo_model import build_from_spec, spec_thermodynamics
-from .joint import default_start, fit_joint, measure_tau, warm_start_for
+from .joint import (UNSEEN_ANCHOR_MARGIN, default_start, fit_joint, measure_tau, warm_start_for,
+                    warm_start_from_parent)
 
 
 MODEL_FAMILY = "microkinetic"
@@ -59,11 +62,13 @@ def _fit_arguments(p: argparse.ArgumentParser) -> None:
     # their parameters, truthfully.
     p.add_argument("--solver", default=None,
                    help="transient integrator (identity includes the derivative "
-                        "rule). Axial specs also accept kvaerno5-diffrax: the same "
-                        "equations under an error-controlled ESDIRK method whose "
-                        "tolerance is --rtol (needs diffrax); and "
-                        "collocation-simultaneous: the whole trajectory and the "
-                        "constants solved together as one NLP, conservative bed only")
+                        "rule). Gradientless specs: sdirk2-damped-20x40 (default), "
+                        "backward-euler-damped-20x20, backward-euler-damped-6x6, "
+                        "kvaerno3-diffrax-rtol1e-3, or collocation-simultaneous (the "
+                        "coverage ODEs transcribed whole). Axial specs: "
+                        "backward-euler-damped (default), kvaerno5-diffrax (an "
+                        "error-controlled ESDIRK whose tolerance is --rtol), and "
+                        "collocation-simultaneous (conservative bed only)")
     p.add_argument("--rtol", type=float, default=1e-8,
                    help="relative tolerance of an error-controlled solver "
                         "(kvaerno5-diffrax); otherwise used only when "
@@ -179,6 +184,11 @@ def _fit_hashed(args, params: dict) -> dict:
         del out["element_s"]
     if "ncp" in out and int(out["ncp"]) == 3:
         del out["ncp"]
+    # The NLP backend of the differential transcription, same rule: the two
+    # backends solve one system but a nonconvex NLP has local optima, so an
+    # explicit non-default backend hashes; the default spelling is removed.
+    if out.get("nlp_backend") == simdiff_mod.DEFAULT_BACKEND:
+        del out["nlp_backend"]
     return out
 
 
@@ -347,6 +357,25 @@ def _fit(ctx: RunContext) -> None:
                     f"{runs[-1].temperature_K - 273.15:.0f} C, "
                     f"{len(runs[-1].observed)} grid points")
         _report_censoring(ctx, document, censoring)
+    # THE WINDOW. `start_time` / `end_time` (s, the record's clock) score only the
+    # stamps between them; the integrator starts data.PULSE_BUFFER_S earlier from
+    # a clean surface (data.window). Hashed like every parameter, and READ here or
+    # refused (fragile 47).
+    start_time, end_time = ctx.parameters.get("start_time"), ctx.parameters.get("end_time")
+    if start_time is not None or end_time is not None:
+        if reactor_block:
+            raise ToolError(
+                "start_time/end_time are implemented for the differential (gradientless) "
+                "reactor; the axial bed's inlet reconstruction and transcription window "
+                "differently (window_s)")
+        try:
+            runs = [data.window(r, None if start_time is None else float(start_time),
+                                None if end_time is None else float(end_time)) for r in runs]
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        for r in runs:
+            ctx.log(f"windowed {r.label}: integrated from {r.grid_t[0]:.1f} s, scored "
+                    f"{r.observed_t[0]:.1f}-{r.observed_t[-1]:.1f} s ({len(r.observed)} stamps)")
     if not runs:
         raise ToolError(
             "no concentration traces given. Input 0 is the model specification; "
@@ -395,15 +424,34 @@ def _fit(ctx: RunContext) -> None:
         raise ToolError(
             "solver 'backward-euler-damped' is the AXIAL name; the "
             "gradientless path names its Newton budget because the budget "
-            f"changes the trajectory. Use one of {sorted(_int.NEWTON_BUDGETS)} "
+            f"changes the trajectory. Use one of {list(_int.MARCHING_SOLVERS)} "
             f"(default {_int.DEFAULT_SOLVER}).")
-    if solver not in _int.NEWTON_BUDGETS:
-        raise ToolError(
-            f"unknown gradientless solver {solver!r}; expected one of "
-            f"{sorted(_int.NEWTON_BUDGETS)}")
-    ctx.log(f"solver {solver} "
-            f"(Newton budget {_int.NEWTON_BUDGETS[solver]}, admissibility "
-            f"{_int.NEWTON_ADMISSIBLE:g})")
+    # The simultaneous transcription's knobs are hashed whenever passed
+    # (`_fit_hashed`), so the path that runs must READ them and the path that
+    # cannot must refuse them (fragile 47): a hashed parameter the computation
+    # ignores is one computation under several ids.
+    simultaneous_options = _simultaneous_options(ctx)
+    if solver == simultaneous_mod.SOLVER_NAME:
+        ctx.log(f"solver {solver} on the differential reactor: the coverage ODEs "
+                "transcribed whole (radau collocation) and solved with the constants "
+                f"as one NLP; backend {simultaneous_options.get('nlp_backend', simdiff_mod.DEFAULT_BACKEND)}"
+                + (f", element_s={simultaneous_options['element_s']}" if 'element_s' in simultaneous_options else "")
+                + (f", ncp={simultaneous_options['ncp']}" if 'ncp' in simultaneous_options else "")
+                + (f", window_s={simultaneous_options['window_s']}" if 'window_s' in simultaneous_options else ""))
+    else:
+        if solver not in _int.MARCHING_SOLVERS:
+            raise ToolError(
+                f"unknown gradientless solver {solver!r}; expected one of "
+                f"{sorted(_int.MARCHING_SOLVERS) + [simultaneous_mod.SOLVER_NAME]}")
+        if simultaneous_options:
+            raise ToolError(
+                f"{sorted(simultaneous_options)} are parameters of the "
+                f"{simultaneous_mod.SOLVER_NAME} solver and the marching solver {solver!r} "
+                "would ignore them; a hashed parameter must be read, so they are refused")
+        ctx.log(f"solver {solver} "
+                + (f"(Newton budget {_int._budget(solver)}, " if solver != _int.KVAERNO3_SOLVER
+                   else f"(error-controlled, rtol {_int.KVAERNO3_RTOL:g}, ")
+                + f"admissibility {_int.NEWTON_ADMISSIBLE:g})")
 
     seeds = None
     if anchor_report is not None:
@@ -417,6 +465,7 @@ def _fit(ctx: RunContext) -> None:
         censoring=censoring,
         seeds=seeds,
         solver=solver,
+        simultaneous_options=simultaneous_options or None,
     )
     for r in results:
         ctx.log(f"{r.label}: R2={r.r_squared:.4f}, "
@@ -424,6 +473,23 @@ def _fit(ctx: RunContext) -> None:
 
     _write_ensemble(ctx, mech, results, log10_scale)
     _write_model(ctx, mech, results, log10_scale, dataset_documents)
+
+
+def _simultaneous_options(ctx) -> dict:
+    """The simultaneous transcription's hashed knobs, as passed, typed."""
+    out = {}
+    if "element_s" in ctx.parameters:
+        out["element_s"] = float(ctx.parameters["element_s"])
+    if "ncp" in ctx.parameters:
+        out["ncp"] = int(ctx.parameters["ncp"])
+    if "window_s" in ctx.parameters:
+        out["window_s"] = float(ctx.parameters["window_s"])
+    if "nlp_backend" in ctx.parameters:
+        backend = str(ctx.parameters["nlp_backend"])
+        if backend not in simdiff_mod.BACKENDS:
+            raise ToolError(f"nlp_backend must be one of {simdiff_mod.BACKENDS}, got {backend!r}")
+        out["nlp_backend"] = backend
+    return out
 
 
 def _embedded_seeds(ctx, mech, runs, anchor_report):
@@ -456,6 +522,54 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
                 "cover the same temperatures."
             )
         anchor_k = dict(zip(entry["constants"], entry["log10_k"]))
+        # A reduced mechanism records how each of its constants relates to its
+        # parent's (`extensions.parameter_lineage`, written by tcat-reduce):
+        # `same`, a `ratio` (K = k/k_-, a Briggs-Haldane Q = k_-p/k_j) or a
+        # `product` (a lumped K k). Seeding from it puts the child at the
+        # EMBEDDING POINT of the fit it was reduced against, under any move --
+        # without it a lumped constant started at its lower bound and the
+        # anchored refit landed at R2 -0.5 (notebook 5, rung 4, 2026-09-28).
+        lineage = (mech.document.get("extensions") or {}).get("parameter_lineage") or {}
+        for name in mech.constant_names:
+            rule = lineage.get(name)
+            if rule is None or (rule.get("kind") == "same" and rule.get("of") == [name]):
+                continue                         # copied by name, if the anchor has it
+            # The lineage OVERRIDES a same-named anchor constant: after a
+            # Briggs-Haldane lump the child's k_-p is k_-p k_-j / k_j of the
+            # parent, a different quantity under the parent's name.
+            kind, of = rule.get("kind"), rule.get("of", [])
+            if not all(o in anchor_k for o in of):
+                continue
+            if kind == "same" and len(of) == 1:
+                anchor_k[name] = anchor_k[of[0]]
+            elif kind == "ratio" and len(of) == 2:
+                anchor_k[name] = anchor_k[of[0]] - anchor_k[of[1]]
+            elif kind == "product":
+                over = lineage[name].get("over", [])
+                if not all(o in anchor_k for o in over):
+                    continue
+                anchor_k[name] = (float(sum(anchor_k[o] for o in of))
+                                  - float(sum(anchor_k[o] for o in over)))
+            else:
+                continue
+            ctx.log(f"seeded {name} as the {kind} of {of} from the anchor ({anchor_k[name]:.3f})")
+        # The two older rules stay for specifications written by hand.
+        for name in mech.constant_names:
+            if name.startswith("K") and name not in anchor_k:
+                i = name[1:]
+                if f"k{i}" in anchor_k and f"k_{i}" in anchor_k:
+                    anchor_k[name] = anchor_k[f"k{i}"] - anchor_k[f"k_{i}"]
+                    ctx.log(f"seeded {name} = log10 k{i} - log10 k_{i} from the anchor "
+                            f"({anchor_k[name]:.3f})")
+        for step in mech.document["mechanism"]["steps"]:
+            for term in (step.get("rate_law") or {}).get("denominator", {}).get("terms", []):
+                name = term["constant"]
+                ratio = (term.get("ratio_of") or {})
+                if name in mech.constant_names and name not in anchor_k \
+                        and ratio.get("numerator") in anchor_k and ratio.get("denominator") in anchor_k:
+                    anchor_k[name] = anchor_k[ratio["numerator"]] - anchor_k[ratio["denominator"]]
+                    ctx.log(f"seeded {name} = log10 {ratio['numerator']} - log10 "
+                            f"{ratio['denominator']} from the anchor ({anchor_k[name]:.3f})")
         unmatched = [n for n in anchor_k if n not in mech.constant_names]
         if unmatched:
             ctx.log(f"anchor constants not in this mechanism, ignored: "
@@ -594,9 +708,13 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         anchor_runs = sorted(anchor_report["runs"],
                              key=lambda r: r["temperature_K"])
         mid = anchor_runs[len(anchor_runs) // 2]
+        unseen = _unmeasured(mid)
         x0 = warm_start_for(
             model, dict(zip(mid["constants"], mid["log10_k"])),
-            mid["temperature_K"], log10_scale=mid["log10_scale"])
+            mid["temperature_K"], log10_scale=mid["log10_scale"], unseen=unseen)
+        if unseen:
+            ctx.log(f"anchor constants the anchor fit could not see (refused or unidentified), "
+                    f"seeded at most {UNSEEN_ANCHOR_MARGIN} decades below a TST anchor: {list(unseen)}")
         ctx.log(f"warm start anchored in {mid.get('label', '?')}")
     else:
         x0 = default_start(model)
@@ -658,6 +776,9 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
                         for (label, _), a in zip(families, attempts)},
         "jacobian_was_finite": bool(result.jacobian_was_finite),
         "jacobian_source": result.jacobian_source,
+        "newton_residual_max": result.newton_residual_max,
+        "optimality": result.optimality,
+        "n_restarts": int(result.n_restarts),
         # Whether each variance may be quoted as an interval -- a separate claim
         # from the variance itself, carried so no reader has to infer it from
         # the magnitude. See derivcheck.beyond_linearization.
@@ -704,20 +825,57 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     actual deliverable (M9), which is why this path mints artifacts like any
     other fit rather than living in a notebook.
     """
-    model = build_from_spec(mech, runs)
+    # This path runs the marching solvers only. Until 2026-09-29 it never read
+    # `solver`, so a joint spec fitted with `solver=collocation-simultaneous`
+    # would have minted a shooting fit under a simultaneous id -- the hole
+    # fragile 47 names.
+    joint_solver = ctx.parameters.get("solver")
+    if joint_solver not in (None, *_int.MARCHING_SOLVERS):
+        raise ToolError(
+            f"the joint (arrhenius-detailed-balance) path marches with one of "
+            f"{list(_int.MARCHING_SOLVERS)} (default {_int.DEFAULT_SOLVER!r}); refusing to mint "
+            f"under solver={joint_solver!r}, which it does not run")
+    if joint_solver is not None:
+        ctx.log(f"joint path solver {joint_solver}")
+    if _simultaneous_options(ctx):
+        raise ToolError("element_s / ncp / window_s / nlp_backend are parameters of the "
+                        "collocation-simultaneous solver, which the joint path does not run")
+    model = build_from_spec(mech, runs, solver=joint_solver)
     multistart = int(ctx.parameters.get("multistart", 8))
     max_nfev = int(ctx.parameters.get("max_nfev", 600))
 
-    if anchor_report is not None:
+    if anchor_report is not None and "runs" not in anchor_report:
+        # A JOINT anchor: the parent of a reduced mechanism, fitted jointly.
+        # The child starts at the parent's optimum through its parameter
+        # lineage -- the embedding point in the joint space (joint.warm_start_from_parent).
+        parent_dir = next(ctx.input_path(i) for i in range(1, len(ctx.inputs))
+                          if (ctx.input_path(i) / "report.json").exists()
+                          and not (ctx.input_path(i) / "dataset.json").exists())
+        parent_mech = mech_mod.from_document(_parent_spec_document(ctx, parent_dir))
+        parent_model = build_from_spec(parent_mech, runs, solver=joint_solver)
+        if list(parent_model.names) != list(anchor_report["parameters"]):
+            raise ToolError(
+                "the joint anchor's parameters do not match the model this tool builds for its "
+                f"specification: anchor {anchor_report['parameters']}, built {list(parent_model.names)}")
+        x0 = warm_start_from_parent(model, parent_model, np.asarray(anchor_report["theta"]))
+        matched = [n for n in model.names if n in anchor_report["parameters"]]
+        ctx.log(f"joint anchor: {len(matched)} of {model.n_params} parameters copied by name; "
+                + (f"Briggs-Haldane pairs regressed for {list(model.q_names)}" if model.q_names else
+                   "no Briggs-Haldane constant"))
+    elif anchor_report is not None:
         # Anchor in ONE per-temperature basin -- the mid-campaign run, whose
         # fitted constants and equilibrium ladder seed (dH, dS) via the same
         # least-squares projection the warm start documents.
         anchor_runs = sorted(anchor_report["runs"],
                              key=lambda r: r["temperature_K"])
         mid = anchor_runs[len(anchor_runs) // 2]
+        unseen = _unmeasured(mid)
         x0 = warm_start_for(
             model, dict(zip(mid["constants"], mid["log10_k"])),
-            mid["temperature_K"], log10_scale=mid["log10_scale"])
+            mid["temperature_K"], log10_scale=mid["log10_scale"], unseen=unseen)
+        if unseen:
+            ctx.log(f"anchor constants the anchor fit could not see (refused or unidentified), "
+                    f"seeded at most {UNSEEN_ANCHOR_MARGIN} decades below a TST anchor: {list(unseen)}")
     else:
         x0 = default_start(model)
     x0_physical = x0.copy()
@@ -739,11 +897,20 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
                 "start must be 'best', 'anchored' or 'physical-scale', "
                 f"got {start_choice!r}")
 
-    attempts = [fit_joint(
-                    model, start, n_multistart=max(1, multistart // 2),
-                    max_nfev=max_nfev,
-                    seed_label=f"{mech.spec_id}:{label}")
-                for label, start in families]
+    # A family whose every start reaches a non-solution is REFUSED by the fitter
+    # (fragile 47); it is logged and the other family decides. Both refused is
+    # a refusal of the fit.
+    attempts, kept_families = [], []
+    for label, start in families:
+        try:
+            attempts.append(fit_joint(model, start, n_multistart=max(1, multistart // 2),
+                                      max_nfev=max_nfev, seed_label=f"{mech.spec_id}:{label}"))
+            kept_families.append((label, start))
+        except RuntimeError as exc:
+            ctx.log(f"start {label}: refused -- {exc}")
+    if not attempts:
+        raise ToolError("every start family of the joint fit was refused; see the log")
+    families = tuple(kept_families)
     # Select by index, never by list.index(result): the result dataclass holds
     # numpy arrays, so its __eq__ is ambiguous and only an identity hit would
     # survive -- which is exactly why this worked whenever the first family won
@@ -789,6 +956,11 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
                         for (label, _), a in zip(families, attempts)},
         "jacobian_was_finite": bool(result.jacobian_was_finite),
         "jacobian_source": result.jacobian_source,
+        "newton_residual_max": result.newton_residual_max,
+        "optimality": result.optimality,
+        "n_restarts": int(result.n_restarts),
+        "constraints": list(getattr(model, "constraint_names", ()) or ()),
+        "active_constraints": list(result.active_constraints),
         # Whether each variance may be quoted as an interval -- a separate claim
         # from the variance itself, carried so no reader has to infer it from
         # the magnitude. See derivcheck.beyond_linearization.
@@ -825,6 +997,34 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
 
     _write_joint_ensemble(ctx, mech, model, result)
     _write_joint_model(ctx, mech, model, result, tau, dataset_documents)
+
+
+def _parent_spec_document(ctx, parent_dir) -> dict:
+    """The specification a joint anchor was fitted against: input 0 of its provenance."""
+    from tcat_tool.sdk.provenance import read_record
+
+    record = read_record(parent_dir)
+    spec_id = (record.get("inputs") or [None])[0]
+    if spec_id is None:
+        raise ToolError("the joint anchor's provenance names no specification at input 0")
+    from pathlib import Path
+
+    return _read_spec(Path(ctx.store.get(spec_id)))
+
+
+def _unmeasured(run: dict) -> tuple:
+    """The anchor run's constants whose values are not evidence: refused by its guard
+    OR not identifiable.
+
+    Both kinds seed the joint fit just below their transition-state anchor where they
+    sit above it (`joint.warm_start_tst`). Reading only the guard's refusals made the
+    warm start depend on WHICH check flagged an unmeasured constant: on the anchored
+    B29 fits of 2026-09-30, k5 at 191 C was unidentified but not refused, drifted to
+    the TST ceiling, and the joint fit refused to start over 0.03 kJ/mol of head room.
+    A constant the anchor fit identified is still refused there -- that is the finding."""
+    refused = list((run.get("geometry") or {}).get("refused_by_guard", []))
+    unidentified = [n for n, ok in zip(run.get("constants", []), run.get("identifiable", [])) if not ok]
+    return tuple(dict.fromkeys(refused + unidentified))
 
 
 def _at_bounds(result, model, rel_tol: float = 1e-4) -> list:

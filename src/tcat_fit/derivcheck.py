@@ -877,3 +877,81 @@ def determined_directions(jacobian, s2, names,
                         if weights[j] > 0.02],
         })
     return sorted(out, key=lambda d: -d["half_width_decades"])
+
+
+# ------------------------------------------------- the curvature certificate
+
+#: A direction whose exact curvature is below this fraction of its Gauss-Newton
+#: curvature is flagged: the residual-curvature term the covariance drops is
+#: eating the interval's basis. Below zero it is a saddle or a ridge, and no
+#: interval exists there whatever the Jacobian says.
+CURVATURE_AGREEMENT = 0.5
+
+
+def curvature_certificate(hessian, jacobian, s2, names, *, unusable_extra=(), at_bounds=(),
+                          flat_cut=FLAT_DIRECTION_CUT) -> dict:
+    """Does the EXACT Hessian carry the curvature the Gauss-Newton one quotes?
+
+    Every interval this tree reports is Laplace on ``J^T J``: the exact
+    Hessian of ``0.5 sum r^2`` is ``J^T J + sum_i r_i grad^2 r_i``, and the
+    covariance drops the second term. That is exact only where the residuals
+    are small or the model is linear, and on these fits the residuals are
+    model mismatch at R^2 ~ 0.94, not noise. Measured 2026-09-29: the shooting
+    integrator is second-order differentiable through its implicit steps
+    (forward-over-forward through `custom_root`, FD-checked to 1e-9), so the
+    exact Hessian costs one such pass and this function reads it against the
+    Gauss-Newton one direction by direction -- the half of fragile 43 that no
+    finite-step rise test sees, because it is about the CURVATURE the interval
+    stands on, not about whether the residual rises.
+
+    Per live singular direction ``v`` of the kept Jacobian columns (widest
+    first, as `solution_geometry` orders them): ``ratio = v^T H v / v^T J^T J v``.
+    One is a linear model; well below one says the quoted interval is too
+    narrow; negative says the point is not a minimum along ``v``. The report
+    also carries the smallest eigenvalue of the exact Hessian on the kept
+    columns and which parameters lean on a flagged direction.
+    """
+    jacobian = np.asarray(jacobian, dtype=float)
+    hessian = np.asarray(hessian, dtype=float)
+    names = list(names)
+    unusable, held = _excluded_columns(jacobian, unusable_extra, at_bounds)
+    excluded = unusable | held
+    norms = np.linalg.norm(np.where(np.isfinite(jacobian), jacobian, 0.0), axis=0)
+    keep = [j for j in range(jacobian.shape[1]) if not excluded[j] and norms[j] > 0.0]
+    report = {"kept": [names[j] for j in keep], "agreement_cut": float(CURVATURE_AGREEMENT)}
+    if len(keep) < 1 or not np.isfinite(hessian[np.ix_(keep, keep)]).all():
+        report.update(ratios=[], min_eigenvalue=None, flagged=[], negative=[],
+                      note="no finite curvature to certify")
+        return report
+    jk = jacobian[:, keep]
+    hk = hessian[np.ix_(keep, keep)]
+    gn = jk.T @ jk
+    _u, sigma, vt = np.linalg.svd(jk, full_matrices=False)
+    top = float(sigma[0]) if sigma[0] > 0 else 0.0
+    ratios, flagged, negative = [], [], []
+    for k in range(len(sigma)):
+        v = vt[k]
+        gn_curv = float(v @ gn @ v)
+        ex_curv = float(v @ hk @ v)
+        ratio = ex_curv / gn_curv if gn_curv > 0 else float("nan")
+        live = top > 0 and sigma[k] / top >= flat_cut
+        ratios.append({"direction": k, "singular_value_relative": float(sigma[k] / top) if top else 0.0,
+                       "ratio_exact_over_gauss_newton": float(ratio), "live": bool(live),
+                       "loadings": {names[keep[i]]: round(float(w), 3)
+                                    for i, w in enumerate(v / np.max(np.abs(v))) if abs(w) > 0.2}})
+        if live and np.isfinite(ratio) and ratio < CURVATURE_AGREEMENT:
+            flagged.append(k)
+        if live and np.isfinite(ratio) and ratio < 0.0:
+            negative.append(k)
+    eig = np.linalg.eigvalsh(0.5 * (hk + hk.T))
+    leaning = sorted({names[keep[i]] for k in flagged
+                      for i, w in enumerate(vt[k] / np.max(np.abs(vt[k]))) if abs(w) > 0.2})
+    report.update(ratios=ratios, min_eigenvalue=float(eig.min()),
+                  flagged=[int(k) for k in flagged], negative=[int(k) for k in negative],
+                  parameters_on_flagged_directions=leaning,
+                  note=("the exact Hessian agrees with Gauss-Newton on every live direction"
+                        if not flagged else
+                        f"{len(flagged)} live direction(s) carry less than {CURVATURE_AGREEMENT:g} "
+                        "of the Gauss-Newton curvature; intervals leaning on them are too narrow"
+                        + (f", and {len(negative)} of them are not minima" if negative else "")))
+    return report

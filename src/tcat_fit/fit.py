@@ -246,6 +246,11 @@ class FitResult:
     #: Worst backward-Euler residual over the fitted trajectory at the optimum
     #: -- the integrator's convergence certificate.
     newton_residual_max: float = None
+    #: scipy's first-order optimality (scaled gradient infinity norm) at the
+    #: returned point. A reduction child that refits BELOW its parent's residual
+    #: says the parent stopped short (notebook 5, ratios 0.53-0.92); this is the
+    #: number that says so before a child has to.
+    optimality: float = None
     #: How many multistarts the admissibility gate refused, of how many ran.
     #: Without these a reader cannot tell a fit where every start converged
     #: from one whose winner is merely the best of what survived -- the gate
@@ -311,6 +316,7 @@ class FitResult:
             "newton_residual_max": (float(self.newton_residual_max)
                                     if self.newton_residual_max is not None
                                     else None),
+            "optimality": (float(self.optimality) if self.optimality is not None else None),
             "multistart_total": int(self.multistart_total),
             "multistart_refused": int(self.multistart_refused),
             "message": self.message,
@@ -318,8 +324,22 @@ class FitResult:
 
 
 def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
-            x0=None, max_nfev=400, pins=None, censoring="ignore", solver=None):
+            x0=None, max_nfev=400, pins=None, censoring="ignore", solver=None,
+            guards=True, simultaneous_options=None):
     """Fit one mechanism to one run. Returns a FitResult.
+
+    ``solver="collocation-simultaneous"`` routes the whole call to the
+    simultaneous transcription (`simultaneous_differential`), which returns a
+    FitResult of the same shape; `simultaneous_options` carries its hashed
+    knobs (`element_s`, `ncp`, `window_s`, `nlp_backend`). Every other solver
+    name is a marching integrator (`integrate.NEWTON_BUDGETS`).
+
+    ``guards=False`` skips the post-fit machinery -- the derivative audit, the
+    guarded covariance, the linearisation and rise checks, the geometry -- and
+    returns a result whose intervals are ABSENT (stderr inf, nothing
+    identifiable, `jacobian_source` "skipped", empty geometry) rather than
+    unverified. For scoring a candidate by its residual only, where the winner
+    is refitted with the guards on before anything reads its intervals.
 
     `fix_log10_scale` holds the scale factor at a value fitted elsewhere -- used
     to fit an anchor temperature first and then refit the others with the shared
@@ -345,6 +365,21 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     `pinned` by name and value, which keeps the provenance visible even though
     it is not yet in the artifact id.
     """
+    # The simultaneous name is compared as a string on purpose: `simultaneous`
+    # imports this module, so importing it here at the top would be circular,
+    # and the name is `simultaneous.SOLVER_NAME`.
+    if solver == "collocation-simultaneous":
+        from . import simultaneous_differential as _sd
+
+        return _sd.fit_run_simultaneous_differential(
+            mech, run, seed_label=seed_label, n_multistart=n_multistart,
+            fix_log10_scale=fix_log10_scale, x0=x0, max_nfev=max_nfev, pins=pins,
+            censoring=censoring, guards=guards, **(simultaneous_options or {}))
+    if simultaneous_options:
+        raise ValueError(
+            f"simultaneous_options {sorted(simultaneous_options)} were passed under the "
+            f"marching solver {solver or _int.DEFAULT_SOLVER!r}, which would ignore them; a "
+            "hashed knob must be READ (fragile 47)")
     _predict, residual_fn, newton_worst = _make_residual(
         mech, run, censoring, solver=solver)
     n_k = mech.n_constants
@@ -476,6 +511,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     # Jacobian, never on whatever the optimiser happened to be holding. The
     # audit costs 4p residual evaluations; the alternative cost two orders of
     # magnitude on every soft interval, silently (measured 2026-08-29).
+    if not guards:
+        return _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names, pack,
+                                 _predict, newton_worst, resid, n_k, free_positions, censoring)
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
                                        np.asarray(best.jac))
     lo_f, hi_f = lo[free_positions], hi[free_positions]
@@ -522,6 +560,15 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     geometry = _derivcheck.solution_geometry(
         audit.jacobian, s2, slot_names_free,
         unusable_extra=refused_columns, at_bounds=active)
+
+    # THE CURVATURE THE INTERVAL STANDS ON. The integrator is second-order
+    # differentiable through its implicit steps (forward-over-forward through
+    # custom_root, measured 2026-09-29), so the exact Hessian of the objective
+    # is one more pass, and derivcheck.curvature_certificate reads it against
+    # the Gauss-Newton one the covariance is built from. Recorded, not gated:
+    # the first B29 re-run measures it.
+    curvature = _curvature_report(residual_fn, pack, best.x, audit.jacobian, s2,
+                                  slot_names_free, refused_columns, active)
 
     denom = np.outer(stderr, stderr)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -587,12 +634,13 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         identifiable=[bool(h < IDENTIFIABLE_HALF_WIDTH_DECADES) and i not in pins
                       for i, h in enumerate(half_width)],
         jacobian_source=audit.jacobian_source,
-        derivative_audit=audit.as_dict(),
+        derivative_audit={**audit.as_dict(), "curvature": curvature},
         beyond_linearization=[bool(v) for v in full_beyond],
         direction_half_widths=direction_half_widths,
         direction_rises=direction_rises,
         geometry=geometry,
         newton_residual_max=newton_worst(pack(best.x)),
+        optimality=float(best.optimality),
         multistart_total=len(starts),
         multistart_refused=len(inadmissible),
     )
@@ -601,8 +649,59 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     return result
 
 
+def _curvature_report(residual_fn, pack, x_free, jacobian, s2, names, unusable, at_bounds):
+    """`derivcheck.curvature_certificate` on the exact Hessian of 0.5 sum r^2 over
+    the FREE parameters. A Hessian that cannot be formed (a non-finite second
+    derivative at a stiff corner) is reported as such rather than raised: the
+    certificate is evidence about the intervals, not a gate on the fit."""
+    def half_sse(free):
+        r = residual_fn(pack(free))
+        return 0.5 * jnp.sum(r * r)
+
+    try:
+        hessian = np.asarray(jax.jacfwd(jax.jacfwd(half_sse))(jnp.asarray(x_free, dtype=float)))
+    except Exception as exc:  # noqa: BLE001 -- a report field, never a crash
+        return {"kept": [], "ratios": [], "min_eigenvalue": None, "flagged": [], "negative": [],
+                "note": f"the exact Hessian could not be formed: {type(exc).__name__}: {exc}"}
+    return _derivcheck.curvature_certificate(hessian, jacobian, s2, names,
+                                             unusable_extra=unusable, at_bounds=at_bounds)
+
+
+def _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names, pack,
+                      _predict, newton_worst, resid, n_k, free_positions, censoring):
+    """A FitResult with the point estimate and residual only; every interval absent."""
+    observed = np.asarray(run.observed)
+    plain = np.asarray(_predict(pack(best.x))) - observed
+    ss_res = float(plain @ plain)
+    ss_tot = float(((observed - observed.mean()) ** 2).sum())
+    full_values = np.asarray(pack(best.x))
+    stderr = np.full(n_k + 1, np.inf)
+    stderr[[i for i in range(n_k + 1) if i not in free_positions]] = 0.0
+    return FitResult(
+        spec_id=mech.spec_id, label=run.label, temperature_K=run.temperature_K,
+        log10_k=full_values[:n_k], log10_k_stderr=stderr[:n_k],
+        log10_scale=float(full_values[n_k]),
+        r_squared=1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan"),
+        n_points=len(observed), correlation=np.zeros((len(free_positions),) * 2),
+        converged=bool(best.success), covariance=np.full((n_k + 1, n_k + 1), np.nan),
+        log10_scale_stderr=float(stderr[n_k]), scale_was_free=bool(n_k not in pins),
+        pinned_indices=sorted(pins), pinned={slot_names[i]: pins[i] for i in sorted(pins)},
+        residual_sum_of_squares=ss_res, objective_sum_of_squares=float(resid @ resid),
+        censoring=censoring, constant_names=mech.constant_names, message=str(best.message),
+        identifiable=[False] * n_k, jacobian_source="skipped",
+        derivative_audit={"verdict": "skipped"},
+        beyond_linearization=[True] * (n_k + 1), direction_half_widths=[], direction_rises=[],
+        geometry={"free": [], "refused_by_guard": [], "null_columns": [], "flat_directions": [],
+                  "note": "guards skipped: a scoring fit, no intervals"},
+        newton_residual_max=newton_worst(pack(best.x)),
+        optimality=float(best.optimality),
+        multistart_total=len(starts), multistart_refused=len(inadmissible),
+    )
+
+
 def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
-                 censoring="ignore", seeds=None, solver=None):
+                 censoring="ignore", seeds=None, solver=None, guards=True,
+                 simultaneous_options=None):
     """Fit one mechanism to every run, sharing one site-count scale factor.
 
     The anchor run is fitted with the scale free; the others are then refitted
@@ -630,7 +729,8 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
     anchor = fit_run(mech, runs[anchor_index],
                      x0=None if seeds is None else [seeds[anchor_index]],
                      n_multistart=n_multistart,
-                     max_nfev=max_nfev, censoring=censoring, solver=solver)
+                     max_nfev=max_nfev, censoring=censoring, solver=solver, guards=guards,
+                     simultaneous_options=simultaneous_options)
     results = {anchor_index: anchor}
 
     order = sorted(range(len(runs)),
@@ -645,7 +745,8 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
         results[i] = fit_run(
             mech, runs[i], x0=x0, fix_log10_scale=anchor.log10_scale,
             n_multistart=max(2, n_multistart // 2), max_nfev=max_nfev,
-            censoring=censoring, solver=solver,
+            censoring=censoring, solver=solver, guards=guards,
+            simultaneous_options=simultaneous_options,
         )
 
     return [results[i] for i in range(len(runs))], anchor.log10_scale

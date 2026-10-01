@@ -65,6 +65,7 @@ import numpy as np
 
 from tcat_kinetics import axial as _ax
 from tcat_kinetics import data as _data
+from tcat_kinetics import mechanism as _mech_mod
 from . import fit as _fit
 
 LN10 = float(np.log(10.0))
@@ -251,6 +252,11 @@ def _step_rates(mech, k_lin, theta_node, activity_node):
     elimination is what keeps the collocation system square in the free
     trajectory variables, which the covariance below relies on).
     """
+    # Reads the slots directly (never through `compile_rhs`), so it carries the
+    # refusal itself: an equilibrated step's rate is a multiplier, not an
+    # expression, and this transcription has no algebraic variable for it.
+    _mech_mod.require_kinetic_steps(mech, "the simultaneous transcription (_step_rates)")
+    _mech_mod.require_mass_action_rates(mech, "the simultaneous transcription (_step_rates)")
     gas_index = {name: i for i, name in enumerate(mech.gas)}
     theta_v = 1.0
     for expr in theta_node:
