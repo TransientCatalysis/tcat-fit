@@ -15,7 +15,7 @@ jobs:
     env:
       TCAT_STANDARD_EXAMPLES: ${{ github.workspace }}/../tcat-data-standard/examples
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Define tcat_ref (sibling branch matching)
         # Repository-local code, and NO credential in this step: it only writes the
         # function; the install steps that call it already hold HUB_TOKEN.
