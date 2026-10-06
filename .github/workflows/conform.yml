@@ -33,7 +33,11 @@ jobs:
             if [ -n "${HUB_TOKEN:-}" ]; then
               url="https://x-access-token:${HUB_TOKEN}@github.com/TransientCatalysis/$1.git"
             fi
-            if [ -z "$b" ] || [ "$b" = main ]; then echo main; return 0; fi
+            # Dependabot gives every repository the SAME branch names
+            # (dependabot/github_actions/actions/checkout-7.0.1), so matching one would
+            # install a sibling's own, possibly stale, Dependabot branch instead of main
+            # (measured 2026-10-05: tcat-fit#2 got an old tcat-kinetics).
+            case "$b" in ""|main|dependabot/*) echo main; return 0 ;; esac
             # From OUTSIDE the checkout: actions/checkout writes this repository's own
             # GITHUB_TOKEN into the checkout's local git config as an Authorization
             # extra-header, which git would send instead of the org token in the URL
