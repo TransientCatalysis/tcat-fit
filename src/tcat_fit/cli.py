@@ -712,7 +712,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         x0 = warm_start_for(
             model, dict(zip(mid["constants"], mid["log10_k"])),
             mid["temperature_K"], log10_scale=mid["log10_scale"], unseen=unseen)
-        if unseen:
+        if unseen and model.parameterisation == "tst-detailed-balance":
             ctx.log(f"anchor constants the anchor fit could not see (refused or unidentified), "
                     f"seeded at most {UNSEEN_ANCHOR_MARGIN} decades below a TST anchor: {list(unseen)}")
         ctx.log(f"warm start anchored in {mid.get('label', '?')}")
@@ -873,7 +873,7 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         x0 = warm_start_for(
             model, dict(zip(mid["constants"], mid["log10_k"])),
             mid["temperature_K"], log10_scale=mid["log10_scale"], unseen=unseen)
-        if unseen:
+        if unseen and model.parameterisation == "tst-detailed-balance":
             ctx.log(f"anchor constants the anchor fit could not see (refused or unidentified), "
                     f"seeded at most {UNSEEN_ANCHOR_MARGIN} decades below a TST anchor: {list(unseen)}")
     else:

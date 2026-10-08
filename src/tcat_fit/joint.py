@@ -96,7 +96,11 @@ def warm_start_for(model, fitted_log10k: dict, temperature_K: float, **kwargs):
         return warm_start_tst(model, fitted_log10k, temperature_K,
                               **{k: v for k, v in kwargs.items()
                                  if k in ("barrier_fraction", "log10_scale", "unseen")})
-    return warm_start(model, fitted_log10k, temperature_K, **kwargs)
+    # `unseen` is the TST start's cap; the Arrhenius start has no such argument, and
+    # passing kwargs through unfiltered crashed every anchored Arrhenius fit (tcat-fit#13).
+    return warm_start(model, fitted_log10k, temperature_K,
+                      **{k: v for k, v in kwargs.items()
+                         if k in ("ea_kJ", "assumed_dS", "fallback_dG_J", "log10_scale")})
 
 
 def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
