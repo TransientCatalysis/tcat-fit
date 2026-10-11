@@ -767,12 +767,32 @@ def quadratic_validity(residual, theta, jacobian, s2, *, unusable_extra=(),
 
 #: A singular value below this fraction of the leading one is a flat direction.
 #: Matches the cut the PSU session's `robust_workflow.geometry` uses, so the two
-#: reactor models describe their manifolds on the same scale.
+#: reactor models describe their manifolds on the same scale. Since 2026-10-11 it
+#: is applied to the COLUMN-SCALED spectrum (see `solution_geometry`); the PSU
+#: session's unscaled one is still reported, as `singular_values_relative_unscaled`.
 FLAT_DIRECTION_CUT = 0.05
+
+#: The rank is ROBUST when the singular values across the cut are at least this
+#: far apart. On the joint parent of tcat-campaign-coox#28 (x86) the two values
+#: straddling 0.05 were 0.059 and 0.031, a ratio of 1.9, and the rank flipped
+#: between machines; on the laptop the gap at the cut was 6.8.
+RANK_GAP_MIN = 3.0
+
+#: Below this relative singular value a direction is NUMERICALLY null: under
+#: sqrt(machine epsilon), double precision on J^T J cannot resolve it, and where an
+#: optimiser stops along it is set by last-bit arithmetic (#28: four or five of
+#: fourteen such directions, sigma_min / sigma_max ~ 1e-22).
+NUMERICALLY_NULL = float(np.sqrt(np.finfo(float).eps))
+
+#: A parameter within this fraction of its box width of a bound is reported as
+#: NEAR it, whether or not it is close enough (the fitters' absolute 1e-3) to be
+#: held there. #28: `log10_scale` sat on its bound on x86 and just off it on the
+#: laptop, and that discrete difference renormalised the whole spectrum.
+NEAR_BOUND_FRACTION = 0.01
 
 
 def solution_geometry(jacobian, s2, names, *, unusable_extra=(), at_bounds=(),
-                      flat_cut=FLAT_DIRECTION_CUT):
+                      flat_cut=FLAT_DIRECTION_CUT, theta=None, lower=None, upper=None):
     """The local manifold structure at a solution -- computed ONCE, here.
 
     WHY THIS EXISTS AS ONE FUNCTION. Until 2026-09-07 the fit and the design each
@@ -796,6 +816,19 @@ def solution_geometry(jacobian, s2, names, *, unusable_extra=(), at_bounds=(),
     sequential ordering answering a different question (which parameter to add
     next), and which stays reported alongside rather than folded in. One free
     set, two readings of order.
+
+    THE RANK IS COLUMN-SCALED (PI, 2026-10-11, tcat-campaign-coox#28). It used to
+    be read off the raw spectrum relative to sigma_max, so it moved whenever one
+    dominant column entered or left the free set: `log10_scale` landing on its
+    bound on x86 (and so being held) lifted sigma_2/sigma_max from 0.135 to 0.761
+    and the rank from 2 to 4, with predictions equal to five digits. Each free
+    column is now scaled to unit norm before the decomposition, so no single
+    column sets the scale for the rest; `flat_directions` are mapped back to
+    parameter space (J D^-1 v = 0 means J (D^-1 v) = 0), so a loading still
+    reads as "these constants trade off". Reported beside the rank: the gap
+    across the cut and `rank_robust`, the count of numerically null directions,
+    and (given `theta`, `lower`, `upper` in the same column order) every
+    parameter near a bound, held or not.
     """
     jacobian = np.asarray(jacobian, dtype=float)
     names = list(names)
@@ -810,7 +843,10 @@ def solution_geometry(jacobian, s2, names, *, unusable_extra=(), at_bounds=(),
         "refused_by_guard": [names[j] for j in range(len(names)) if excluded[j]],
         "null_columns": [names[j] for j in range(len(names)) if null[j]],
         "flat_cut": float(flat_cut),
+        "rank_basis": "column-scaled",
     }
+    if theta is not None and lower is not None and upper is not None:
+        report["near_bounds"] = _near_bounds(names, theta, lower, upper, held)
     if len(free) < 2:
         report.update(rank=len(free), n_flat=0, singular_values_relative=[],
                       flat_directions=[],
@@ -826,24 +862,48 @@ def solution_geometry(jacobian, s2, names, *, unusable_extra=(), at_bounds=(),
                       note="the free block is not finite; no decomposition possible")
         return report
 
-    _u, sigma, vt = np.linalg.svd(block, full_matrices=False)
+    scale = norms[free]
+    _u, sigma, vt = np.linalg.svd(block / scale, full_matrices=False)
     top = float(sigma[0]) if len(sigma) and sigma[0] > 0 else 0.0
     rel = (sigma / top) if top > 0 else np.zeros_like(sigma)
     flat = rel < flat_cut
+    rank = int((~flat).sum())
+    raw = np.linalg.svd(block, compute_uv=False)
+    gap = float(rel[rank - 1] / rel[rank]) if 0 < rank < len(rel) and rel[rank] > 0 else float("inf")
+    directions = []
+    for k in np.where(flat)[0]:
+        v = vt[k] / scale                             # back to parameter space
+        v = v / np.max(np.abs(v))
+        directions.append({names[free[i]]: round(float(w), 3) for i, w in enumerate(v) if abs(w) > 0.2})
     report.update(
-        rank=int((~flat).sum()),
+        rank=rank,
         n_flat=int(flat.sum()),
         singular_values_relative=[float(v) for v in rel],
+        singular_values_relative_unscaled=[float(v) for v in raw / raw[0]] if raw[0] > 0 else [],
+        gap_ratio=gap,
+        rank_robust=bool(gap >= RANK_GAP_MIN),
+        n_numerically_null=int((rel < NUMERICALLY_NULL).sum()),
         # WHAT each flat direction is made of, which is the part a reader can
         # act on: "these three constants trade off against each other" is a
         # statement about the chemistry, where "the rank is 5" is not.
-        flat_directions=[
-            {names[free[i]]: round(float(w), 3)
-             for i, w in enumerate(vt[k] / np.max(np.abs(vt[k])))
-             if abs(w) > 0.2}
-            for k in np.where(flat)[0]],
+        flat_directions=directions,
     )
     return report
+
+
+def _near_bounds(names, theta, lower, upper, held, fraction=NEAR_BOUND_FRACTION):
+    """Every parameter within `fraction` of its box width of a bound, held or not."""
+    out = []
+    for j, (n, v, lo, hi) in enumerate(zip(names, theta, lower, upper)):
+        v, lo, hi = float(v), float(lo), float(hi)
+        width = hi - lo
+        if not (np.isfinite(width) and width > 0):
+            continue
+        side, gap = ("lower", v - lo) if v - lo <= hi - v else ("upper", hi - v)
+        if gap / width <= fraction:
+            out.append({"parameter": n, "bound": side, "fraction": float(gap / width),
+                        "held": bool(held[j])})
+    return out
 
 
 def determined_directions(jacobian, s2, names,

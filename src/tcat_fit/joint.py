@@ -955,7 +955,8 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     # describes is the defect it exists to prevent.
     geometry = _derivcheck.solution_geometry(
         audit.jacobian, s2, [model.names[i] for i in free_positions],
-        unusable_extra=refused_columns, at_bounds=active)
+        unusable_extra=refused_columns, at_bounds=active,
+        theta=np.asarray(best.x), lower=lower, upper=upper)
     # The exact Hessian against the Gauss-Newton one, per live direction (see
     # fit._curvature_report and derivcheck.curvature_certificate).
     curvature = _fit._curvature_report(residual, pack, np.asarray(best.x), audit.jacobian, s2,
