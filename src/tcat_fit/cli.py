@@ -340,7 +340,17 @@ def _fit(ctx: RunContext) -> None:
     for index in range(1, len(ctx.inputs)):
         directory = ctx.input_path(index)
         if not (directory / "dataset.json").exists() \
+                and (directory / "reduce-report.json").exists():
+            if anchor_report is not None:
+                raise ToolError("this fit was given two seeds (a fit anchor and a parent seed, "
+                                "or two of either); pass one")
+            anchor_report = _parent_seed(ctx, index, directory, spec_document)
+            continue
+        if not (directory / "dataset.json").exists() \
                 and (directory / "report.json").exists():
+            if anchor_report is not None:
+                raise ToolError("this fit was given two seeds (a fit anchor and a parent seed, "
+                                "or two of either); pass one")
             anchor_report = json.loads(
                 (directory / "report.json").read_text(encoding="utf-8"))
             ctx.log(f"warm-start anchor: {ctx.inputs[index]}")
@@ -922,10 +932,15 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         # A JOINT anchor: the parent of a reduced mechanism, fitted jointly.
         # The child starts at the parent's optimum through its parameter
         # lineage -- the embedding point in the joint space (joint.warm_start_from_parent).
-        parent_dir = next(ctx.input_path(i) for i in range(1, len(ctx.inputs))
-                          if (ctx.input_path(i) / "report.json").exists()
-                          and not (ctx.input_path(i) / "dataset.json").exists())
-        parent_mech = mech_mod.from_document(_parent_spec_document(ctx, parent_dir))
+        # A PARENT SEED (contract 0.8.0) is already in THIS specification's
+        # coordinates (`seed_of` was checked against it), so its "parent" is mech.
+        if anchor_report.get("kind") == PARENT_SEED_KIND:
+            parent_mech = mech
+        else:
+            parent_dir = next(ctx.input_path(i) for i in range(1, len(ctx.inputs))
+                              if (ctx.input_path(i) / "report.json").exists()
+                              and not (ctx.input_path(i) / "dataset.json").exists())
+            parent_mech = mech_mod.from_document(_parent_spec_document(ctx, parent_dir))
         parent_model = build_from_spec(parent_mech, runs, solver=joint_solver)
         if list(parent_model.names) != list(anchor_report["parameters"]):
             raise ToolError(
@@ -1074,6 +1089,45 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
 
     _write_joint_ensemble(ctx, mech, model, result)
     _write_joint_model(ctx, mech, model, result, tau, dataset_documents)
+
+
+#: The document tcat-reduce writes when a rung stops `parent-not-optimal`.
+PARENT_SEED_FILE = "parent-seed.json"
+PARENT_SEED_KIND = "parent-seed"
+
+
+def _parent_seed(ctx, index: int, directory, spec_document: dict) -> dict:
+    """A tcat-reduce artifact as this fit's seed (contract 0.8.0, `parent_seed`).
+
+    A rung that stops `parent-not-optimal` found a point where the parent fits
+    better than at its reported optimum; tcat-reduce writes it as
+    `parent-seed.json` in the SHAPE of a fit report's anchor, so it is read by the
+    anchor's own code below and the refit's provenance cites the rung
+    (tcat-campaign-coox#28; PI, 2026-10-12). Refused by name when the reduce
+    artifact carries no seed, or seeds another specification: a point in one
+    mechanism's coordinates is not a start for another's.
+    """
+    path = directory / PARENT_SEED_FILE
+    if not path.is_file():
+        raise ToolError(
+            f"input {index} ({ctx.inputs[index]}) is a tcat-reduce artifact with no "
+            f"{PARENT_SEED_FILE}: only a rung that stopped `parent-not-optimal` carries a seed. "
+            "To fit a reduced specification, pass the reduce artifact as input 0 instead.")
+    seed = json.loads(path.read_text(encoding="utf-8"))
+    want = spec_document.get("spec_id")
+    if seed.get("seed_of") != want:
+        raise ToolError(
+            f"input {index} ({ctx.inputs[index]}) seeds {seed.get('seed_of')!r}, but this fit's "
+            f"specification is {want!r}; a parent seed starts the refit of the parent it was "
+            "found against, and of nothing else.")
+    if seed.get("seed_of_artifact") and seed["seed_of_artifact"] != ctx.inputs[0]:
+        raise ToolError(
+            f"input {index} ({ctx.inputs[index]}) seeds artifact {seed['seed_of_artifact']}, "
+            f"but input 0 is {ctx.inputs[0]}; pass the specification the rung reduced.")
+    ctx.log(f"parent seed: {ctx.inputs[index]} (rung {seed.get('from_rung')}, "
+            f"{seed.get('move')}{tuple(seed.get('steps') or ())} fitted {seed.get('child_ratio')} "
+            "of the parent's residual)")
+    return {**seed, "kind": PARENT_SEED_KIND}
 
 
 def _parent_spec_document(ctx, parent_dir) -> dict:
