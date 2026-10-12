@@ -117,6 +117,39 @@ def restart_at_winner(residual, x, jac, bounds, max_nfev, log=None):
     return polish
 
 
+#: What each solver's stop code says about the fit. `least_squares`: 0 is the
+#: budget, 1-4 its tolerances; trust-constr (the constrained polish): 0 is the
+#: budget, 1-2 its tolerances.
+_STOP_CODES = {
+    "least_squares": {-1: "improper input", 0: "max_nfev reached", 1: "gtol", 2: "ftol",
+                      3: "xtol", 4: "ftol and xtol"},
+    "trust-constr": {0: "maxiter reached", 1: "gtol", 2: "xtol", 3: "callback"},
+}
+
+
+def descent_record(sol, max_nfev, method="least_squares", **extra) -> dict:
+    """How the descent that produced a reported optimum stopped.
+
+    Without it a budget-terminated fit and a converged one are indistinguishable
+    in an artifact (tcat-campaign-coox#28: the 50-evaluation scoring descent of a
+    reduction ladder decided a verdict, and nothing recorded that it had run out).
+    `budget_exhausted` is the status saying the solver stopped on its budget rather
+    than on a tolerance; `stop` names which. Reporting only: nothing here is hashed.
+    """
+    status = getattr(sol, "status", None)
+    status = int(status) if status is not None else None
+    nfev = getattr(sol, "nfev", None)
+    return {
+        "method": method,
+        "nfev": int(nfev) if nfev is not None else None,
+        "max_nfev": int(max_nfev),
+        "status": status,
+        "stop": _STOP_CODES.get(method, {}).get(status, str(getattr(sol, "message", ""))),
+        "budget_exhausted": status == 0,
+        **extra,
+    }
+
+
 def resolve_pins(mech, pins, *, scale_position=None):
     """Map a `pins` mapping onto parameter POSITIONS, refusing what cannot hold.
 
@@ -224,6 +257,9 @@ class FitResult:
     #: 95% half-width of every live singular direction, widest first, in
     #: decades. The evidence behind the mask above.
     direction_half_widths: list = field(default_factory=list)
+    #: How the winning descent stopped (`descent_record`): nfev, the solver's
+    #: status and its meaning, and whether the budget ran out.
+    descent: dict = field(default_factory=dict)
     #: Which Jacobian the covariance was built on, and the evidence: the
     #: mint-time derivative audit (derivcheck.audit_jacobian).
     #: "ad-verified"  -- finite differences corroborated the AD tangents at the
@@ -319,6 +355,7 @@ class FitResult:
             "optimality": (float(self.optimality) if self.optimality is not None else None),
             "multistart_total": int(self.multistart_total),
             "multistart_refused": int(self.multistart_refused),
+            "descent": dict(self.descent),
             "message": self.message,
         }
 
@@ -512,8 +549,11 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     # audit costs 4p residual evaluations; the alternative cost two orders of
     # magnitude on every soft interval, silently (measured 2026-08-29).
     if not guards:
-        return _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names, pack,
-                                 _predict, newton_worst, resid, n_k, free_positions, censoring)
+        unguarded = _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names,
+                                      pack, _predict, newton_worst, resid, n_k, free_positions,
+                                      censoring)
+        unguarded.descent = descent_record(best, max_nfev)
+        return unguarded
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
                                        np.asarray(best.jac))
     lo_f, hi_f = lo[free_positions], hi[free_positions]
@@ -644,6 +684,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         optimality=float(best.optimality),
         multistart_total=len(starts),
         multistart_refused=len(inadmissible),
+        descent=descent_record(best, max_nfev),
     )
     if mech.derived_names:
         result.derived_constants = _thermo.derived_constants_report(mech, result)
