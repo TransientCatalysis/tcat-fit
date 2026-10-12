@@ -567,6 +567,10 @@ class JointFitResult:
     #: Linear constraints (the model's `constraint_names`) holding with equality at
     #: the optimum: the covariance is conditioned on them, as a parameter at its bound.
     active_constraints: list = field(default_factory=list)
+    #: How the descent that produced the reported optimum stopped
+    #: (`fit.descent_record`): the winning start's least_squares, its trust-constr
+    #: polish, or the last restart that improved it (`restart_round`).
+    descent: dict = field(default_factory=dict)
 
     def stderr(self, tau: float = 1.0) -> np.ndarray:
         """Marginal errors, inflated by the residual autocorrelation time.
@@ -668,7 +672,8 @@ def _constrained_least_squares(residual_np, jac_np, x0, lower, upper, A, b, max_
     r = residual_np(x)
     return SimpleNamespace(x=x, fun=r, jac=np.asarray(jac_np(x)), cost=0.5 * float(r @ r),
                            optimality=float(res.optimality), success=res.status in (1, 2),
-                           message=f"trust-constr: {res.message}", status=res.status)
+                           message=f"trust-constr: {res.message}", status=res.status,
+                           nfev=int(getattr(res, "nfev", 0) or 0))
 
 
 def _condition_on(cov, A):
@@ -820,6 +825,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     certify = lambda free: certificate(pack(jnp.asarray(free)))
     admissible = lambda c: np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE
     best, costs, refused, errors = None, [], [], []
+    descent = {}
     for i, start in enumerate(starts):
         start_point[0] = np.asarray(start, dtype=float)
         try:
@@ -831,12 +837,13 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
             sol = optimize.least_squares(residual_np, start, jac=jac_np,
                                          bounds=(lower, upper),
                                          x_scale="jac", max_nfev=max_nfev)
+            method = "least_squares"
             if constraints is not None and np.isfinite(sol.cost) and \
                     np.min(constraints[0] @ sol.x - constraints[1]) < CONSTRAINT_POLISH_SLACK:
                 polished = _constrained_least_squares(residual_np, jac_np, sol.x, lower, upper,
                                                       *constraints, max_nfev)
                 if np.isfinite(polished.cost) and polished.cost <= sol.cost:
-                    sol = polished
+                    sol, method = polished, "trust-constr"
         except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
             costs.append(float("nan"))
             errors.append(f"start {i}: {type(exc).__name__}: {exc}")
@@ -850,6 +857,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
             continue
         if best is None or sol.cost < best.cost:
             best = sol
+            descent = _fit.descent_record(sol, max_nfev, method, start=i)
     if best is None:
         if refused:
             raise RuntimeError(
@@ -875,6 +883,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
             pinned={n_: float(v) for n_, v in sorted(held.items())},
             per_run_r2=per_run_r2, rss=float(resid @ resid), n_points=n,
             converged=bool(best.success), message=str(best.message),
+            descent=descent,
             newton_residual_max=certificate(jnp.asarray(theta_full)),
             optimality=float(best.optimality),
             n_starts_tried=len(starts), start_costs=costs, rejected_steps=rejected_steps[0],
@@ -910,6 +919,8 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         gain = (best.cost - polish.cost) / max(best.cost, 1e-300)
         best = polish
         n_restarts += 1
+        descent = _fit.descent_record(polish, max(max_nfev // 2, 50), "least_squares",
+                                      restart_round=n_restarts)
         if gain < RESTART_STOP_RTOL:
             break
 
@@ -1008,6 +1019,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         optimality=float(best.optimality),
         n_restarts=n_restarts,
         active_constraints=active_constraints,
+        descent=descent,
     )
 
 
