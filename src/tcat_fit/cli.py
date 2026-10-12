@@ -31,6 +31,7 @@ from tcat_tool.sdk.ensemble import Ensemble
 from . import axial_fit as axial_fit_mod, fit as fitting, product
 from . import simultaneous as simultaneous_mod
 from . import simultaneous_differential as simdiff_mod
+from . import probe as _probe
 from tcat_kinetics import data, integrate as _int, mechanism as mech_mod
 from tcat_kinetics._cli import _short_name  # noqa: F401
 
@@ -157,6 +158,11 @@ def _fit_hashed(args, params: dict) -> dict:
     # (one id for two computations), just cheaper.
     if out.get("start") == "best":
         del out["start"]
+    # `jitter_probe` (contract 0.7.0) is hashed when it runs: it adds a block to
+    # the report and may mark the run stochastic. 0 and absent are one
+    # computation under one id, so every fit minted before it keeps its id.
+    if "jitter_probe" in out and int(out["jitter_probe"] or 0) == 0:
+        del out["jitter_probe"]
     # `channels` is hashed only when passed, and the default spelling is removed
     # so an explicit channels=co2 and an unstated one are the SAME computation
     # under the same id -- exactly the start=best canonicalisation. It is not
@@ -471,8 +477,68 @@ def _fit(ctx: RunContext) -> None:
         ctx.log(f"{r.label}: R2={r.r_squared:.4f}, "
                 f"{sum(r.identifiable)}/{mech.n_constants} identifiable")
 
-    _write_ensemble(ctx, mech, results, log10_scale)
+    jitter = _probe_per_run(ctx, mech, runs, results, log10_scale, censoring, solver,
+                            simultaneous_options or None)
+    _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=jitter)
     _write_model(ctx, mech, results, log10_scale, dataset_documents)
+
+
+def _jitter_k(ctx) -> int:
+    return int(ctx.parameters.get("jitter_probe", 0) or 0)
+
+
+def _probe_per_run(ctx, mech, runs, results, log10_scale, censoring, solver, simultaneous_options):
+    """`jitter_probe=k`: k guarded descents per run from its optimum, nudged by
+    1e-10, compared on rank, held bounds and the identifiable flags (see
+    `probe`). None when not asked for, so the report is unchanged."""
+    k = _jitter_k(ctx)
+    if k <= 0:
+        return None
+    kb = fitting.constant_bounds(mech)
+    lower = np.concatenate([kb[:, 0], [-np.inf]])
+    upper = np.concatenate([kb[:, 1], [np.inf]])
+    max_nfev = int(ctx.parameters.get("max_nfev", 600))
+    per_run = {}
+    for run, r in zip(runs, results):
+        x = np.concatenate([np.asarray(r.log10_k, dtype=float), [float(r.log10_scale)]])
+
+        def descend(x0, run=run, r=r):
+            out = fitting.fit_run(
+                mech, run, x0=[x0], n_multistart=1, max_nfev=max_nfev,
+                # the anchor run fitted its scale; the others held the anchor's
+                fix_log10_scale=None if r.scale_was_free else log10_scale,
+                censoring=censoring, solver=solver, guards=True,
+                simultaneous_options=simultaneous_options,
+                seed_label=f"{mech.spec_id}:{run.label}:jitter-probe")
+            return _probe.summary(out.geometry, dict(zip(out.free_parameter_names, out.identifiable)))
+
+        base = _probe.summary(r.geometry, dict(zip(r.free_parameter_names, r.identifiable)))
+        per_run[run.label] = _probe.run(k, x, base, descend, f"{mech.spec_id}:{run.label}",
+                                        lower, upper, log=ctx.log)
+    block = _probe.merge(per_run, verdict="identifiable")
+    _probe.apply(ctx, block, log=ctx.log)
+    return block
+
+
+def _probe_joint(ctx, mech, model, result, max_nfev):
+    """The joint path's probe: k guarded `fit_joint` descents from the optimum,
+    compared on rank, held bounds and the linearisation flags."""
+    k = _jitter_k(ctx)
+    if k <= 0:
+        return None
+
+    def summarize(res):
+        return _probe.summary(res.geometry, dict(zip(res.names, res.beyond_linearization)))
+
+    def descend(x0):
+        return summarize(fit_joint(model, x0, n_multistart=1, max_nfev=max_nfev,
+                                   seed_label=f"{mech.spec_id}:jitter-probe"))
+
+    one = _probe.run(k, np.asarray(result.theta, dtype=float), summarize(result), descend,
+                     mech.spec_id, model.lower, model.upper, log=ctx.log)
+    block = _probe.merge({"joint": one}, verdict="beyond_linearization")
+    _probe.apply(ctx, block, log=ctx.log)
+    return block
 
 
 def _simultaneous_options(ctx) -> dict:
@@ -939,11 +1005,13 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
 
     feed_o2 = float(np.mean([np.asarray(r.y)[:, list(mech.gas).index("O2")].mean()
                              for r in runs]))
+    jitter = _probe_joint(ctx, mech, model, result, max_nfev)
 
     (ctx.workdir / "report.json").write_text(json.dumps({
         "spec_id": mech.spec_id,
         "parameterisation": model.parameterisation,
         "gas_parents": model.gas_parents,
+        **({"jitter_probe": jitter} if jitter else {}),
         "gas_data_source": mech.document["thermodynamics"]["gas_data_source"],
         "parameters": list(result.names),
         "theta": [float(v) for v in result.theta],
@@ -1249,7 +1317,7 @@ def _draw_laplace(rng, anchor, *, n_samples):
     return mean[None, :] + draws
 
 
-def _write_ensemble(ctx, mech, results, log10_scale):
+def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
     """Emit the uncertainty ensemble, plus a per-run report beside it."""
     anchor = max(results, key=lambda r: r.temperature_K)
     declared_units = {p["name"]: p.get("units")
@@ -1347,6 +1415,7 @@ def _write_ensemble(ctx, mech, results, log10_scale):
         "constants": list(mech.constant_names),
         "shared_log10_scale": float(log10_scale),
         "runs": [r.as_dict() for r in results],
+        **({"jitter_probe": jitter_probe} if jitter_probe else {}),
         "arrhenius": [
             a for a in (fitting.arrhenius(results, i)
                         for i in range(mech.n_constants)) if a
@@ -1383,6 +1452,10 @@ FIT = Tool(
     hashed_parameters=_fit_hashed,
     artifact_name=_fit_name,
     default_durability="durable",
+    # One id, one set of bytes -- unless a run's jitter probe finds its geometry
+    # machine-sensitive, in which case THAT run is minted stochastic
+    # (`probe.apply`; tcat-tool-standard#22, stage 2).
+    determinism="deterministic",
     notes="tcat-campaign-coox. Eight-constant variant; see mechanism.py.",
 )
 
