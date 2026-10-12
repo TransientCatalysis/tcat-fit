@@ -29,7 +29,7 @@ dev = ["pytest>=7"]
 # The canonical implementation of a declared tool claims the bare name; a competing
 # implementation takes a suffix (tcat-fit-<lab>) and registers beside it in the
 # hub declaration. tcat-conform takes --as to say which declaration is implemented.
-tcat-fit = "tcat_fit.cli:fit_main"
+tcat-fit = "tcat_fit._entry:fit_main"   # refuses by name without the [fit] extra (#15)
 
 [project.urls]
 Homepage = "https://github.com/TransientCatalysis/tcat-fit"
