@@ -516,11 +516,18 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
     for run in runs:
         entry = by_T.get(round(run.temperature_K, 3))
         if entry is None:
-            raise ToolError(
-                f"the anchor fit has no run at {run.temperature_K - 273.15:.0f} C, "
-                f"so {run.label} has nothing to embed. Anchor and data must "
-                "cover the same temperatures."
-            )
+            # No run at this temperature: embed from the anchor's NEAREST one.
+            # A neighbouring temperature's optimum is the seeding family the
+            # campaign chains through (tcat-campaign-coox#29: cold starts found
+            # nothing usable on B29 run 4), and the embedding is the same
+            # deterministic copy by constant name; the fit then measures what
+            # the temperature step costs rather than where a cold multistart
+            # happened to land. Until contract 0.7.0 this refused.
+            nearest = min(by_T, key=lambda t: abs(t - run.temperature_K))
+            entry = by_T[nearest]
+            ctx.log(f"the anchor fit has no run at {run.temperature_K - 273.15:.0f} C; "
+                    f"{run.label} embeds from its nearest, {nearest - 273.15:.0f} C "
+                    f"({abs(nearest - run.temperature_K):.0f} K away)")
         anchor_k = dict(zip(entry["constants"], entry["log10_k"]))
         # A reduced mechanism records how each of its constants relates to its
         # parent's (`extensions.parameter_lineage`, written by tcat-reduce):
