@@ -559,7 +559,8 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     slot_names_free = [slot_names[i] for i in free_positions]
     geometry = _derivcheck.solution_geometry(
         audit.jacobian, s2, slot_names_free,
-        unusable_extra=refused_columns, at_bounds=active)
+        unusable_extra=refused_columns, at_bounds=active,
+        theta=best.x, lower=lo_f, upper=hi_f)
 
     # THE CURVATURE THE INTERVAL STANDS ON. The integrator is second-order
     # differentiable through its implicit steps (forward-over-forward through
