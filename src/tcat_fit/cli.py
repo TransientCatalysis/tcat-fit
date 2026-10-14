@@ -378,12 +378,9 @@ def _fit(ctx: RunContext) -> None:
     # a clean surface (data.window). Hashed like every parameter, and READ here or
     # refused (fragile 47).
     start_time, end_time = ctx.parameters.get("start_time"), ctx.parameters.get("end_time")
-    if start_time is not None or end_time is not None:
-        if reactor_block:
-            raise ToolError(
-                "start_time/end_time are implemented for the differential (gradientless) "
-                "reactor; the axial bed's inlet reconstruction and transcription window "
-                "differently (window_s)")
+    # On the bed the window is applied in `axial_fit.prepare` (the inlet is
+    # reconstructed over the whole record first, then cut), so it is carried there.
+    if (start_time is not None or end_time is not None) and not reactor_block:
         try:
             runs = [data.window(r, None if start_time is None else float(start_time),
                                 None if end_time is None else float(end_time)) for r in runs]
@@ -663,6 +660,20 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
     return seeds
 
 
+def _axial_window(ctx) -> dict:
+    """`start_time` / `end_time` as `axial_fit.prepare` keywords (hashed; read here)."""
+    return {name: float(ctx.parameters[name]) for name in ("start_time", "end_time")
+            if ctx.parameters.get(name) is not None}
+
+
+def _window_note(prepared) -> str:
+    if prepared.score_window is None:
+        return ""
+    t0, t1 = prepared.score_window
+    return (f"; windowed: integrated from {prepared.times[0]:.1f} s (clean bed), "
+            f"scored {t0:.1f}-{t1:.1f} s")
+
+
 def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
                anchor_report):
     """The per-temperature campaign, in the bed.
@@ -703,11 +714,13 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
             prepared.append(axial_fit_mod.prepare(
                 mech, reactor, run, dt, solver=solver,
                 simultaneous_options=simultaneous_options,
-                rtol=float(ctx.parameters.get("rtol", 1e-8))))
+                rtol=float(ctx.parameters.get("rtol", 1e-8)),
+                **_axial_window(ctx)))
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         ctx.log(f"{run.label}: {len(prepared[-1].times)} steps of {dt*1e3:.1f} ms, "
-                f"{prepared[-1].grid.n_nodes} nodes, solver {solver}")
+                f"{prepared[-1].grid.n_nodes} nodes, solver {solver}"
+                + _window_note(prepared[-1]))
 
     seeds = None
     if anchor_report is not None:
@@ -743,6 +756,11 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
     report["derivative_audit_verdicts"] = {
         run_entry.get("label", str(i)): run_entry.get("jacobian_source")
         for i, run_entry in enumerate(report.get("runs", []))}
+    report["scoring"] = [
+        axial_fit_mod.scoring_summary(
+            p, axial_fit_mod.per_run_constants(mech, p.run, r.log10_k),
+            axial_fit_mod.FIT_CHANNELS[mode])
+        for p, r in zip(prepared, results)]
     report["scale_note"] = (
         "shared_log10_scale is the BED-COMPUTED physical coupling "
         "log10(N_sites / n_dot_total), reported in the slot the differential "
@@ -783,9 +801,13 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         try:
             prepared.append(axial_fit_mod.prepare(
                 mech, reactor, run, dt, solver=solver,
-                rtol=float(ctx.parameters.get("rtol", 1e-8))))
+                rtol=float(ctx.parameters.get("rtol", 1e-8)),
+                **_axial_window(ctx)))
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
+        note = _window_note(prepared[-1])
+        if note:
+            ctx.log(f"{run.label}:{note}")
 
     if anchor_report is not None and "runs" in anchor_report:
         anchor_runs = sorted(anchor_report["runs"],
@@ -852,6 +874,14 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         "rss": float(result.rss),
         "n_points": int(result.n_points),
         "per_run_r_squared": result.per_run_r2,
+        # Window, stamps and n_eff per run, from one integration at the optimum:
+        # what a gate on this fit is computed from (tcat-reduce#13).
+        "scoring": [
+            axial_fit_mod.scoring_summary(
+                p, 10.0 ** np.asarray(model.log10_constants(
+                    result.theta, p.run.temperature_K, model.gas_terms[i])),
+                axial_fit_mod.FIT_CHANNELS[mode])
+            for i, p in enumerate(prepared)],
         "run_temperatures_K": [float(r.temperature_K) for r in axial_runs],
         "start": start_choice,
         "start_label": start_label,

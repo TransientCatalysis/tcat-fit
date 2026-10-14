@@ -124,6 +124,10 @@ class Prepared:
     #: Transcription knobs for the simultaneous solver (element_s, ncp),
     #: hashed by the tool layer only when passed. Empty for marching solvers.
     simultaneous_options: dict = field(default_factory=dict)
+    #: (start_time, end_time) in the record's clock, s, or None for the whole
+    #: record. Only stamps inside it are scored; `times` then begins
+    #: `data.PULSE_BUFFER_S` before the start, from a clean bed (see `prepare`).
+    score_window: tuple | None = None
 
 
 #: Axial integrator selection, by the tool's hashed `solver` parameter.
@@ -226,8 +230,19 @@ AXIAL_SOLVERS = {
 def prepare(mech, reactor: dict, run: AxialRun, dt: float,
             solver: str = "backward-euler-damped",
             simultaneous_options: dict | None = None,
-            rtol: float | None = None) -> Prepared:
+            rtol: float | None = None,
+            start_time: float | None = None,
+            end_time: float | None = None) -> Prepared:
     """Compile the integrator for one run and reconstruct its inlet.
+
+    `start_time` / `end_time` (s, the record's clock) are the gradientless
+    path's scoring window (`data.window`) carried to the bed: only stamps in
+    the interval are scored, and the bed is integrated from a CLEAN bed
+    `data.PULSE_BUFFER_S` before the start. The inlet is still reconstructed
+    over the whole record and then cut, so the tracer shift sees the same
+    signal with or without a window; the integrators march on row index, so a
+    cut grid needs no other change. The simultaneous transcription windows by
+    its own `window_s` and refuses these.
 
     The residence time used by the tracer shift is the EMPTY-BED time A*L/Q_T --
     the reference implementation's convention, reproduced exactly because the
@@ -245,6 +260,12 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
     # Resolve the solver FIRST, before anything is compiled: an unknown name
     # or an unsupported reactor configuration should fail naming the contract,
     # not an attribute of a half-built preparation.
+    windowed = start_time is not None or end_time is not None
+    if windowed and solver == _sim.SOLVER_NAME:
+        raise ValueError(
+            f"start_time/end_time are not implemented under {_sim.SOLVER_NAME}: the "
+            "transcription windows the record by its own window_s and buffer "
+            "(simultaneous.BUFFER_S); use a marching solver for a scored window")
     if solver == _sim.SOLVER_NAME:
         # The transcription refuses unsupported reactor settings up front.
         _sim.check_supported(mech, reactor)
@@ -323,13 +344,28 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
     c_total = operators["concentration_total"]
     columns = [np.clip(reconstructed.get(name, np.zeros(len(times))), 0.0, None)
                * c_total for name in mech.gas]
-    inlet = jnp.asarray(np.stack(columns, axis=1))
+    inlet = np.stack(columns, axis=1)
+
+    score_window = None
+    if windowed:
+        t0 = float(times[0]) if start_time is None else float(start_time)
+        t1 = float(times[-1]) if end_time is None else float(end_time)
+        if t1 <= t0:
+            raise ValueError(f"{run.label}: end_time {t1} s is not after start_time {t0} s")
+        rows = (times >= t0 - _data.PULSE_BUFFER_S - 1e-9) & (times <= t1 + 1e-9)
+        if rows.sum() < 2:
+            raise ValueError(
+                f"{run.label}: the window {t0}-{t1} s holds no integration step; the "
+                f"record spans {times[0]:.2f}-{times[-1]:.2f} s")
+        times, inlet = times[rows], inlet[rows]
+        score_window = (t0, t1)
 
     theta0, c0 = _ax.clean_bed(mech, grid)
-    return Prepared(run=run, times=times, inlet=inlet, outlet=outlet,
+    return Prepared(run=run, times=times, inlet=jnp.asarray(inlet), outlet=outlet,
                     integrate=integrate, theta0=theta0, c0=c0, grid=grid,
                     solver=solver, operators=operators,
-                    simultaneous_options=dict(simultaneous_options or {}))
+                    simultaneous_options=dict(simultaneous_options or {}),
+                    score_window=score_window)
 
 
 def _observations(prepared: Prepared, channel_names, censoring: str):
@@ -338,7 +374,8 @@ def _observations(prepared: Prepared, channel_names, censoring: str):
     Range weights, as the reference uses: the channels differ by an order of
     magnitude in absolute size, and an unweighted sum would fit CO and ignore CO2.
     Stamps beyond the integration window are dropped -- the model cannot be
-    evaluated there.
+    evaluated there -- and so are stamps outside `prepared.score_window`. The
+    range weight is then the window's range, as on the gradientless path.
     """
     out = {}
     horizon = prepared.times[-1]
@@ -350,6 +387,12 @@ def _observations(prepared: Prepared, channel_names, censoring: str):
             )
         stamps, values = prepared.run.channels[name]
         keep = stamps <= horizon
+        if prepared.score_window is not None:
+            t0, t1 = prepared.score_window
+            keep &= (stamps >= t0 - 1e-9) & (stamps <= t1 + 1e-9)
+            if not keep.any():
+                raise ValueError(
+                    f"{prepared.run.label}: the window {t0}-{t1} s holds no {name} stamp")
         stamps, values = stamps[keep], values[keep]
         weight = 1.0 / max(float(values.max() - values.min()), 1e-30)
         mask = bound = None
@@ -358,6 +401,47 @@ def _observations(prepared: Prepared, channel_names, censoring: str):
             mask = full_mask[keep]
         out[name] = (stamps, values, weight, mask, bound)
     return out
+
+
+def scoring_summary(prepared: Prepared, k, names) -> dict:
+    """What a fit on this run scored, read off ONE integration at `k`.
+
+    The window, the stamps per channel, and n_eff = sum over channels of
+    n / tau of the range-weighted residual (`threshold.effective_n`, the
+    quantity tcat-reduce's F-form gate is computed at). Written into the bed's
+    report so a gate on an axial fit is computed from the counts the fit used,
+    not reconstructed from the record. `k` is the FULL constant vector
+    (`per_run_constants` for a per-temperature fit).
+    """
+    import jax.numpy as jnp
+
+    from . import threshold as _threshold
+
+    observed = _observations(prepared, names, "ignore")
+    traces = _outlet_traces(prepared, jnp.asarray(k), names)
+    segments, stamps, taus = [], {}, {}
+    for name in names:
+        t, values, weight, _m, _b = observed[name]
+        segment = weight * (np.interp(t, prepared.times, np.asarray(traces[name])) - values)
+        segments.append(segment)
+        stamps[name] = int(len(t))
+        taus[name] = float(_threshold.integrated_autocorrelation(segment))
+    return {
+        "label": prepared.run.label,
+        "temperature_K": prepared.run.temperature_K,
+        "score_window_s": None if prepared.score_window is None else list(prepared.score_window),
+        "integrated_from_s": float(prepared.times[0]),
+        "stamps": stamps,
+        "tau": taus,
+        "n_eff": float(_threshold.effective_n(segments)),
+    }
+
+
+def per_run_constants(mech, run: AxialRun, log10_k) -> np.ndarray:
+    """A per-temperature fit's reported log10 constants -> the k the bed integrates."""
+    extend = closure_extend(mech, run.temperature_K, run.conditions["pressure_Pa"])
+    log10_full = extend(np.asarray(log10_k)) if extend else np.asarray(log10_k)
+    return 10.0 ** np.asarray(log10_full)
 
 
 def _outlet_traces(prepared: Prepared, k, names) -> dict:
@@ -895,13 +979,15 @@ def measure_tau_axial(model, result, prepared_runs, *, mode="co-and-co2"):
         k = 10.0 ** np.asarray(model.log10_constants(
             jnp.asarray(result.theta), prepared.run.temperature_K,
             model.gas_terms[i]))
+        # The SCORED stamps (`_observations`), so a windowed fit's tau is read off
+        # the residual it was fitted to, not off the whole record.
+        observed = _observations(prepared, names, "ignore")
         for name in names:
             trace = np.asarray(prepared.outlet(jnp.asarray(k), prepared.inlet,
                                                prepared.theta0, prepared.c0, name))
-            stamps, values = prepared.run.channels[name]
-            keep = stamps <= prepared.times[-1]
-            modelled = np.interp(stamps[keep], prepared.times, trace)
-            residual = modelled - values[keep]
+            stamps, values, _w, _m, _b = observed[name]
+            modelled = np.interp(stamps, prepared.times, trace)
+            residual = modelled - values
             if not np.isfinite(residual).all():
                 continue
             centred = residual - residual.mean()
