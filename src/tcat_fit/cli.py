@@ -39,8 +39,8 @@ from tcat_kinetics._cli import _short_name  # noqa: F401
 #: the identity is the source digest; this says where that source lives).
 SPOKE = "tcat-fit"
 from tcat_kinetics.thermo_model import build_from_spec, spec_thermodynamics
-from .joint import (UNSEEN_ANCHOR_MARGIN, default_start, fit_joint, measure_tau, warm_start_for,
-                    warm_start_from_parent)
+from .joint import (UNSEEN_ANCHOR_MARGIN, default_start, descend_joint, fit_joint, measure_tau,
+                    warm_start_for, warm_start_from_parent)
 
 
 MODEL_FAMILY = "microkinetic"
@@ -1019,11 +1019,14 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     # A family whose every start reaches a non-solution is REFUSED by the fitter
     # (fragile 47); it is logged and the other family decides. Both refused is
     # a refusal of the fit.
+    # Each family is DESCENDED here and only the kept one is guarded below (PI,
+    # 2026-10-16): the loser's audit, covariance, rise test and geometry were
+    # computed and thrown away, one guard pass of the four a joint fit paid.
     attempts, kept_families = [], []
     for label, start in families:
         try:
-            attempts.append(fit_joint(model, start, n_multistart=max(1, multistart // 2),
-                                      max_nfev=max_nfev, seed_label=f"{mech.spec_id}:{label}"))
+            attempts.append(descend_joint(model, start, n_multistart=max(1, multistart // 2),
+                                          max_nfev=max_nfev, seed_label=f"{mech.spec_id}:{label}"))
             kept_families.append((label, start))
         except RuntimeError as exc:
             ctx.log(f"start {label}: refused -- {exc}")
@@ -1037,7 +1040,7 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     best_index = min(range(len(attempts)),
                      key=lambda i: (not attempts[i].jacobian_was_finite,
                                     attempts[i].rss))
-    result = attempts[best_index]
+    result = attempts[best_index].guard()
     start_label = families[best_index][0]
     tau, taus = measure_tau(model, result)
     stderr = result.stderr(tau=1.0)

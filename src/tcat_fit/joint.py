@@ -696,6 +696,15 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
               seed_label="joint-thermo", pins=None, guards=True) -> JointFitResult:
     """Fit the campaign jointly. Multistart around x0, crc32-seeded.
 
+    `descend_joint(...)` followed by `.guard()`, in one call. The split exists
+    for the tool's start FAMILIES: `cli._fit_joint` descends each family and
+    guards only the one it keeps, where it used to guard both and discard the
+    loser's audit, covariance, rise test and geometry (measured 2026-10-16 on
+    notebook 03's joint TST fit: one guard pass is ~85 s of 1462 s, and the
+    losing family's was one of four). The jitter probe's descents stay guarded,
+    because the guards' OUTPUTS -- rank, held set, verdicts -- are what it
+    compares.
+
     ``guards=False`` returns the point and the residual only -- no winner
     polish, no derivative audit, no covariance, no rise test, no geometry --
     with every interval ABSENT (infinite stderr, `jacobian_source` "skipped").
@@ -714,6 +723,22 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     A held parameter comes back with zero stderr and is never counted as
     identifiable, because a value that was assumed is not a value that was
     measured.
+    """
+    descent = descend_joint(model, x0, n_multistart=n_multistart, max_nfev=max_nfev,
+                            seed_label=seed_label, pins=pins, polish=guards)
+    return descent.guard() if guards else descent.unguarded()
+
+
+def descend_joint(model, x0, *, n_multistart=2, max_nfev=600,
+                  seed_label="joint-thermo", pins=None, polish=True) -> "JointDescent":
+    """`fit_joint`'s descents and, with ``polish``, its restart-at-winner rounds,
+    stopping before any guard: the best admissible point with its residual and
+    Jacobian, and what `JointDescent.guard()` needs to finish the fit.
+
+    ``polish=False`` is the ``guards=False`` scoring path, which has never
+    restarted at its winner; it stays that way so a reduction's scores do not
+    move. Raises RuntimeError when no start reaches an admissible point, exactly
+    as `fit_joint` always has.
     """
     import jax
     import jax.numpy as jnp
@@ -867,32 +892,13 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
                 "cost is not evidence about the parameters")
         raise RuntimeError(f"all {len(starts)} joint-fit starts failed:\n  " + "\n  ".join(errors))
 
-    if not guards:
-        resid = best.fun
-        n = len(resid)
-        theta_full = np.asarray(pack(best.x))
-        per_run_r2, pos = [], 0
-        for run in model.runs:
-            m = len(run.observed)
-            r, o = resid[pos:pos + m], np.asarray(run.observed)
-            pos += m
-            per_run_r2.append(1.0 - float(r @ r) / float(((o - o.mean()) ** 2).sum()))
-        cov = np.full((model.n_params, model.n_params), np.nan)
-        return JointFitResult(
-            theta=theta_full, covariance=cov, names=model.names,
-            pinned={n_: float(v) for n_, v in sorted(held.items())},
-            per_run_r2=per_run_r2, rss=float(resid @ resid), n_points=n,
-            converged=bool(best.success), message=str(best.message),
-            descent=descent,
-            newton_residual_max=certificate(jnp.asarray(theta_full)),
-            optimality=float(best.optimality),
-            n_starts_tried=len(starts), start_costs=costs, rejected_steps=rejected_steps[0],
-            jacobian_was_finite=bool(np.isfinite(np.asarray(best.jac)).all()),
-            jacobian_source="skipped", derivative_audit={"verdict": "skipped"},
-            beyond_linearization=[True] * model.n_params, direction_rises=[],
-            geometry={"free": [], "refused_by_guard": [], "null_columns": [],
-                      "flat_directions": [], "note": "guards skipped: a scoring fit, no intervals"},
-            direction_half_widths=[])
+    state = JointDescent(
+        model=model, best=best, costs=costs, n_starts=len(starts), refused=refused,
+        descent=descent, rejected_steps=rejected_steps, held=held,
+        free_positions=free_positions, lower=lower, upper=upper, constraints=constraints,
+        residual=residual, residual_np=residual_np, pack=pack, certificate=certificate)
+    if not polish:
+        return state
 
     # Restart at the winner (trust-region re-expansion; the same measured
     # 5-18% under-convergence as the axial fitters) -- and AGAIN while it
@@ -924,102 +930,171 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
         if gain < RESTART_STOP_RTOL:
             break
 
-    resid = best.fun
-    n = len(resid)
-    s2 = float(resid @ resid) / max(n - n_free, 1)
-    jac = np.asarray(best.jac)
-    jac_finite = bool(np.isfinite(jac).all())
-    audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x), jac)
-    # `fit_joint` optimises the FULL parameter vector -- there is no free-set
-    # indirection here, unlike `axial_fit.fit_joint_axial`, and an earlier edit
-    # copied that function's `[free]` subscript across. It was a NameError
-    # sitting in a branch nothing had executed since: every joint fit in the
-    # project since this covariance block was added has gone through the axial
-    # fitter, so the first call that reached it was the differential twin, weeks
-    # later.
-    active = [i for i in range(len(best.x))
-              if min(abs(best.x[i] - lower[i]),
-                     abs(upper[i] - best.x[i])) < 1e-3]
-    # `unusable_columns`, not `unverifiable_columns`: on `fd-fallback` the
-    # Jacobian in use IS the finite-difference one, so a column whose own
-    # secants disagree between the two steps has to go too (derivcheck rule 23).
-    # Free to correct here, unlike in the other fitters: this branch has raised
-    # a NameError since it was written, so no artifact has ever been minted
-    # through it and there is nothing to re-hash.
-    refused_columns = list(audit.unusable_columns
-                           if audit.verdict != "unverifiable" else range(jac.shape[1]))
-    cov_free, _stderr, artifact = _derivcheck.guarded_covariance(
-        audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
-    # Separate claim, same exclusion set: see derivcheck.beyond_linearization.
-    beyond_free, direction_half_widths = _derivcheck.beyond_linearization(
-        audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
-    # And the narrow-and-wrong half, which the width guard structurally cannot
-    # see -- see derivcheck.quadratic_validity and CLAUDE.md fragile 43.
-    unquadratic, direction_rises = _derivcheck.quadratic_validity(
-        residual_np, np.asarray(best.x), audit.jacobian, s2, at_bounds=active,
-        unusable_extra=refused_columns)
-    beyond_free = beyond_free | unquadratic
+    state.best, state.descent, state.declines, state.n_restarts = best, descent, declines, n_restarts
+    return state
 
-    # The joint manifold, same single determination -- see
-    # `derivcheck.solution_geometry`. Named against the FREE positions, because
-    # a geometry indexed against a different set than the covariance it
-    # describes is the defect it exists to prevent.
-    geometry = _derivcheck.solution_geometry(
-        audit.jacobian, s2, [model.names[i] for i in free_positions],
-        unusable_extra=refused_columns, at_bounds=active,
-        theta=np.asarray(best.x), lower=lower, upper=upper)
-    # The exact Hessian against the Gauss-Newton one, per live direction (see
-    # fit._curvature_report and derivcheck.curvature_certificate).
-    curvature = _fit._curvature_report(residual, pack, np.asarray(best.x), audit.jacobian, s2,
-                                       [model.names[i] for i in free_positions],
-                                       refused_columns, active)
-    if artifact.any():
-        cov_free[artifact, :] = 0.0
-        cov_free[:, artifact] = 0.0
-        for index in np.where(artifact)[0]:
-            cov_free[index, index] = np.inf
-    # Scatter back to full length so a pinned fit reports the same SHAPE as an
-    # unpinned one and a held parameter reads as zero uncertainty rather than
-    # as missing -- which is what lets the two be compared row by row.
-    active_constraints = []
-    if constraints is not None:
-        slack = constraints[0] @ np.asarray(best.x) - constraints[1]
-        on = [i for i, v in enumerate(slack) if v < CONSTRAINT_ACTIVE_TOL]
-        active_constraints = [model.constraint_names[i] for i in on]
-        if on:
-            cov_free = _condition_on(cov_free, constraints[0][on])
-    cov = np.zeros((model.n_params, model.n_params))
-    cov[np.ix_(free_positions, free_positions)] = cov_free
-    beyond = np.zeros(model.n_params, dtype=bool)
-    beyond[free_positions] = beyond_free
-    theta_full = np.asarray(pack(best.x))
 
-    per_run_r2, pos = [], 0
-    for run in model.runs:
-        m = len(run.observed)
-        r, o = resid[pos:pos + m], np.asarray(run.observed)
-        pos += m
-        per_run_r2.append(1.0 - float(r @ r) / float(((o - o.mean()) ** 2).sum()))
+@dataclass
+class JointDescent:
+    """Where `descend_joint` stopped: the best admissible point and the pieces a
+    guard pass reads. `guard()` is the rest of `fit_joint`; `unguarded()` is its
+    ``guards=False`` result. Neither changes the point: a caller may descend
+    several starts, pick one by `rss` and `jacobian_was_finite`, and guard that
+    one alone, and the guarded result is bit for bit what `fit_joint` returns.
+    """
 
-    return JointFitResult(
-        theta=theta_full, covariance=cov, names=model.names,
-        pinned={n: float(v) for n, v in sorted(held.items())},
-        per_run_r2=per_run_r2, rss=float(resid @ resid), n_points=n,
-        converged=bool(best.success),
-        message="; ".join([str(best.message)] + declines),
-        n_starts_tried=len(starts), start_costs=costs, rejected_steps=rejected_steps[0],
-        jacobian_was_finite=jac_finite,
-        jacobian_source=audit.jacobian_source,
-        derivative_audit={**audit.as_dict(), "curvature": curvature},
-        beyond_linearization=[bool(v) for v in beyond],
-        direction_rises=direction_rises,
-        geometry=geometry,
-        direction_half_widths=direction_half_widths,
-        newton_residual_max=certificate(jnp.asarray(theta_full)),
-        optimality=float(best.optimality),
-        n_restarts=n_restarts,
-        active_constraints=active_constraints,
-        descent=descent,
-    )
+    model: object
+    best: object                #: scipy's result at the best admissible point
+    costs: list
+    n_starts: int
+    refused: list
+    descent: dict
+    rejected_steps: list        #: the fitter's live counter, read when a result is built
+    held: dict
+    free_positions: list
+    lower: np.ndarray
+    upper: np.ndarray
+    constraints: object
+    residual: object = field(repr=False)        #: JAX residual over the free vector
+    residual_np: object = field(repr=False)     #: numpy, with step rejection
+    pack: object = field(repr=False)
+    certificate: object = field(repr=False)
+    declines: list = field(default_factory=list)
+    n_restarts: int = 0
+
+    @property
+    def rss(self) -> float:
+        return float(self.best.fun @ self.best.fun)
+
+    @property
+    def jacobian_was_finite(self) -> bool:
+        return bool(np.isfinite(np.asarray(self.best.jac)).all())
+
+    def _per_run_r2(self, resid) -> list:
+        out, pos = [], 0
+        for run in self.model.runs:
+            m = len(run.observed)
+            r, o = resid[pos:pos + m], np.asarray(run.observed)
+            pos += m
+            out.append(1.0 - float(r @ r) / float(((o - o.mean()) ** 2).sum()))
+        return out
+
+    def unguarded(self) -> JointFitResult:
+        import jax.numpy as jnp
+
+        model, best = self.model, self.best
+        resid = best.fun
+        theta_full = np.asarray(self.pack(best.x))
+        cov = np.full((model.n_params, model.n_params), np.nan)
+        return JointFitResult(
+            theta=theta_full, covariance=cov, names=model.names,
+            pinned={n_: float(v) for n_, v in sorted(self.held.items())},
+            per_run_r2=self._per_run_r2(resid), rss=float(resid @ resid), n_points=len(resid),
+            converged=bool(best.success), message=str(best.message),
+            descent=self.descent,
+            newton_residual_max=self.certificate(jnp.asarray(theta_full)),
+            optimality=float(best.optimality),
+            n_starts_tried=self.n_starts, start_costs=self.costs, rejected_steps=self.rejected_steps[0],
+            jacobian_was_finite=self.jacobian_was_finite,
+            jacobian_source="skipped", derivative_audit={"verdict": "skipped"},
+            beyond_linearization=[True] * model.n_params, direction_rises=[],
+            geometry={"free": [], "refused_by_guard": [], "null_columns": [],
+                      "flat_directions": [], "note": "guards skipped: a scoring fit, no intervals"},
+            direction_half_widths=[])
+
+    def guard(self) -> JointFitResult:
+        import jax.numpy as jnp
+
+        model, best = self.model, self.best
+        free_positions, lower, upper = self.free_positions, self.lower, self.upper
+        n_free = len(free_positions)
+        resid = best.fun
+        n = len(resid)
+        s2 = float(resid @ resid) / max(n - n_free, 1)
+        jac = np.asarray(best.jac)
+        jac_finite = bool(np.isfinite(jac).all())
+        audit = _derivcheck.audit_jacobian(self.residual_np, np.asarray(best.x), jac)
+        # `fit_joint` optimises the FULL parameter vector -- there is no free-set
+        # indirection here, unlike `axial_fit.fit_joint_axial`, and an earlier edit
+        # copied that function's `[free]` subscript across. It was a NameError
+        # sitting in a branch nothing had executed since: every joint fit in the
+        # project since this covariance block was added has gone through the axial
+        # fitter, so the first call that reached it was the differential twin, weeks
+        # later.
+        active = [i for i in range(len(best.x))
+                  if min(abs(best.x[i] - lower[i]),
+                         abs(upper[i] - best.x[i])) < 1e-3]
+        # `unusable_columns`, not `unverifiable_columns`: on `fd-fallback` the
+        # Jacobian in use IS the finite-difference one, so a column whose own
+        # secants disagree between the two steps has to go too (derivcheck rule 23).
+        refused_columns = list(audit.unusable_columns
+                               if audit.verdict != "unverifiable" else range(jac.shape[1]))
+        cov_free, _stderr, artifact = _derivcheck.guarded_covariance(
+            audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
+        # Separate claim, same exclusion set: see derivcheck.beyond_linearization.
+        beyond_free, direction_half_widths = _derivcheck.beyond_linearization(
+            audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
+        # And the narrow-and-wrong half, which the width guard structurally cannot
+        # see -- see derivcheck.quadratic_validity and CLAUDE.md fragile 43.
+        unquadratic, direction_rises = _derivcheck.quadratic_validity(
+            self.residual_np, np.asarray(best.x), audit.jacobian, s2, at_bounds=active,
+            unusable_extra=refused_columns)
+        beyond_free = beyond_free | unquadratic
+
+        # The joint manifold, same single determination -- see
+        # `derivcheck.solution_geometry`. Named against the FREE positions, because
+        # a geometry indexed against a different set than the covariance it
+        # describes is the defect it exists to prevent.
+        geometry = _derivcheck.solution_geometry(
+            audit.jacobian, s2, [model.names[i] for i in free_positions],
+            unusable_extra=refused_columns, at_bounds=active,
+            theta=np.asarray(best.x), lower=lower, upper=upper)
+        # The exact Hessian against the Gauss-Newton one, per live direction (see
+        # fit._curvature_report and derivcheck.curvature_certificate).
+        curvature = _fit._curvature_report(self.residual, self.pack, np.asarray(best.x),
+                                           audit.jacobian, s2,
+                                           [model.names[i] for i in free_positions],
+                                           refused_columns, active)
+        if artifact.any():
+            cov_free[artifact, :] = 0.0
+            cov_free[:, artifact] = 0.0
+            for index in np.where(artifact)[0]:
+                cov_free[index, index] = np.inf
+        # Scatter back to full length so a pinned fit reports the same SHAPE as an
+        # unpinned one and a held parameter reads as zero uncertainty rather than
+        # as missing -- which is what lets the two be compared row by row.
+        active_constraints = []
+        if self.constraints is not None:
+            slack = self.constraints[0] @ np.asarray(best.x) - self.constraints[1]
+            on = [i for i, v in enumerate(slack) if v < CONSTRAINT_ACTIVE_TOL]
+            active_constraints = [model.constraint_names[i] for i in on]
+            if on:
+                cov_free = _condition_on(cov_free, self.constraints[0][on])
+        cov = np.zeros((model.n_params, model.n_params))
+        cov[np.ix_(free_positions, free_positions)] = cov_free
+        beyond = np.zeros(model.n_params, dtype=bool)
+        beyond[free_positions] = beyond_free
+        theta_full = np.asarray(self.pack(best.x))
+
+        return JointFitResult(
+            theta=theta_full, covariance=cov, names=model.names,
+            pinned={n_: float(v) for n_, v in sorted(self.held.items())},
+            per_run_r2=self._per_run_r2(resid), rss=float(resid @ resid), n_points=n,
+            converged=bool(best.success),
+            message="; ".join([str(best.message)] + self.declines),
+            n_starts_tried=self.n_starts, start_costs=self.costs, rejected_steps=self.rejected_steps[0],
+            jacobian_was_finite=jac_finite,
+            jacobian_source=audit.jacobian_source,
+            derivative_audit={**audit.as_dict(), "curvature": curvature},
+            beyond_linearization=[bool(v) for v in beyond],
+            direction_rises=direction_rises,
+            geometry=geometry,
+            direction_half_widths=direction_half_widths,
+            newton_residual_max=self.certificate(jnp.asarray(theta_full)),
+            optimality=float(best.optimality),
+            n_restarts=self.n_restarts,
+            active_constraints=active_constraints,
+            descent=self.descent,
+        )
 
 
