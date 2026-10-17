@@ -92,17 +92,50 @@ def compare(k, base, probes) -> dict:
     }
 
 
+def _descend_unit(_problem, unit):
+    """One probe descent as a `parallel` unit: the fitter's refusal of a
+    non-solution (RuntimeError) is an outcome, not an exception."""
+    descend, x0 = unit
+    try:
+        return "ok", descend(x0)
+    except RuntimeError as exc:
+        return "refused", str(exc)
+
+
+def _picklable(obj) -> bool:
+    import pickle
+
+    try:
+        pickle.dumps(obj)
+    except Exception:                                 # noqa: BLE001 -- any failure means "no"
+        return False
+    return True
+
+
 def run(k, x, base, descend, seed_label, lower=None, upper=None, log=None) -> dict:
-    """`descend(x0) -> summary` for each jittered start; the comparison block."""
+    """`descend(x0) -> summary` for each jittered start; the comparison block.
+
+    The descents are independent, so a picklable `descend` (a module-level
+    function, or a `functools.partial` of one) runs them concurrently
+    (`parallel.map_units`); a closure runs them in this process. Either way they
+    are compared in start order, so the block is the same.
+    """
+    from . import parallel as _parallel
+
+    xs = starts(x, k, seed_label, lower, upper)
+    units = [(descend, x0) for x0 in xs]
+    if _picklable(descend):
+        outcomes = _parallel.map_units(_descend_unit, units, log=log)
+    else:
+        outcomes = [_descend_unit(None, u) for u in units]
     probes = []
-    for i, x0 in enumerate(starts(x, k, seed_label, lower, upper)):
-        try:
-            probes.append(descend(x0))
-        except RuntimeError as exc:                       # the fitter's refusal of a non-solution
+    for i, (kind, payload) in enumerate(outcomes):
+        if kind == "refused":                             # the fitter's refusal of a non-solution
             probes.append(None)
             if log:
-                log(f"jitter probe {i + 1}/{k}: refused -- {str(exc)[:160]}")
+                log(f"jitter probe {i + 1}/{k}: refused -- {payload[:160]}")
             continue
+        probes.append(payload)
         if log:
             p = probes[-1]
             log(f"jitter probe {i + 1}/{k}: rank {p['rank']} (base {base['rank']}), "
