@@ -23,6 +23,7 @@ spoke knows: its flags, which of them enter the hash, and what to write.
 
 from __future__ import annotations
 import argparse
+import functools
 import json
 import numpy as np
 from tcat_fit import __version__  # noqa: E402
@@ -509,15 +510,16 @@ def _probe_per_run(ctx, mech, runs, results, log10_scale, censoring, solver, sim
     for run, r in zip(runs, results):
         x = np.concatenate([np.asarray(r.log10_k, dtype=float), [float(r.log10_scale)]])
 
-        def descend(x0, run=run, r=r):
-            out = fitting.fit_run(
-                mech, run, x0=[x0], n_multistart=1, max_nfev=max_nfev,
+        # A module-level function bound with partial, so the k descents can run
+        # concurrently (`probe.run`, `parallel`).
+        descend = functools.partial(
+            _probe_descend_run, mech=mech, run=run, fit_kwargs=dict(
+                max_nfev=max_nfev,
                 # the anchor run fitted its scale; the others held the anchor's
                 fix_log10_scale=None if r.scale_was_free else log10_scale,
-                censoring=censoring, solver=solver, guards=True,
+                censoring=censoring, solver=solver,
                 simultaneous_options=simultaneous_options,
-                seed_label=f"{mech.spec_id}:{run.label}:jitter-probe")
-            return _probe.summary(out.geometry, dict(zip(out.free_parameter_names, out.identifiable)))
+                seed_label=f"{mech.spec_id}:{run.label}:jitter-probe"))
 
         base = _probe.summary(r.geometry, dict(zip(r.free_parameter_names, r.identifiable)))
         per_run[run.label] = _probe.run(k, x, base, descend, f"{mech.spec_id}:{run.label}",
@@ -527,6 +529,22 @@ def _probe_per_run(ctx, mech, runs, results, log10_scale, censoring, solver, sim
     return block
 
 
+def _probe_descend_run(x0, *, mech, run, fit_kwargs):
+    """One per-temperature probe descent (picklable: `probe.run` may run it in a worker)."""
+    out = fitting.fit_run(mech, run, x0=[x0], n_multistart=1, guards=True, **fit_kwargs)
+    return _probe.summary(out.geometry, dict(zip(out.free_parameter_names, out.identifiable)))
+
+
+def _summarize_joint(res):
+    return _probe.summary(res.geometry, dict(zip(res.names, res.beyond_linearization)))
+
+
+def _probe_descend_joint(x0, *, model, max_nfev, seed_label):
+    """One joint probe descent (picklable: `probe.run` may run it in a worker)."""
+    return _summarize_joint(fit_joint(model, x0, n_multistart=1, max_nfev=max_nfev,
+                                      seed_label=seed_label))
+
+
 def _probe_joint(ctx, mech, model, result, max_nfev):
     """The joint path's probe: k guarded `fit_joint` descents from the optimum,
     compared on rank, held bounds and the linearisation flags."""
@@ -534,14 +552,10 @@ def _probe_joint(ctx, mech, model, result, max_nfev):
     if k <= 0:
         return None
 
-    def summarize(res):
-        return _probe.summary(res.geometry, dict(zip(res.names, res.beyond_linearization)))
+    descend = functools.partial(_probe_descend_joint, model=model, max_nfev=max_nfev,
+                                seed_label=f"{mech.spec_id}:jitter-probe")
 
-    def descend(x0):
-        return summarize(fit_joint(model, x0, n_multistart=1, max_nfev=max_nfev,
-                                   seed_label=f"{mech.spec_id}:jitter-probe"))
-
-    one = _probe.run(k, np.asarray(result.theta, dtype=float), summarize(result), descend,
+    one = _probe.run(k, np.asarray(result.theta, dtype=float), _summarize_joint(result), descend,
                      mech.spec_id, model.lower, model.upper, log=ctx.log)
     block = _probe.merge({"joint": one}, verdict="beyond_linearization")
     _probe.apply(ctx, block, log=ctx.log)

@@ -228,25 +228,36 @@ class DerivativeAudit:
                 "unverifiable": "none"}[self.verdict]
 
 
-def _fd_jacobian(residual, x, h):
+def _fd_jacobian(residual, x, h, evaluate=None):
     """Central differences at `x`, and the residual there.
 
     `r0` is returned because the runaway test needs the RESIDUAL's scale
     and this function has already paid for it -- the alternative is another
     solve, on a path that is already the expensive part of a mint.
+
+    ``evaluate(points)`` evaluates the residual at a list of points and returns
+    the residuals in point order -- `tcat_fit.parallel.evaluator`, which runs
+    them in a worker pool. The 2p + 1 evaluations are independent, so the
+    arithmetic is the serial loop's exactly; only the wall time moves (57-70 s
+    per audit on the joint fit, 2026-10-16).
     """
     x = np.asarray(x, dtype=float)
-    r0 = np.asarray(residual(x))
-    J = np.zeros((len(r0), len(x)))
-    for j in range(len(x)):
-        e = np.zeros(len(x)); e[j] = 1.0
-        J[:, j] = (np.asarray(residual(x + h * e))
-                   - np.asarray(residual(x - h * e))) / (2 * h)
+    n = len(x)
+    points = [x]
+    for j in range(n):
+        e = np.zeros(n); e[j] = 1.0
+        points += [x + h * e, x - h * e]
+    rs = [np.asarray(r) for r in (evaluate(points) if evaluate is not None
+                                  else [residual(p) for p in points])]
+    r0 = rs[0]
+    J = np.zeros((len(r0), n))
+    for j in range(n):
+        J[:, j] = (rs[1 + 2 * j] - rs[2 + 2 * j]) / (2 * h)
     return J, r0
 
 
 def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
-                   agree_tol=AGREE_TOL) -> DerivativeAudit:
+                   agree_tol=AGREE_TOL, evaluate=None) -> DerivativeAudit:
     """Audit an AD Jacobian against central finite differences at ``x_hat``.
 
     ``residual`` maps a parameter vector to the residual vector, in the SAME
@@ -263,8 +274,8 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
     """
     j_ad = np.asarray(j_ad, dtype=float)
     h_fine, h_coarse = sorted(steps)
-    fd_fine, r0_fine = _fd_jacobian(residual, x_hat, h_fine)
-    fd_coarse, _r0_coarse = _fd_jacobian(residual, x_hat, h_coarse)
+    fd_fine, r0_fine = _fd_jacobian(residual, x_hat, h_fine, evaluate)
+    fd_coarse, _r0_coarse = _fd_jacobian(residual, x_hat, h_coarse, evaluate)
 
     norm_fine = np.linalg.norm(fd_fine, axis=0)
     norm_ad = np.linalg.norm(j_ad, axis=0)
@@ -278,7 +289,10 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
     # `live = ~absent`, and let them through to mint 95% half-widths of 6922
     # and 6.2e4. A silent hole in the audit is worse than a wrong number.
     per_column = np.maximum(norm_fine, norm_ad)
-    residual_norm = float(np.linalg.norm(r0_fine))
+    # Exactly rounded (parallel.sum_of_squares): `r0_fine` may have come back
+    # from a worker, and a BLAS norm's last bit follows the buffer's alignment.
+    from .parallel import sum_of_squares as _ssq
+    residual_norm = float(np.sqrt(_ssq(r0_fine)))
     ceiling = RUNAWAY_RESIDUAL_FACTOR * max(residual_norm, 1e-300)
     # Judged per Jacobian, because only one of them will be USED. A broken AD
     # column sitting beside a healthy finite-difference one must not disqualify
@@ -368,7 +382,7 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
         # the arbitrary choice, since the norms have still not converged at 0.1.
         n_res = len(r0_fine)
         n_par = j_ad.shape[1]
-        rss0 = float(r0_fine @ r0_fine)
+        rss0 = _ssq(r0_fine)                 # exactly rounded: r0_fine may be a worker's
         s2_hat = rss0 / max(n_res - n_par, 1)
         ad_score = rise_score(residual, x_hat, j_ad, s2_hat, rss0)
         fd_score = rise_score(residual, x_hat, fd_fine, s2_hat, rss0)
@@ -477,7 +491,8 @@ def rise_score(residual, x_hat, jacobian, s2, rss0, *,
         got = []
         for sign in (+1.0, -1.0):
             r = np.asarray(residual(x_hat + sign * step), dtype=float)
-            value = float(r @ r)
+            from .parallel import sum_of_squares as _ssq_
+            value = _ssq_(r)                 # exactly rounded, like every reported sum of squares
             got.append(value - rss0 if np.isfinite(value) else np.inf)
         predicted = (sigma[i] * t) ** 2
         if predicted > 0:
@@ -673,7 +688,7 @@ RISE_NOISE_FRACTION = 1e-9
 
 
 def quadratic_validity(residual, theta, jacobian, s2, *, unusable_extra=(),
-                       at_bounds=()):
+                       at_bounds=(), evaluate=None):
     """Does the residual rise over the width each PARAMETER claims for itself?
 
     THE HALF `beyond_linearization` CANNOT SEE, and the more dangerous half.
@@ -736,20 +751,29 @@ def quadratic_validity(residual, theta, jacobian, s2, *, unusable_extra=(),
         jacobian, s2, unusable_extra=unusable_extra, at_bounds=at_bounds)
     variance = np.diag(np.asarray(covariance, dtype=float))
 
+    from .parallel import sum_of_squares as _ssq     # exactly rounded; see audit_jacobian
     r0 = np.asarray(residual(theta), dtype=float)
-    rss0 = float(r0 @ r0)
+    rss0 = _ssq(r0)
     noise = RISE_NOISE_FRACTION * max(rss0, 0.0)
+    # The 2 evaluations per parameter are independent: gathered first, run
+    # through ``evaluate`` (a worker pool, or the serial loop), then judged in
+    # parameter order with the arithmetic unchanged.
+    todo, points = [], []
     for j in keep_cols:
         v = float(variance[j]) if j < len(variance) else np.inf
         if not np.isfinite(v) or v <= 0:
             continue                  # already unbounded; not this test's job
         half = 1.96 * np.sqrt(v)
-        got = []
+        todo.append((j, half))
         for sign in (+1.0, -1.0):
             step = np.zeros_like(theta)
             step[j] = sign * half
-            r = np.asarray(residual(theta + step), dtype=float)
-            value = float(r @ r)
+            points.append(theta + step)
+    rs = evaluate(points) if evaluate is not None else [residual(p) for p in points]
+    for i, (j, half) in enumerate(todo):
+        got = []
+        for r in rs[2 * i: 2 * i + 2]:
+            value = _ssq(np.asarray(r, dtype=float))
             got.append(value - rss0 if np.isfinite(value) else np.inf)
         # An interval is TWO-sided: a parameter flat on one side is unbounded on
         # that side however steeply it climbs on the other.

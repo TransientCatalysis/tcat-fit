@@ -670,7 +670,7 @@ def _constrained_least_squares(residual_np, jac_np, x0, lower, upper, A, b, max_
                             "initial_barrier_parameter": 1e-8, "initial_tr_radius": 0.05})
     x = np.clip(to_x(res.x), lower, upper)
     r = residual_np(x)
-    return SimpleNamespace(x=x, fun=r, jac=np.asarray(jac_np(x)), cost=0.5 * float(r @ r),
+    return SimpleNamespace(x=x, fun=r, jac=np.asarray(jac_np(x)), cost=0.5 * _fit._parallel.sum_of_squares(r),
                            optimality=float(res.optimality), success=res.status in (1, 2),
                            message=f"trust-constr: {res.message}", status=res.status,
                            nfev=int(getattr(res, "nfev", 0) or 0))
@@ -690,6 +690,132 @@ def _condition_on(cov, A):
     K = S @ Af.T @ np.linalg.pinv(Af @ S @ Af.T)
     cov[np.ix_(finite, finite)] = S - K @ Af @ S
     return cov
+
+
+def _joint_problem(model, full0, free_positions):
+    """The joint residual over the free parameters, its Jacobian, the certificate
+    and the linear constraints, built from picklable inputs so a worker can
+    rebuild what `fit_joint`'s closures hold (`parallel.map_units`)."""
+    import jax
+    import jax.numpy as jnp
+    from types import SimpleNamespace
+
+    integrate, production = model.integrator()
+    clean = _int.clean_surface(model.mech)
+    ys = [jnp.asarray(r.y) for r in model.runs]
+    obs = [jnp.asarray(r.observed) for r in model.runs]
+    _, _, _, _, iscale = model.slices()
+
+    def certificate(theta):
+        worst = 0.0
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K, model.gas_terms[i])
+            _traj, w = integrate(k, ys[i], run.dt, clean)
+            worst = max(worst, float(w))
+        return worst
+
+    def full_residual(theta):
+        parts = []
+        scale = 10.0 ** theta[iscale]
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K,
+                                              model.gas_terms[i])
+            parts.append(at_observed(
+                run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
+        return jnp.concatenate(parts)
+
+    held_vec = jnp.asarray(full0)
+    free_idx = jnp.asarray(free_positions)
+
+    def pack(free):
+        return held_vec.at[free_idx].set(jnp.asarray(free))
+
+    residual = lambda free: full_residual(pack(free))
+    raw_residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
+    jac = jax.jit(jax.jacfwd(residual))
+    jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
+    rejected = [0]
+    start_point = [None]
+
+    # STEP REJECTION on non-solutions. A trust-region step does not know whether
+    # the model can be solved where it lands, and where it cannot the residual is
+    # not a residual of the model. Measured 2026-09-30: the joint saturated-surface
+    # child walked from a certificate of 3e-11 to one of 7e11, at a point where no
+    # integrator and no Newton budget finds a solution (SDIRK2 and backward Euler,
+    # 20x20 to 60x120) -- the optimiser's doing, not the chemistry's. A trial point
+    # whose trajectory fails the certificate returns a NON-FINITE residual, which
+    # scipy's trust-region method already treats as a failed step (it shrinks the
+    # radius and retries); a large finite stand-in was tried first and broke its
+    # scaling. The search stays where the model is solvable; admissible points
+    # are untouched.
+    # The START is never refused -- an embedding point may itself be a
+    # non-solution, and the optimiser must be allowed to leave it; the minimum
+    # is still taken over admissible ENDPOINTS only.
+    feasible = [None]                                  # set below when the model carries constraints
+
+    def residual_np(v):
+        r = raw_residual_np(v)
+        if start_point[0] is not None and np.array_equal(np.asarray(v), start_point[0]):
+            return r
+        if feasible[0] is not None and not feasible[0](np.asarray(v)):
+            rejected[0] += 1                           # outside the linear constraints: a failed step
+            return np.full_like(r, np.nan)
+        c = certificate(pack(jnp.asarray(v)))
+        if np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE:
+            return r
+        rejected[0] += 1
+        return np.full_like(r, np.nan)
+
+    # LINEAR CONSTRAINTS (the model's reverse barriers, 2026-09-30): restricted to
+    # the free parameters, a held one moving to the right-hand side; every start is
+    # projected onto the feasible set, and the fit runs under trust-constr.
+    constraints = None
+    if getattr(model, "constraint_A", None) is not None and len(model.constraint_A):
+        A_full, b_full = np.asarray(model.constraint_A, dtype=float), np.asarray(model.constraint_b, dtype=float)
+        held_positions = [i for i in range(model.n_params) if i not in free_positions]
+        A_c = A_full[:, free_positions]
+        b_c = b_full - (A_full[:, held_positions] @ np.asarray(full0)[held_positions] if held_positions else 0.0)
+        constraints = (A_c, b_c)
+        feasible[0] = lambda v: bool(np.all(A_c @ v >= b_c - 1e-9))
+
+    return SimpleNamespace(certificate=certificate, pack=pack, residual=residual,
+                           residual_np=residual_np, jac_np=jac_np, rejected=rejected,
+                           start_point=start_point, feasible=feasible, constraints=constraints)
+
+
+def _descend_joint_start(problem, unit):
+    """One joint multistart descent (and its constrained polish) as a unit:
+    ("ok", (sol, method, certificate), rejected) or ("error", why, rejected),
+    where `rejected` counts the steps this descent alone refused."""
+    from scipy import optimize
+
+    start, lower, upper, max_nfev = unit
+    before = problem.rejected[0]
+    problem.start_point[0] = np.asarray(start, dtype=float)
+    constraints = problem.constraints
+    try:
+        # The trust-region fit, with an infeasible trial point refused like a
+        # non-solution: interior optima are unchanged. Only when a constraint
+        # ends near its bound is the point polished under trust-constr --
+        # which from a FLAT start stops at once (R2 -1, measured 2026-09-30),
+        # so it is never the first solver.
+        sol = optimize.least_squares(problem.residual_np, start, jac=problem.jac_np,
+                                     bounds=(lower, upper),
+                                     x_scale="jac", max_nfev=max_nfev)
+        # Exactly rounded in the process that solved, before any comparison
+        # (parallel.sum_of_squares): scipy's own is a BLAS dot product.
+        sol.cost = 0.5 * _fit._parallel.sum_of_squares(sol.fun)
+        method = "least_squares"
+        if constraints is not None and np.isfinite(sol.cost) and \
+                np.min(constraints[0] @ sol.x - constraints[1]) < CONSTRAINT_POLISH_SLACK:
+            polished = _constrained_least_squares(problem.residual_np, problem.jac_np, sol.x,
+                                                  lower, upper, *constraints, max_nfev)
+            if np.isfinite(polished.cost) and polished.cost <= sol.cost:
+                sol, method = polished, "trust-constr"
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+        return "error", f"{type(exc).__name__}: {exc}", problem.rejected[0] - before
+    cert = (problem.certificate(problem.pack(sol.x)) if np.isfinite(sol.cost) else float("nan"))
+    return "ok", (sol, method, cert), problem.rejected[0] - before
 
 
 def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
@@ -744,30 +870,6 @@ def descend_joint(model, x0, *, n_multistart=2, max_nfev=600,
     import jax.numpy as jnp
     from scipy import optimize
 
-    integrate, production = model.integrator()
-    clean = _int.clean_surface(model.mech)
-    ys = [jnp.asarray(r.y) for r in model.runs]
-    obs = [jnp.asarray(r.observed) for r in model.runs]
-    _, _, _, _, iscale = model.slices()
-
-    def certificate(theta):
-        worst = 0.0
-        for i, run in enumerate(model.runs):
-            k = 10.0 ** model.log10_constants(theta, run.temperature_K, model.gas_terms[i])
-            _traj, w = integrate(k, ys[i], run.dt, clean)
-            worst = max(worst, float(w))
-        return worst
-
-    def residual(theta):
-        parts = []
-        scale = 10.0 ** theta[iscale]
-        for i, run in enumerate(model.runs):
-            k = 10.0 ** model.log10_constants(theta, run.temperature_K,
-                                              model.gas_terms[i])
-            parts.append(at_observed(
-                run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
-        return jnp.concatenate(parts)
-
     held = dict(pins or {})
     unknown = sorted(set(held) - set(model.names))
     if unknown:
@@ -776,49 +878,15 @@ def descend_joint(model, x0, *, n_multistart=2, max_nfev=600,
     for name, value in held.items():
         full0[model.names.index(name)] = float(value)
     free_positions = [i for i, n in enumerate(model.names) if n not in held]
-    held_vec = jnp.asarray(full0)
-    free_idx = jnp.asarray(free_positions)
 
-    def pack(free):
-        return held_vec.at[free_idx].set(jnp.asarray(free))
-
-    full_residual = residual
-    residual = lambda free: full_residual(pack(free))
-
-    raw_residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
-    jac = jax.jit(jax.jacfwd(residual))
-    jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
-    # STEP REJECTION on non-solutions. A trust-region step does not know whether
-    # the model can be solved where it lands, and where it cannot the residual is
-    # not a residual of the model. Measured 2026-09-30: the joint saturated-surface
-    # child walked from a certificate of 3e-11 to one of 7e11, at a point where no
-    # integrator and no Newton budget finds a solution (SDIRK2 and backward Euler,
-    # 20x20 to 60x120) -- the optimiser's doing, not the chemistry's. A trial point
-    # whose trajectory fails the certificate returns a NON-FINITE residual, which
-    # scipy's trust-region method already treats as a failed step (it shrinks the
-    # radius and retries); a large finite stand-in was tried first and broke its
-    # scaling. The search stays where the model is solvable; admissible points
-    # are untouched.
-    # The START is never refused -- an embedding point may itself be a
-    # non-solution, and the optimiser must be allowed to leave it; the minimum
-    # is still taken over admissible ENDPOINTS only.
-    rejected_steps = [0]
-    start_point = [None]
-
-    feasible = [None]                                  # set below when the model carries constraints
-
-    def residual_np(v):
-        r = raw_residual_np(v)
-        if start_point[0] is not None and np.array_equal(np.asarray(v), start_point[0]):
-            return r
-        if feasible[0] is not None and not feasible[0](np.asarray(v)):
-            rejected_steps[0] += 1                     # outside the linear constraints: a failed step
-            return np.full_like(r, np.nan)
-        c = certificate(pack(jnp.asarray(v)))
-        if np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE:
-            return r
-        rejected_steps[0] += 1
-        return np.full_like(r, np.nan)
+    # The residual, Jacobian, certificate and constraints (`_joint_problem`, which
+    # a worker process rebuilds from the same picklable inputs).
+    problem_args = (model, full0, free_positions)
+    problem = _joint_problem(*problem_args)
+    certificate, pack, residual = problem.certificate, problem.pack, problem.residual
+    residual_np, jac_np = problem.residual_np, problem.jac_np
+    rejected_steps, start_point, feasible = problem.rejected, problem.start_point, problem.feasible
+    _, _, _, _, iscale = model.slices()
 
     lower, upper = model.lower[free_positions], model.upper[free_positions]
     n_free = len(free_positions)
@@ -828,55 +896,35 @@ def descend_joint(model, x0, *, n_multistart=2, max_nfev=600,
     while len(starts) < n_multistart:
         starts.append(np.clip(starts[0] + rng.normal(0, 1, n_free)
                               * scale_jitter, lower, upper))
-    # LINEAR CONSTRAINTS (the model's reverse barriers, 2026-09-30): restricted to
-    # the free parameters, a held one moving to the right-hand side; every start is
-    # projected onto the feasible set, and the fit runs under trust-constr.
-    constraints = None
-    if getattr(model, "constraint_A", None) is not None and len(model.constraint_A):
-        A_full, b_full = np.asarray(model.constraint_A, dtype=float), np.asarray(model.constraint_b, dtype=float)
-        held_positions = [i for i in range(model.n_params) if i not in free_positions]
-        A_c = A_full[:, free_positions]
-        b_c = b_full - (A_full[:, held_positions] @ full0[held_positions] if held_positions else 0.0)
-        constraints = (A_c, b_c)
-        starts = [_project_feasible(s_, lower, upper, A_c, b_c) for s_ in starts]
-        feasible[0] = lambda v: bool(np.all(A_c @ v >= b_c - 1e-9))
+    constraints = problem.constraints
+    if constraints is not None:
+        # every start is projected onto the feasible set (see `_joint_problem`)
+        starts = [_project_feasible(s_, lower, upper, *constraints) for s_ in starts]
 
-    # The minimum over ADMISSIBLE starts only (fragile 47), as `fit.fit_run` has
-    # taken it since 2026-09-04. This fitter took the minimum over every start
-    # until 2026-09-30: a joint O* child walked to a trajectory with a worst
-    # residual of 1.3e3 whose RSS sat 12% BELOW its converged parent's, and was
-    # returned as converged -- an unconverged trajectory can fit the data better
-    # than any solution of the equations.
     certify = lambda free: certificate(pack(jnp.asarray(free)))
     admissible = lambda c: np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE
     best, costs, refused, errors = None, [], [], []
     descent = {}
-    for i, start in enumerate(starts):
-        start_point[0] = np.asarray(start, dtype=float)
-        try:
-            # The trust-region fit, with an infeasible trial point refused like a
-            # non-solution: interior optima are unchanged. Only when a constraint
-            # ends near its bound is the point polished under trust-constr --
-            # which from a FLAT start stops at once (R2 -1, measured 2026-09-30),
-            # so it is never the first solver.
-            sol = optimize.least_squares(residual_np, start, jac=jac_np,
-                                         bounds=(lower, upper),
-                                         x_scale="jac", max_nfev=max_nfev)
-            method = "least_squares"
-            if constraints is not None and np.isfinite(sol.cost) and \
-                    np.min(constraints[0] @ sol.x - constraints[1]) < CONSTRAINT_POLISH_SLACK:
-                polished = _constrained_least_squares(residual_np, jac_np, sol.x, lower, upper,
-                                                      *constraints, max_nfev)
-                if np.isfinite(polished.cost) and polished.cost <= sol.cost:
-                    sol, method = polished, "trust-constr"
-        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+    # The starts are independent descents: run concurrently (`parallel`), then
+    # reduced here IN START ORDER, exactly as the serial loop did. Each unit
+    # reports the steps it rejected; their sum is the counter the serial loop
+    # accumulated.
+    outcomes = _fit._parallel.map_units(
+        _descend_joint_start, [(start, lower, upper, max_nfev) for start in starts],
+        setup=_joint_problem, setup_args=problem_args, problem=problem)
+    rejected_steps[0] = sum(rejected for _kind, _payload, rejected in outcomes)
+    for i, (kind, payload, _rejected) in enumerate(outcomes):
+        if kind == "error":
             costs.append(float("nan"))
-            errors.append(f"start {i}: {type(exc).__name__}: {exc}")
+            errors.append(f"start {i}: {payload}")
             continue
+        sol, method, cert = payload
+        # The cost a winner is chosen by, and the one reported: exactly rounded,
+        # so it does not depend on which process evaluated it (sum_of_squares).
+        sol.cost = 0.5 * _fit._parallel.sum_of_squares(sol.fun)
         costs.append(float(sol.cost))
         if not np.isfinite(sol.cost):
             continue
-        cert = certify(sol.x)
         if not admissible(cert):
             refused.append((cert, i))
             continue
@@ -896,7 +944,8 @@ def descend_joint(model, x0, *, n_multistart=2, max_nfev=600,
         model=model, best=best, costs=costs, n_starts=len(starts), refused=refused,
         descent=descent, rejected_steps=rejected_steps, held=held,
         free_positions=free_positions, lower=lower, upper=upper, constraints=constraints,
-        residual=residual, residual_np=residual_np, pack=pack, certificate=certificate)
+        residual=residual, residual_np=residual_np, pack=pack, certificate=certificate,
+        problem=problem, problem_args=problem_args)
     if not polish:
         return state
 
@@ -961,10 +1010,14 @@ class JointDescent:
     certificate: object = field(repr=False)
     declines: list = field(default_factory=list)
     n_restarts: int = 0
+    #: `_joint_problem(*problem_args)` and its arguments: what a worker rebuilds
+    #: so the guards' evaluations can run in the pool (`parallel.evaluator`).
+    problem: object = field(default=None, repr=False)
+    problem_args: tuple = ()
 
     @property
     def rss(self) -> float:
-        return float(self.best.fun @ self.best.fun)
+        return _fit._parallel.sum_of_squares(self.best.fun)
 
     @property
     def jacobian_was_finite(self) -> bool:
@@ -972,11 +1025,12 @@ class JointDescent:
 
     def _per_run_r2(self, resid) -> list:
         out, pos = [], 0
+        ssq = _fit._parallel.sum_of_squares
         for run in self.model.runs:
             m = len(run.observed)
             r, o = resid[pos:pos + m], np.asarray(run.observed)
             pos += m
-            out.append(1.0 - float(r @ r) / float(((o - o.mean()) ** 2).sum()))
+            out.append(1.0 - ssq(r) / ssq(o - o.mean()))
         return out
 
     def unguarded(self) -> JointFitResult:
@@ -989,7 +1043,8 @@ class JointDescent:
         return JointFitResult(
             theta=theta_full, covariance=cov, names=model.names,
             pinned={n_: float(v) for n_, v in sorted(self.held.items())},
-            per_run_r2=self._per_run_r2(resid), rss=float(resid @ resid), n_points=len(resid),
+            per_run_r2=self._per_run_r2(resid), rss=_fit._parallel.sum_of_squares(resid),
+            n_points=len(resid),
             converged=bool(best.success), message=str(best.message),
             descent=self.descent,
             newton_residual_max=self.certificate(jnp.asarray(theta_full)),
@@ -1010,10 +1065,14 @@ class JointDescent:
         n_free = len(free_positions)
         resid = best.fun
         n = len(resid)
-        s2 = float(resid @ resid) / max(n - n_free, 1)
+        s2 = _fit._parallel.sum_of_squares(resid) / max(n - n_free, 1)
         jac = np.asarray(best.jac)
         jac_finite = bool(np.isfinite(jac).all())
-        audit = _derivcheck.audit_jacobian(self.residual_np, np.asarray(best.x), jac)
+        # The guards' evaluations go through the same pool as the descents.
+        evaluate = (None if self.problem is None else
+                    _fit._parallel.evaluator(_joint_problem, self.problem_args, self.problem))
+        audit = _derivcheck.audit_jacobian(self.residual_np, np.asarray(best.x), jac,
+                                           evaluate=evaluate)
         # `fit_joint` optimises the FULL parameter vector -- there is no free-set
         # indirection here, unlike `axial_fit.fit_joint_axial`, and an earlier edit
         # copied that function's `[free]` subscript across. It was a NameError
@@ -1038,7 +1097,7 @@ class JointDescent:
         # see -- see derivcheck.quadratic_validity and CLAUDE.md fragile 43.
         unquadratic, direction_rises = _derivcheck.quadratic_validity(
             self.residual_np, np.asarray(best.x), audit.jacobian, s2, at_bounds=active,
-            unusable_extra=refused_columns)
+            unusable_extra=refused_columns, evaluate=evaluate)
         beyond_free = beyond_free | unquadratic
 
         # The joint manifold, same single determination -- see
@@ -1079,7 +1138,7 @@ class JointDescent:
         return JointFitResult(
             theta=theta_full, covariance=cov, names=model.names,
             pinned={n_: float(v) for n_, v in sorted(self.held.items())},
-            per_run_r2=self._per_run_r2(resid), rss=float(resid @ resid), n_points=n,
+            per_run_r2=self._per_run_r2(resid), rss=_fit._parallel.sum_of_squares(resid), n_points=n,
             converged=bool(best.success),
             message="; ".join([str(best.message)] + self.declines),
             n_starts_tried=self.n_starts, start_costs=self.costs, rejected_steps=self.rejected_steps[0],

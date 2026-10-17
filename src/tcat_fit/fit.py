@@ -50,6 +50,7 @@ from tcat_kinetics.data import (  # noqa: F401 -- re-exported: callers still rea
     _make_residual, constant_bounds, resample,
 )
 from . import derivcheck as _derivcheck
+from . import parallel as _parallel
 
 
 
@@ -114,6 +115,9 @@ def restart_at_winner(residual, x, jac, bounds, max_nfev, log=None):
         if log is not None:
             log("winner restart declined: non-finite cost")
         return None
+    # Exactly rounded, like the winner's it is compared against
+    # (parallel.sum_of_squares); scipy's own is a BLAS dot product.
+    polish.cost = 0.5 * _parallel.sum_of_squares(polish.fun)
     return polish
 
 
@@ -360,6 +364,53 @@ class FitResult:
         }
 
 
+def _run_problem(mech, run, censoring, solver, held_values, free_positions):
+    """One run's residual, Jacobian and certificate over the free parameters.
+
+    Built from picklable inputs so a worker process can rebuild what the
+    parent's closures hold (`parallel.map_units`); `fit_run` builds it the same
+    way in-process.
+    """
+    from types import SimpleNamespace
+
+    predict, residual_fn, newton_worst = _make_residual(mech, run, censoring, solver=solver)
+    held = jnp.asarray(held_values)
+
+    def pack(free):
+        return held.at[jnp.asarray(free_positions)].set(jnp.asarray(free))
+
+    def residual_np(free):
+        return np.asarray(residual_fn(pack(free)))
+
+    jac_fn = jax.jit(jax.jacfwd(residual_fn))
+
+    def jac_np(free):
+        return np.asarray(jac_fn(pack(free)))[:, free_positions]
+
+    return SimpleNamespace(predict=predict, residual_fn=residual_fn, newton_worst=newton_worst,
+                           pack=pack, residual_np=residual_np, jac_np=jac_np)
+
+
+def _descend_start(problem, unit):
+    """One multistart descent and its convergence certificate, as a unit.
+
+    Never raises for an expected failure: ("error", why) is data the caller's
+    reduction records, exactly as the serial loop recorded it.
+    """
+    start, bounds, max_nfev = unit
+    try:
+        sol = optimize.least_squares(problem.residual_np, start, jac=problem.jac_np,
+                                     bounds=bounds, x_scale="jac", max_nfev=max_nfev)
+        # Exactly rounded in the process that solved, before any comparison
+        # (parallel.sum_of_squares): scipy's own is a BLAS dot product.
+        sol.cost = 0.5 * _parallel.sum_of_squares(sol.fun)
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+        return "error", f"{type(exc).__name__}: {exc}"
+    certificate = (float(problem.newton_worst(problem.pack(sol.x)))
+                   if np.isfinite(sol.cost) else float("nan"))
+    return "ok", (sol, certificate)
+
+
 def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
             x0=None, max_nfev=400, pins=None, censoring="ignore", solver=None,
             guards=True, simultaneous_options=None):
@@ -417,8 +468,6 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
             f"simultaneous_options {sorted(simultaneous_options)} were passed under the "
             f"marching solver {solver or _int.DEFAULT_SOLVER!r}, which would ignore them; a "
             "hashed knob must be READ (fragile 47)")
-    _predict, residual_fn, newton_worst = _make_residual(
-        mech, run, censoring, solver=solver)
     n_k = mech.n_constants
 
     free_scale = fix_log10_scale is None
@@ -432,19 +481,12 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     slot_names = list(mech.constant_names) + [SCALE_PIN_NAME]
     if any(i < 0 or i > n_k for i in pins):
         raise KeyError(f"pinned position outside 0..{n_k}: {sorted(pins)}")
-    held = jnp.asarray([pins.get(i, 0.0) for i in range(n_k + 1)])
+    held_values = [pins.get(i, 0.0) for i in range(n_k + 1)]
     free_positions = [i for i in range(n_k + 1) if i not in pins]
-
-    def pack(free):
-        return held.at[jnp.asarray(free_positions)].set(jnp.asarray(free))
-
-    def residual_np(free):
-        return np.asarray(residual_fn(pack(free)))
-
-    jac_fn = jax.jit(jax.jacfwd(residual_fn))
-
-    def jac_np(free):
-        return np.asarray(jac_fn(pack(free)))[:, free_positions]
+    problem_args = (mech, run, censoring, solver, held_values, free_positions)
+    problem = _run_problem(*problem_args)
+    _predict, residual_fn, newton_worst = problem.predict, problem.residual_fn, problem.newton_worst
+    pack, residual_np, jac_np = problem.pack, problem.residual_np, problem.jac_np
 
     n_free = len(free_positions)
     bounds = (lo[free_positions], hi[free_positions])
@@ -476,19 +518,23 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     best = None
     failures = []
     inadmissible = []
-    for i, start in enumerate(starts):
-        try:
-            sol = optimize.least_squares(
-                residual_np, start, jac=jac_np, bounds=bounds,
-                x_scale="jac", max_nfev=max_nfev,
-            )
-        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+    # The starts are independent descents: run concurrently (`parallel`), then
+    # reduced here IN START ORDER, exactly as the serial loop did.
+    outcomes = _parallel.map_units(
+        _descend_start, [(start, bounds, max_nfev) for start in starts],
+        setup=_run_problem, setup_args=problem_args, problem=problem)
+    for i, (start, (kind, payload)) in enumerate(zip(starts, outcomes)):
+        if kind == "error":
             # Record why. A start that lands somewhere the ODE cannot be
             # integrated is normal and expected; a start that fails for a
             # different reason is a bug, and swallowing both identically lets
             # the second masquerade as the first.
-            failures.append(f"start {i}: {type(exc).__name__}: {exc}")
+            failures.append(f"start {i}: {payload}")
             continue
+        sol, certificate = payload
+        # The cost a winner is chosen by: exactly rounded, so it does not depend
+        # on which process evaluated it (parallel.sum_of_squares).
+        sol.cost = 0.5 * _parallel.sum_of_squares(sol.fun)
         if not np.isfinite(sol.cost):
             failures.append(f"start {i}: non-finite cost")
             continue
@@ -508,7 +554,6 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         # The axial/PSU chain has taken the minimum over ADMISSIBLE starts
         # since 2026-09-03 (`certificate_is_admissible`); this is the same rule
         # on the path that lacked it.
-        certificate = float(newton_worst(pack(sol.x)))
         if not np.isfinite(certificate) or certificate > _int.NEWTON_ADMISSIBLE:
             failures.append(
                 f"start {i}: inadmissible -- worst Newton residual "
@@ -541,7 +586,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     resid = best.fun
     n, p_count = len(resid), len(best.x)
     dof = max(n - p_count, 1)
-    s2 = float(resid @ resid) / dof
+    s2 = _parallel.sum_of_squares(resid) / dof
 
     # Laplace / delta-method covariance in log10 space, so intervals are
     # multiplicative on the constants themselves -- built on an AUDITED
@@ -554,8 +599,10 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
                                       censoring)
         unguarded.descent = descent_record(best, max_nfev)
         return unguarded
+    # The guards' evaluations go through the same pool as the descents.
+    evaluate = _parallel.evaluator(_run_problem, problem_args, problem)
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
-                                       np.asarray(best.jac))
+                                       np.asarray(best.jac), evaluate=evaluate)
     lo_f, hi_f = lo[free_positions], hi[free_positions]
     active = [i for i in range(p_count)
               if min(abs(best.x[i] - lo_f[i]), abs(hi_f[i] - best.x[i])) < 1e-3]
@@ -590,7 +637,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     # Two residual evaluations per direction, at the optimum only.
     unquadratic, direction_rises = _derivcheck.quadratic_validity(
         residual_np, best.x, audit.jacobian, s2, at_bounds=active,
-        unusable_extra=refused_columns)
+        unusable_extra=refused_columns, evaluate=evaluate)
     beyond = beyond | unquadratic
 
     # THE MANIFOLD AT THIS SOLUTION, computed once and recorded so the design
@@ -625,10 +672,10 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     # fit has to be one quantity; which residual was OPTIMISED is recorded
     # separately, in `objective_sum_of_squares`.
     plain = np.asarray(_predict(pack(best.x))) - observed
-    ss_res = float(plain @ plain)
-    ss_tot = float(((observed - observed.mean()) ** 2).sum())
+    ss_res = _parallel.sum_of_squares(plain)
+    ss_tot = _parallel.sum_of_squares(observed - observed.mean())
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
-    objective_ss = float(resid @ resid)
+    objective_ss = _parallel.sum_of_squares(resid)
 
     # Scatter the fitted free values and their errors back into full-length
     # vectors, so a pinned fit reports the same shape as an unpinned one and a
@@ -714,8 +761,8 @@ def _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names, p
     """A FitResult with the point estimate and residual only; every interval absent."""
     observed = np.asarray(run.observed)
     plain = np.asarray(_predict(pack(best.x))) - observed
-    ss_res = float(plain @ plain)
-    ss_tot = float(((observed - observed.mean()) ** 2).sum())
+    ss_res = _parallel.sum_of_squares(plain)
+    ss_tot = _parallel.sum_of_squares(observed - observed.mean())
     full_values = np.asarray(pack(best.x))
     stderr = np.full(n_k + 1, np.inf)
     stderr[[i for i in range(n_k + 1) if i not in free_positions]] = 0.0
@@ -728,7 +775,7 @@ def _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names, p
         converged=bool(best.success), covariance=np.full((n_k + 1, n_k + 1), np.nan),
         log10_scale_stderr=float(stderr[n_k]), scale_was_free=bool(n_k not in pins),
         pinned_indices=sorted(pins), pinned={slot_names[i]: pins[i] for i in sorted(pins)},
-        residual_sum_of_squares=ss_res, objective_sum_of_squares=float(resid @ resid),
+        residual_sum_of_squares=ss_res, objective_sum_of_squares=_parallel.sum_of_squares(resid),
         censoring=censoring, constant_names=mech.constant_names, message=str(best.message),
         identifiable=[False] * n_k, jacobian_source="skipped",
         derivative_audit={"verdict": "skipped"},
