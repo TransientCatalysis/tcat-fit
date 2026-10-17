@@ -65,6 +65,8 @@ def _fit_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--solver", default=None,
                    help="transient integrator (identity includes the derivative "
                         "rule). Gradientless specs: sdirk2-damped-20x40 (default), "
+                        "sdirk2-gated-20x40 (the same with each Newton phase stopped "
+                        "at convergence; ~5x cheaper per iteration), "
                         "backward-euler-damped-20x20, backward-euler-damped-6x6, "
                         "kvaerno3-diffrax-rtol1e-3, or collocation-simultaneous (the "
                         "coverage ODEs transcribed whole). Axial specs: "
