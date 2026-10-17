@@ -724,6 +724,27 @@ def _joint_problem(model, full0, free_positions):
                 run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
         return jnp.concatenate(parts)
 
+    # The residual AND the certificate from ONE integration per run. Until
+    # 2026-10-17 `residual_np` integrated every run for the residual and again
+    # through `integrate` for the certificate: half of every evaluation
+    # (WALLTIME-FLOOR-2026-10-16.md). `production(..., with_certificate=True)` is
+    # proven bit-identical to both calls on every compile path
+    # (tcat-kinetics tests/test_production_certificate.py), so the same
+    # arithmetic as `full_residual` + `certificate`, in the same order.
+    def full_residual_and_certificate(theta):
+        parts = []
+        worst = 0.0
+        scale = 10.0 ** theta[iscale]
+        for i, run in enumerate(model.runs):
+            k = 10.0 ** model.log10_constants(theta, run.temperature_K,
+                                              model.gas_terms[i])
+            trace, w = production(k, ys[i], run.dt, clean, "CO2", with_certificate=True)
+            parts.append(at_observed(run, scale * trace) - obs[i])
+            worst = max(worst, float(w))
+        return jnp.concatenate(parts), worst
+
+    n_residual = int(sum(o.shape[0] for o in obs))
+    obs_dtype = np.result_type(*[np.asarray(o).dtype for o in obs])
     held_vec = jnp.asarray(full0)
     free_idx = jnp.asarray(free_positions)
 
@@ -731,7 +752,6 @@ def _joint_problem(model, full0, free_positions):
         return held_vec.at[free_idx].set(jnp.asarray(free))
 
     residual = lambda free: full_residual(pack(free))
-    raw_residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
     jac = jax.jit(jax.jacfwd(residual))
     jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
     rejected = [0]
@@ -754,14 +774,14 @@ def _joint_problem(model, full0, free_positions):
     feasible = [None]                                  # set below when the model carries constraints
 
     def residual_np(v):
-        r = raw_residual_np(v)
-        if start_point[0] is not None and np.array_equal(np.asarray(v), start_point[0]):
-            return r
-        if feasible[0] is not None and not feasible[0](np.asarray(v)):
+        v = np.asarray(v)
+        at_start = start_point[0] is not None and np.array_equal(v, start_point[0])
+        if not at_start and feasible[0] is not None and not feasible[0](v):
             rejected[0] += 1                           # outside the linear constraints: a failed step
-            return np.full_like(r, np.nan)
-        c = certificate(pack(jnp.asarray(v)))
-        if np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE:
+            return np.full(n_residual, np.nan, dtype=obs_dtype)   # never integrated: its value was discarded
+        r, c = full_residual_and_certificate(pack(jnp.asarray(v)))
+        r = np.asarray(r)
+        if at_start or (np.isfinite(c) and c <= _int.NEWTON_ADMISSIBLE):
             return r
         rejected[0] += 1
         return np.full_like(r, np.nan)
