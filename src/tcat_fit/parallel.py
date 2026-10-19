@@ -116,11 +116,37 @@ def _single_threaded_children():
                 os.environ[k] = v
 
 
-def _init_worker(setup, setup_args) -> None:
+def _init_worker(payload_path) -> None:
     global _PROBLEM
     os.environ.update(SINGLE_THREAD)
     os.environ[ENV] = "1"
+    import pickle
+    with open(payload_path, "rb") as f:
+        setup, setup_args = pickle.load(f)
     _PROBLEM = setup(*setup_args) if setup is not None else None
+
+
+def _write_payload(directory, setup, setup_args) -> str:
+    """Pickle `(setup, setup_args)` to a file a worker loads in its initializer.
+
+    WHY A FILE (tcat-fit#26). `ProcessPoolExecutor` hands each spawned worker its
+    initializer arguments down the start-up pipe, after the preparation data. A
+    worker that dies while preparing (it re-runs a main module that fails, a
+    package missing on a VM) never reads them, and the parent keeps its own copy
+    of the pipe's read end open until the write returns, so it gets no broken
+    pipe: once the payload exceeds the pipe buffer (~64 KB; a joint problem is
+    ~216 KB) the write blocks forever and the call hangs with no error. Measured
+    2026-10-19: 8 KB fell back to serial in 0.1 s, 800 KB hung. With only a path
+    in the pipe, a dead worker is reported as `BrokenProcessPool` and the call
+    falls back to serial. `ForkingPickler` is the pickler the pipe used, so a
+    worker unpickles the same bytes it did before.
+    """
+    from multiprocessing.reduction import ForkingPickler
+
+    path = os.path.join(directory, "setup.pkl")
+    with open(path, "wb") as f:
+        f.write(ForkingPickler.dumps((setup, setup_args)))
+    return path
 
 
 def _run_unit(solve, unit):
@@ -149,18 +175,23 @@ def map_units(solve: Callable[[Any, Any], Any], units: Sequence[Any], *,
         return [solve(here, u) for u in units]
     import concurrent.futures as cf
     import multiprocessing
+    import sys
+    import tempfile
 
     try:
-        with _single_threaded_children():
+        with _single_threaded_children(), tempfile.TemporaryDirectory(prefix="tcat-units-") as tmp:
+            payload = _write_payload(tmp, setup, setup_args)
             ctx = multiprocessing.get_context("spawn")
             with cf.ProcessPoolExecutor(max_workers=n, mp_context=ctx, initializer=_init_worker,
-                                        initargs=(setup, setup_args)) as pool:
+                                        initargs=(payload,)) as pool:
                 futures = [pool.submit(_run_unit, solve, u) for u in units]
                 return [f.result() for f in futures]          # unit order, not completion order
     except Exception as exc:                          # noqa: BLE001 -- serial is always available
-        if log is not None:
-            log(f"parallel units unavailable ({type(exc).__name__}: {str(exc)[:200]}); "
-                f"running {len(units)} serially")
+        # Said on stderr even with no logger: a pool that never ran (workers that
+        # died at start-up) costs N-fold walltime, and silence hid it (#26).
+        msg = (f"parallel units unavailable ({type(exc).__name__}: {str(exc)[:200]}); "
+               f"running {len(units)} serially")
+        (log or (lambda m: print(m, file=sys.stderr)))(msg)
         here = problem if problem is not None or setup is None else setup(*setup_args)
         return [solve(here, u) for u in units]
 
