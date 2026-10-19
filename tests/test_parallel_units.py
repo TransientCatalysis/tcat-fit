@@ -189,3 +189,42 @@ def test_the_evaluator_keeps_point_order_and_reconciles_rejections(monkeypatch):
         seen[workers] = ([r.tobytes() for r in rs], problem.rejected[0])
     assert seen["1"] == seen["2"]
     assert seen["1"][1] == 3
+
+
+_DIES_AT_START = '''
+import sys
+ARGV = sys.argv[sys.argv.index("--") + 1:]     # a spawned child gets the argv below: no "--"
+sys.argv = ["tool"]
+import os
+os.environ["TCAT_WORKERS"] = "2"
+import numpy as np
+from tcat_fit import parallel
+def setup(blob): return float(blob.sum())
+def solve(problem, u): return u * 2
+print(parallel.map_units(solve, [1, 2, 3, 4], setup=setup,
+                         setup_args=(np.ones(int(ARGV[0])),)), flush=True)
+'''
+
+
+@pytest.mark.parametrize("n_floats", [1_000, 1_000_000])
+def test_workers_that_die_at_start_up_fall_back_to_serial_instead_of_hanging(tmp_path, n_floats):
+    """tcat-fit#26. A worker that dies while its main module re-runs never reads its
+    initializer arguments; with those in the start-up pipe and larger than the pipe
+    buffer (8 MB here, a joint problem ~216 KB), the parent's write blocked forever.
+    The payload now travels as a file, so the death is reported, the units run
+    serially, and the fallback is said on stderr. Run in a subprocess under a timeout:
+    the failure being guarded against is a hang, which must fail the test, not stall it."""
+    import subprocess
+    import sys
+
+    script = tmp_path / "dies_at_start.py"
+    script.write_text(_DIES_AT_START)
+    env = {**__import__("os").environ, "PYTHONPATH": __import__("os").pathsep.join(sys.path)}
+    try:
+        done = subprocess.run([sys.executable, str(script), "--", str(n_floats)], cwd=tmp_path,
+                              capture_output=True, text=True, timeout=120, env=env)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"map_units hung with a {8 * n_floats}-byte setup payload (tcat-fit#26)")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.strip() == "[2, 4, 6, 8]"
+    assert "running 4 serially" in done.stderr
