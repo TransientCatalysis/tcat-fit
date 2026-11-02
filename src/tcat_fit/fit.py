@@ -131,6 +131,29 @@ _STOP_CODES = {
 }
 
 
+def stalled_at_start(sol, start) -> bool:
+    """A descent that never left its start: one evaluation, or the start returned.
+
+    On a flat region least_squares meets gtol at its first evaluation and reports
+    success, so neither `converged` nor the certificate can tell this from an
+    optimum (tcat-fit#29: a raw seeded draw won the anchor at R^2 -0.39)."""
+    nfev = getattr(sol, "nfev", None)
+    return (nfev is not None and nfev <= 1) or np.array_equal(np.asarray(sol.x), np.asarray(start))
+
+
+def prefer(candidate, incumbent) -> bool:
+    """Whether `candidate` beats `incumbent` as the multistart winner.
+
+    A start that moved always beats one that stalled, whatever their costs: a
+    stall is the model being flat at a random point, not evidence of a low cost
+    being an optimum. Among equals, lower cost wins (the longstanding rule)."""
+    if incumbent is None:
+        return True
+    if candidate.stalled_at_start != incumbent.stalled_at_start:
+        return incumbent.stalled_at_start
+    return candidate.cost < incumbent.cost
+
+
 def descent_record(sol, max_nfev, method="least_squares", **extra) -> dict:
     """How the descent that produced a reported optimum stopped.
 
@@ -518,6 +541,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     best = None
     failures = []
     inadmissible = []
+    n_stalled = 0
     # The starts are independent descents: run concurrently (`parallel`), then
     # reduced here IN START ORDER, exactly as the serial loop did.
     outcomes = _parallel.map_units(
@@ -562,7 +586,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
                 "is not evidence about the constants")
             inadmissible.append((certificate, sol))
             continue
-        if best is None or sol.cost < best.cost:
+        sol.stalled_at_start = stalled_at_start(sol, start)
+        n_stalled += sol.stalled_at_start
+        if prefer(sol, best):
             best = sol
 
     if best is None:
@@ -597,7 +623,8 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         unguarded = _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names,
                                       pack, _predict, newton_worst, resid, n_k, free_positions,
                                       censoring)
-        unguarded.descent = descent_record(best, max_nfev)
+        unguarded.descent = descent_record(best, max_nfev, stalled_at_start=bool(best.stalled_at_start),
+                                           multistart_stalled=int(n_stalled))
         return unguarded
     # The guards' evaluations go through the same pool as the descents.
     evaluate = _parallel.evaluator(_run_problem, problem_args, problem)
@@ -731,7 +758,8 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         optimality=float(best.optimality),
         multistart_total=len(starts),
         multistart_refused=len(inadmissible),
-        descent=descent_record(best, max_nfev),
+        descent=descent_record(best, max_nfev, stalled_at_start=bool(best.stalled_at_start),
+                                           multistart_stalled=int(n_stalled)),
     )
     if mech.derived_names:
         result.derived_constants = _thermo.derived_constants_report(mech, result)
@@ -788,6 +816,28 @@ def _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names, p
     )
 
 
+def refuse_unusable_anchor(mech, run, anchor) -> None:
+    """Refuse a campaign whose anchor did not fit, before its scale is shared.
+
+    The anchor's log10_scale is held on every other run and its constants seed
+    their warm starts, so a dead anchor sets the whole campaign quietly
+    (tcat-fit#29: a stalled anchor at R^2 -0.39 pinned its scale onto four runs
+    that all reported `converged`). R^2 <= 0 is no better than the mean of the
+    data, which no anchor can be allowed to be; a stalled winner means every
+    admissible start stalled."""
+    why = []
+    if anchor.descent.get("stalled_at_start"):
+        why.append(f"its winning start never moved (nfev {anchor.descent.get('nfev')}, "
+                   f"stop {anchor.descent.get('stop')}): every admissible start sat on a flat region")
+    if not anchor.r_squared > 0:
+        why.append(f"R^2 {anchor.r_squared:.4g} is no better than the data's mean")
+    if why:
+        raise RuntimeError(
+            f"{mech.spec_id}: anchor run {run.label} is unusable -- " + "; ".join(why)
+            + ". Its scale and constants would be propagated to every other run. Seed the "
+            "anchor (`seeds`, a warm-start fit), raise multistart, or choose another anchor.")
+
+
 def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
                  censoring="ignore", seeds=None, solver=None, guards=True,
                  simultaneous_options=None):
@@ -820,6 +870,7 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
                      n_multistart=n_multistart,
                      max_nfev=max_nfev, censoring=censoring, solver=solver, guards=guards,
                      simultaneous_options=simultaneous_options)
+    refuse_unusable_anchor(mech, runs[anchor_index], anchor)
     results = {anchor_index: anchor}
 
     order = sorted(range(len(runs)),
