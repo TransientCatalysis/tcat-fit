@@ -29,13 +29,13 @@ def test_a_descent_that_moved_is_not_a_stall():
     assert not fit.stalled_at_start(_sol(1.0, [1, 2.5], 9), [1, 2])
 
 
-def _ranked(cost, stalled):
-    s = _sol(cost, [0], 1 if stalled else 9)
-    s.stalled_at_start = stalled
+def _ranked(cost, flat):
+    s = _sol(cost, [0], 1 if flat else 9)
+    s.stalled_at_start = s.flat_at_start = flat
     return s
 
 
-def test_a_start_that_moved_beats_a_cheaper_stall():
+def test_a_start_that_moved_beats_a_cheaper_flat_stall():
     assert fit.prefer(_ranked(10.0, False), _ranked(1.0, True))
     assert not fit.prefer(_ranked(1.0, True), _ranked(10.0, False))
 
@@ -50,10 +50,11 @@ def test_a_stall_still_wins_when_every_start_stalled():
     assert fit.prefer(_ranked(1.0, True), _ranked(2.0, True))
 
 
-def _anchor(r2, stalled):
+def _anchor(r2, flat, stalled=None):
+    stalled = flat if stalled is None else stalled
     return SimpleNamespace(r_squared=r2, log10_scale=-3.0, log10_k=np.zeros(2),
-                           descent={"stalled_at_start": stalled, "nfev": 1 if stalled else 40,
-                                    "stop": "gtol"})
+                           descent={"stalled_at_start": stalled, "flat_at_start": flat,
+                                    "nfev": 1 if stalled else 40, "stop": "gtol"})
 
 
 def _campaign(monkeypatch, anchor):
@@ -82,3 +83,38 @@ def test_fit_campaign_proceeds_from_a_good_anchor(monkeypatch):
     calls, run = _campaign(monkeypatch, _anchor(0.93, False))
     results, scale = run()
     assert calls == ["r513.0", "r473.0"] and scale == -3.0
+
+
+def _stall(jac, fun=(0.1, -0.2, 0.05)):
+    s = _sol(1.0, [1.0, 2.0], 1)
+    s.jac, s.fun = np.asarray(jac, float), np.asarray(fun, float)
+    return s
+
+
+def test_a_stall_on_a_flat_model_is_flat():
+    """tcat-fit#29's case: FD column norms 1e-13 to 1e-9 against residuals of order 0.1."""
+    assert fit.flat_at_start(_stall([[1e-13, 1e-10], [0, 1e-9], [1e-12, 0]]), [1.0, 2.0])
+
+
+def test_a_warm_start_that_stops_at_its_optimum_is_not_flat():
+    """Notebook 05, 2026-11-02: an embedding seed meets gtol at once and is the right answer."""
+    assert fit.stalled_at_start(_stall([[0.3, 1e-4], [0.1, 0], [0.2, 1e-5]]), [1.0, 2.0])
+    assert not fit.flat_at_start(_stall([[0.3, 1e-4], [0.1, 0], [0.2, 1e-5]]), [1.0, 2.0])
+
+
+def test_a_descent_that_moved_is_never_flat():
+    s = _stall([[0, 0], [0, 0], [0, 0]])
+    s.x, s.nfev = np.array([1.5, 2.0]), 12
+    assert not fit.flat_at_start(s, [1.0, 2.0])
+
+
+def test_a_warm_start_at_its_optimum_beats_a_worse_start_that_moved():
+    at_optimum = _ranked(1.0, False)
+    at_optimum.stalled_at_start = True
+    assert fit.prefer(at_optimum, _ranked(2.0, False))
+
+
+def test_fit_campaign_accepts_a_seeded_anchor_that_stopped_at_its_optimum(monkeypatch):
+    calls, run = _campaign(monkeypatch, _anchor(0.94, flat=False, stalled=True))
+    results, scale = run()
+    assert calls == ["r513.0", "r473.0"]

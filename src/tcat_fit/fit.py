@@ -141,16 +141,45 @@ def stalled_at_start(sol, start) -> bool:
     return (nfev is not None and nfev <= 1) or np.array_equal(np.asarray(sol.x), np.asarray(start))
 
 
+#: A stalled start is FLAT when no Jacobian column reaches this fraction of the
+#: residual norm. Measured on the tcat-fit#29 stalls: column norms 1e-13 and 1e-9
+#: against residuals of order 0.1. A real fit always has a live column (the scale's
+#: alone is of the order of the prediction), so a warm start that stops at once
+#: because it sits AT an optimum is not flat.
+FLAT_JACOBIAN_RTOL = 1e-6
+
+
+def flat_at_start(sol, start) -> bool:
+    """A start that stalled because the model is flat there, not because it is optimal.
+
+    Stalling alone is the WRONG test: a seed at an optimum (an embedding warm start,
+    notebook 05's reversible parent from its irreversible guess) meets gtol at its
+    first evaluation too, and refusing it is a false positive that stopped a
+    notebook of record (2026-11-02). Flatness is what tcat-fit#29's dead starts had
+    and an optimum never has."""
+    if not stalled_at_start(sol, start):
+        return False
+    jac = getattr(sol, "jac", None)
+    if jac is None:
+        return False
+    jac = np.asarray(jac.toarray() if hasattr(jac, "toarray") else jac, dtype=float)
+    if jac.size == 0 or not np.all(np.isfinite(jac)):
+        return False
+    scale = float(np.sqrt(_parallel.sum_of_squares(np.asarray(sol.fun, dtype=float))))
+    return float(np.max(np.linalg.norm(jac, axis=0))) <= FLAT_JACOBIAN_RTOL * max(scale, np.finfo(float).tiny)
+
+
 def prefer(candidate, incumbent) -> bool:
     """Whether `candidate` beats `incumbent` as the multistart winner.
 
-    A start that moved always beats one that stalled, whatever their costs: a
-    stall is the model being flat at a random point, not evidence of a low cost
-    being an optimum. Among equals, lower cost wins (the longstanding rule)."""
+    A start that moved always beats one that sat on a FLAT region, whatever their
+    costs: that low cost is the model being flat at a random point, not evidence
+    of an optimum. A start that stalled at an optimum is an ordinary candidate.
+    Among equals, lower cost wins (the longstanding rule)."""
     if incumbent is None:
         return True
-    if candidate.stalled_at_start != incumbent.stalled_at_start:
-        return incumbent.stalled_at_start
+    if candidate.flat_at_start != incumbent.flat_at_start:
+        return incumbent.flat_at_start
     return candidate.cost < incumbent.cost
 
 
@@ -542,6 +571,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     failures = []
     inadmissible = []
     n_stalled = 0
+    n_flat = 0
     # The starts are independent descents: run concurrently (`parallel`), then
     # reduced here IN START ORDER, exactly as the serial loop did.
     outcomes = _parallel.map_units(
@@ -587,7 +617,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
             inadmissible.append((certificate, sol))
             continue
         sol.stalled_at_start = stalled_at_start(sol, start)
+        sol.flat_at_start = flat_at_start(sol, start)
         n_stalled += sol.stalled_at_start
+        n_flat += sol.flat_at_start
         if prefer(sol, best):
             best = sol
 
@@ -624,7 +656,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
                                       pack, _predict, newton_worst, resid, n_k, free_positions,
                                       censoring)
         unguarded.descent = descent_record(best, max_nfev, stalled_at_start=bool(best.stalled_at_start),
-                                           multistart_stalled=int(n_stalled))
+                                           flat_at_start=bool(best.flat_at_start),
+                                           multistart_stalled=int(n_stalled),
+                                           multistart_flat=int(n_flat))
         return unguarded
     # The guards' evaluations go through the same pool as the descents.
     evaluate = _parallel.evaluator(_run_problem, problem_args, problem)
@@ -759,7 +793,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         multistart_total=len(starts),
         multistart_refused=len(inadmissible),
         descent=descent_record(best, max_nfev, stalled_at_start=bool(best.stalled_at_start),
-                                           multistart_stalled=int(n_stalled)),
+                                           flat_at_start=bool(best.flat_at_start),
+                                           multistart_stalled=int(n_stalled),
+                                           multistart_flat=int(n_flat)),
     )
     if mech.derived_names:
         result.derived_constants = _thermo.derived_constants_report(mech, result)
@@ -823,12 +859,15 @@ def refuse_unusable_anchor(mech, run, anchor) -> None:
     their warm starts, so a dead anchor sets the whole campaign quietly
     (tcat-fit#29: a stalled anchor at R^2 -0.39 pinned its scale onto four runs
     that all reported `converged`). R^2 <= 0 is no better than the mean of the
-    data, which no anchor can be allowed to be; a stalled winner means every
-    admissible start stalled."""
+    data, which no anchor can be allowed to be; a FLAT winner means every
+    admissible start sat where the model does not respond. A winner that stalled
+    at an optimum (a seeded anchor) is not refused: that was the false positive of
+    2026-11-02."""
     why = []
-    if anchor.descent.get("stalled_at_start"):
+    if anchor.descent.get("flat_at_start"):
         why.append(f"its winning start never moved (nfev {anchor.descent.get('nfev')}, "
-                   f"stop {anchor.descent.get('stop')}): every admissible start sat on a flat region")
+                   f"stop {anchor.descent.get('stop')}) and the model is flat there: every "
+                   "admissible start sat on a flat region")
     if not anchor.r_squared > 0:
         why.append(f"R^2 {anchor.r_squared:.4g} is no better than the data's mean")
     if why:
