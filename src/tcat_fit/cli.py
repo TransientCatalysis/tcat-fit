@@ -312,11 +312,12 @@ def _log_censoring(ctx, document, treatment, where, zero_floor=False):
     # pre-clamp values carry the information the clamp removed.
     if treatment == "ignore" and zero_floor:
         ctx.log(
-            f"WARNING {document.get('dataset_id')}: {where}, and those points are "
-            "a clamp at zero. No censoring treatment can undo that (a prediction "
-            "cannot fall below zero, so one_sided equals ignore here); to keep "
-            "the pre-clamp values, fit concentrations calibrated with "
-            "floor_policy=preserve."
+            f"WARNING {document.get('dataset_id')}: {where}, and censoring=ignore "
+            "treats those points as exact observations. Parameters this channel "
+            "informs are biased toward the bound. That is a clamp at zero, which "
+            "no censoring treatment can undo (a prediction cannot fall below "
+            "zero, so one_sided equals ignore here); to keep the pre-clamp "
+            "values, fit concentrations calibrated with floor_policy=preserve."
         )
     elif treatment == "ignore":
         ctx.log(
