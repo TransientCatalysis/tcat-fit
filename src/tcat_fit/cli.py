@@ -272,7 +272,26 @@ def _report_censoring(ctx, document: dict, treatment: str) -> None:
                  else "an unstated share")
         where = (f"{share} of {column} is {censoring.get('kind')} at "
                  f"{censoring.get('lower_bound')}")
-        _log_censoring(ctx, document, treatment, where)
+        _log_censoring(ctx, document, treatment, where,
+                       zero_floor=censoring.get("lower_bound") == 0)
+
+
+def _check_censoring(treatment: str, thermo_block) -> None:
+    """Refuse a censoring treatment on a path that would not apply it.
+
+    Neither joint fitter (differential or axial) has a censoring branch in its
+    residual, so `one_sided` there was hashed, recorded and logged as applied
+    while changing nothing but the id (tcat-fit#33). Refused before the runs
+    load, so no "penalise only predictions ABOVE the bound" line is ever logged
+    for a fit that does not do it.
+    """
+    if thermo_block and treatment != "ignore":
+        raise ToolError(
+            f"censoring={treatment} is not implemented on the joint "
+            "(thermodynamic) fit: its residual has no censoring branch, so the "
+            "value would change the artifact id and nothing else. Use "
+            "censoring=ignore; to remove a clamp at zero, fit concentrations "
+            "calibrated with floor_policy=preserve.")
 
 
 def _fitted_columns(ctx) -> tuple:
@@ -286,8 +305,20 @@ def _fitted_columns(ctx) -> tuple:
     return ("co_frac", "co2_frac") if mode == "co-and-co2" else ("co2_frac",)
 
 
-def _log_censoring(ctx, document, treatment, where):
-    if treatment == "ignore":
+def _log_censoring(ctx, document, treatment, where, zero_floor=False):
+    # A model prediction here cannot go below zero, so at a zero floor the
+    # one-sided residual max(predict - 0, 0) IS the ignore residual: advising
+    # one_sided would change the id and nothing else (tcat-fit#33). Only the
+    # pre-clamp values carry the information the clamp removed.
+    if treatment == "ignore" and zero_floor:
+        ctx.log(
+            f"WARNING {document.get('dataset_id')}: {where}, and those points are "
+            "a clamp at zero. No censoring treatment can undo that (a prediction "
+            "cannot fall below zero, so one_sided equals ignore here); to keep "
+            "the pre-clamp values, fit concentrations calibrated with "
+            "floor_policy=preserve."
+        )
+    elif treatment == "ignore":
         ctx.log(
             f"WARNING {document.get('dataset_id')}: {where}, and censoring=ignore "
             "treats those points as exact observations. Parameters this channel "
@@ -337,6 +368,7 @@ def _fit(ctx: RunContext) -> None:
 
     dt = float(ctx.parameters.get("dt", 0.05))
     censoring = ctx.parameters.get("censoring", "ignore")
+    _check_censoring(censoring, thermo_block)
     runs = []
     dataset_documents = []
     anchor_report = None
