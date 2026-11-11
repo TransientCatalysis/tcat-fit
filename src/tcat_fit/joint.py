@@ -37,8 +37,8 @@ constant at an unvisited temperature.
 
 STATUS: prototype, in-process. Fits here do not mint store artifacts; promoting
 this parameterisation into a `tcat-fit` model-spec variant (free_parameters in
-(log10A, Ea, dH, dS) with physical bounds) is a specification change on the
-September meeting agenda, deliberately cheap because mechanisms are data.
+(log10A, Ea, dH, dS) with physical bounds) is a specification change,
+deliberately cheap because mechanisms are data.
 """
 
 from __future__ import annotations
