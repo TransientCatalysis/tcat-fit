@@ -32,8 +32,8 @@ pytestmark = pytest.mark.skipif(not SPEC.exists(), reason="spec examples not gen
 
 #: Constants whose trajectory CONVERGES on this coarse grid (6 nodes, 8 ms,
 #: Courant below one): Newton residual at machine precision, a CO2 outlet that moves.
-#: The campaign's pinned-constant seed, two decades higher, leaves a residual of
-#: 23 on this synthetic run, and two non-solutions agreeing would prove nothing.
+#: Constants two decades higher do not converge on this synthetic run, and two
+#: non-solutions agreeing would prove nothing.
 SEED = np.array([4.00, 1.00, 2.00, -1.00, 2.00, 3.00, 1.90, 3.00])
 START, END = 18.0, 34.0
 
@@ -54,16 +54,16 @@ def _synthetic_run():
     share = injector / (carrier + injector)
     channels = {}
     for i, (name, low, high) in enumerate((
-            ("CO", 0.0, 0.5 * share), ("O2", 0.2 * (1 - share), 0.2 * (1 - share) * 0.98),
+            ("CO", 0.0, 0.4 * share), ("O2", 0.2 * (1 - share), 0.2 * (1 - share) * 0.98),
             ("CO2", 1e-5, 2e-4))):
-        stamps = np.arange(0.05 + 0.0568 * i, 40.0, 0.2838)
+        stamps = np.arange(0.05 + 0.06 * i, 40.0, 0.3)
         channels[name] = (stamps, np.where(on(stamps), high, low))
     # The tracer: the carrier's Ar plus the injector's while the valve is open.
-    stamps = np.arange(0.05 + 0.0568 * 3, 40.0, 0.2838)
-    channels["Ar"] = (stamps, 0.0035 + np.where(on(stamps), 0.05 * share, 0.0))
+    stamps = np.arange(0.05 + 0.06 * 3, 40.0, 0.3)
+    channels["Ar"] = (stamps, 0.004 + np.where(on(stamps), 0.04 * share, 0.0))
     return af.AxialRun(
         label="synthetic-bed",
-        temperature_K=459.15,
+        temperature_K=460.0,
         bed=ax.Bed(length_m=0.01, diameter_m=0.004, void_fraction=0.85,
                    particle_diameter_m=1.0e-4, catalyst_mass_kg=2.0e-6,
                    site_density_mol_per_kg=5.0e-3),
@@ -74,10 +74,10 @@ def _synthetic_run():
             "carrier_m3_s": carrier,
             "injector_m3_s": injector,
             "total_flow_m3_s": carrier + injector,
-            "injector_mol_frac": {"CO": 0.5, "Ar": 0.05},
+            "injector_mol_frac": {"CO": 0.4, "Ar": 0.04},
             "carrier": "He",
             "carrier_mol_frac": {"O2": 0.2},
-            "feed_mol_frac": {"O2": 0.2, "Ar": 0.0035},
+            "feed_mol_frac": {"O2": 0.2, "Ar": 0.004},
         },
     )
 
@@ -141,9 +141,9 @@ def test_after_the_buffer_the_windowed_bed_is_the_whole_record_bed(pair):
         windowed, jnp.asarray(k), ("CO2",))["CO2"]))
     span = float(np.ptp(full))
     assert span > 1e-5, "the CO2 trace does not move; the comparison would be vacuous"
-    # Measured 2026-10-14: 0.39% of span at the first scored stamp, shrinking
-    # ~0.77x per stamp (a ~1.1 s surface relaxation at these slow constants) to
-    # 1e-13 by the window's end. The 5 s buffer is a constant of what the window
+    # Measured on this synthetic run: about 0.4% of span at the first scored stamp,
+    # shrinking ~0.75x per stamp (a ~1 s surface relaxation at these slow constants)
+    # to below 1e-9 by the window's end. The 5 s buffer is a constant of what the window
     # MEANS (data.window), so what survives it is reported, not tuned away; a
     # CLOCK error would not decay, and would show at the pulse edges instead.
     gap = np.abs(full - cut) / span

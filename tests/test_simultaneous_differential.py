@@ -483,7 +483,7 @@ def test_fit_run_dispatches_the_simultaneous_name_and_refuses_its_knobs_under_a_
                     simultaneous_options={"element_s": 0.3, "nlp_backend": "pounce"})
     assert out == "result"
     assert seen["element_s"] == 0.3 and seen["nlp_backend"] == "pounce" and seen["n_multistart"] == 2
-    with pytest.raises(ValueError, match="fragile 47"):
+    with pytest.raises(ValueError, match="hashed knob must be READ"):
         F.fit_run(mech, run, simultaneous_options={"element_s": 0.3})
 
 

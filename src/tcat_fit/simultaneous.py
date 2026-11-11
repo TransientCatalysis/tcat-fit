@@ -108,16 +108,15 @@ def check_supported(mech, reactor: dict, censoring: str = "ignore") -> None:
         raise ValueError(
             f"{mech.spec_id} asks for convection={convection!r}, outlet={outlet!r}; "
             f"the {SOLVER_NAME} solver implements only the conservative bed "
-            "(convection='centred', outlet='convective'). Reproducing PSU's "
-            "discretisation is the shooting solvers' job -- see "
-            "DISCOPT-AXIAL-BED-BRIEF.md section 6."
+            "(convection='centred', outlet='convective'). Reproducing the "
+            "reference model's discretisation is the shooting solvers' job."
         )
     if censoring != "ignore":
         raise ValueError(
             f"censoring={censoring!r} puts a kink (max(0, model - bound)) in a "
-            f"smooth NLP; the {SOLVER_NAME} solver refuses it. On this data the "
-            "one-sided treatment is bit-identical to ignore (the measured null "
-            "in CLAUDE.md task 4); use the shooting solvers where it is not."
+            f"smooth NLP; the {SOLVER_NAME} solver refuses it. Where the bound is "
+            "zero and the model never goes below it, the one-sided treatment is "
+            "identical to ignore; use the shooting solvers where it is not."
         )
 
 
@@ -1133,7 +1132,7 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
 
     held_positions = sorted(held_at)
     # A held slot carries zero variance, and zero width would read as a perfect
-    # measurement in the exact flag M9 is counted in. `fit.fit_run` shipped that
+    # measurement in the exact flag identified constants are counted in. `fit.fit_run` shipped that
     # bug once; it is not shipping here.
     identifiable = [bool(h < _fit.IDENTIFIABLE_HALF_WIDTH_DECADES)
                     and j not in held_at and j not in at_bounds

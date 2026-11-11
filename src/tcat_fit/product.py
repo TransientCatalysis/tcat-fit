@@ -178,19 +178,19 @@ def build_model_document(*, mech, results, log10_scale, dataset_documents,
                 "MARGINAL flags, and on this fit that is not sufficient: the "
                 f"largest off-diagonal parameter correlation is {max_corr:.3f}, so "
                 "constants can carry tight marginal intervals while being "
-                "determined only in combination. Milestone M9 is stated in terms "
-                "of identifiable constants; answering it honestly needs profile "
+                "determined only in combination. Counting identifiable "
+                "constants honestly needs profile "
                 "likelihood over these parameters, not this criterion."
                 if max_corr is not None else
                 "Marginal flags; no covariance was recorded for this fit."
             ),
         },
         "limitations": _limitations(mech, results, log10_scale, max_corr),
-        "example_use": "tcat-campaign-coox/pipeline/run_pipeline.py",
+        "example_use": "tcat-fit --in <model spec> --in <concentration traces>",
         "access_status": access,
         "license": license_,
         "notes": (
-            "Emitted by tcat-fit-coox alongside the uncertainty ensemble it "
+            "Emitted by tcat-fit alongside the uncertainty ensemble it "
             "cites. The ensemble is the parameters; this document is the product "
             "wrapper a registry lists and a publication cites."
         ),
@@ -203,7 +203,7 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
 
     One model across every campaign temperature: the parameters are physical
     -- (log10A, Ea) per step, (dH_ads, dS_ads) per adsorbate -- and these are
-    the constants the project is ultimately after (M9), so this document is
+    the constants a study is ultimately after, so this document is
     the product wrapper that path mints.
     """
     import numpy as np
@@ -256,9 +256,9 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
             f"transient(s) spanning {min(temps) - 273.15:.0f}-"
             f"{max(temps) - 273.15:.0f} C under the specification's "
             "arrhenius-detailed-balance parameterisation. The fitted "
-            "adsorption enthalpies and entropies are the M9 deliverable; "
+            "adsorption enthalpies and entropies are physical quantities; "
             "comparing them against an independently measured catalyst "
-            "property is the milestone's own test."
+            "property is the test of whether they mean anything."
         ),
         "architecture": block,
         "hyperparameters": {
@@ -334,11 +334,11 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
             "independent check (calorimetry or chemisorption on THIS "
             "catalyst) has not been run."
         ),
-        "example_use": "tcat-campaign-coox/examples/03_fit.ipynb",
+        "example_use": "tcat-fit --in <model spec with a thermodynamics block> --in <traces at several temperatures>",
         "access_status": access,
         "license": license_,
         "notes": (
-            "Emitted by tcat-fit-coox's joint path alongside the mixed-"
+            "Emitted by tcat-fit's joint path alongside the mixed-"
             "transform uncertainty ensemble it cites."
         ),
     }

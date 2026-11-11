@@ -146,9 +146,9 @@ def check_supported(mech, censoring: str = "ignore") -> None:
     if censoring != "ignore":
         raise ValueError(
             f"censoring={censoring!r} puts a kink (max(0, model - bound)) in a "
-            f"smooth NLP; the {SOLVER_NAME} solver refuses it. On this data the "
-            "one-sided treatment is bit-identical to ignore (the measured null in "
-            "CLAUDE.md task 4); use the shooting solvers where it is not.")
+            f"smooth NLP; the {SOLVER_NAME} solver refuses it. Where the bound is "
+            "zero and the model never goes below it, the one-sided treatment is "
+            "identical to ignore; use the shooting solvers where it is not.")
     lumped = any(s["rate_sites"] < 0 for s in mech.steps)
     if mech.equilibrated_steps and lumped:
         # The same refusal `integrate.compile_integrator` makes, in its words.

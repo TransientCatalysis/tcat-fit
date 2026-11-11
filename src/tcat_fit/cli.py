@@ -1,24 +1,14 @@
 """`tcat-fit`: the CLI, split out of a campaign's tools module on 2026-09-08 by call graph --
 every name here is reachable from this tool's registration and no other tool's.
 
-The original tools.py docstring, for the record:
+It is checked black-box against the hub's declaration:
 
----
-
-The three conforming commands this spoke provides.
-
-    tcat-ingest-coox     --manifest <dataset.json>      -> canonical artifact
-    tcat-calibrate-coox  --in RAW --in CAL              -> derived artifact
-    tcat-fit-coox        --in CONC [--in CONC ...]      -> uncertainty ensemble
-
-Each is checked black-box against the hub's declaration:
-
-    tcat-conform tcat-fit-coox --as tcat-fit
+    tcat-conform tcat-fit --as tcat-fit
 
 The contract obligations -- exactly one artifact id on stdout, deterministic
 ids, `--dry-run` that writes nothing, atomic commit, a provenance record -- are
 carried by the SDK's `Tool`. What is left here is the three things only this
-spoke knows: its flags, which of them enter the hash, and what to write.
+tool knows: its flags, which of them enter the hash, and what to write.
 """
 
 from __future__ import annotations
@@ -173,8 +163,7 @@ def _fit_hashed(args, params: dict) -> dict:
     # re-key every previously minted fit artifact.
     if out.get("channels") == "co2":
         del out["channels"]
-    # `weighting` closes the hash-completeness hole the meeting doc's section 1.9
-    # names: unweighted and range-weighted fits were indistinguishable by id.
+    # `weighting` closes a hash-completeness hole: unweighted and range-weighted fits were indistinguishable by id.
     # There is NO canonicalised default, because today's behavior differs by
     # path (differential unweighted, axial range-weighted) -- absence means
     # "whatever this path has always done" and every existing id keeps its
@@ -211,8 +200,7 @@ def _check_weighting(ctx: RunContext, path: str) -> None:
     """Refuse an explicit `weighting` this path does not implement.
 
     The parameter is declared and hashed so that unweighted and range-weighted
-    fits stop being indistinguishable by id (the hash-completeness hole the
-    meeting doc's section 1.9 names). Absence means the path's longstanding
+    fits stop being indistinguishable by id (a hash-completeness hole). Absence means the path's longstanding
     behavior. An explicit value either states that behavior (allowed -- but
     hashed, so the stated and unstated spellings are different ids ON PURPOSE:
     the explicit one certifies the choice) or asks for one this path does not
@@ -432,9 +420,8 @@ def _fit(ctx: RunContext) -> None:
         )
     if ctx.parameters.get("marginalize"):
         raise ToolError(
-            "marginalize is declared and hashed but not yet wired into this "
-            "implementation; the marginalized-Laplace prototype lives in "
-            "tcat_coox.marginalize and runs on a committed fit artifact. "
+            "marginalize is declared and hashed but not implemented in this "
+            "tool: no public module propagates upstream uncertainty into a fit yet. "
             "Refusing rather than minting a conditional interval under a "
             "marginalized id."
         )
@@ -984,8 +971,8 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     The specification asked for it (thermodynamics.parameterisation), so the
     free parameters are physical -- (log10A, Ea) per step, (dH_ads, dS_ads)
     per adsorbate -- and every reverse constant follows from detailed balance
-    against the gas source the spec names. These constants are the project's
-    actual deliverable (M9), which is why this path mints artifacts like any
+    against the gas source the spec names. These constants are what a
+    study is ultimately after, which is why this path mints artifacts like any
     other fit rather than living in a notebook.
     """
     # This path runs the marching solvers only. Until 2026-09-29 it never read
@@ -1398,7 +1385,7 @@ def _read_spec(directory) -> dict:
     raise ToolError(
         f"input 0 ({directory.name}) is not a model specification. tcat-fit takes "
         "the specification first and the traces after it -- register one with "
-        "tcat-spec-coox."
+        "tcat-spec."
     )
 
 
@@ -1502,8 +1489,8 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
                 "constants are determined essentially only as a product -- each has "
                 "a tight marginal interval while the pair is undetermined along the "
                 "ridge between them. A constant can therefore be flagged "
-                "identifiable here and still not be separately measurable. Milestone "
-                "M9 asks for identifiable constants, and answering it honestly needs "
+                "identifiable here and still not be separately measurable. Counting "
+                "identifiable constants honestly needs "
                 "a criterion that looks at the covariance rather than its diagonal: "
                 "profile likelihood is the usual one."
             ),
@@ -1526,7 +1513,7 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
             "diagonal: the correlation structure is the part an experiment-design "
             "criterion actually uses, and several of these constants are only "
             "determined as products.\n\n"
-            f"Fitted by tcat-fit-coox against mechanism {mech.spec_id!r} "
+            f"Fitted by tcat-fit against mechanism {mech.spec_id!r} "
             f"({mech.name}): {len(mech.steps)} steps, {mech.n_constants} free "
             "constants. The mechanism is input 0 of this artifact, so the "
             "provenance chain records exactly which one produced these numbers and "
@@ -1582,7 +1569,8 @@ FIT = Tool(
     libraries=("tcat_kinetics",),
     name="tcat-fit",
     prefix="fit",
-    help="Fit the five-step LH CO oxidation mechanism to measured CO2 transients.",
+    help="Fit the microkinetic mechanism of the model specification (input 0) to "
+         "measured concentration transients.",
     epilog="Backed by discopt-mkm for the mechanism; see integrate.py for the solver.",
     run=_fit,
     min_inputs=1,
@@ -1594,7 +1582,7 @@ FIT = Tool(
     # machine-sensitive, in which case THAT run is minted stochastic
     # (`probe.apply`; tcat-tool-standard#22, stage 2).
     determinism="deterministic",
-    notes="tcat-campaign-coox. Eight-constant variant; see mechanism.py.",
+    notes="The mechanism is input 0, a model-spec artifact; see tcat_kinetics.mechanism.",
 )
 
 

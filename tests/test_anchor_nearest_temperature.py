@@ -34,8 +34,8 @@ def test_a_run_at_an_unseen_temperature_embeds_from_the_nearest_one():
         {"temperature_K": 459.15, "constants": names, "log10_k": [1.0] * len(names), "log10_scale": -2.0},
         {"temperature_K": 473.15, "constants": names, "log10_k": [3.0] * len(names), "log10_scale": -3.0},
     ]}
-    runs = [SimpleNamespace(label="b29-191", temperature_K=464.15),   # nearest: 459.15
-            SimpleNamespace(label="b29-210", temperature_K=483.15)]   # nearest: 473.15
+    runs = [SimpleNamespace(label="run-191c", temperature_K=464.15),   # nearest: 459.15
+            SimpleNamespace(label="run-210c", temperature_K=483.15)]   # nearest: 473.15
     ctx = _ctx()
     seeds = cli._embedded_seeds(ctx, mech, runs, report)
     assert np.allclose(seeds[0], [1.0] * len(names) + [-2.0])

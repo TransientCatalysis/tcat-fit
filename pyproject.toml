@@ -34,7 +34,6 @@ tcat-fit = "tcat_fit._entry:fit_main"   # refuses by name without the [fit] extr
 [project.urls]
 Homepage = "https://github.com/TransientCatalysis/tcat-fit"
 "Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
-"Campaign that uses it" = "https://github.com/TransientCatalysis/tcat-campaign-coox"
 
 [tool.setuptools.packages.find]
 where = ["src"]

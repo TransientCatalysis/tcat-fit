@@ -154,7 +154,7 @@ class Prepared:
 #: range of the default at small steps; far worse once Courant exceeds ~4). Wins only where
 #: fronts are smoother than the grid resolves.
 #:
-#: `qss-gas-damped` eliminates the gas entirely (the cqbax reduction with the
+#: `qss-gas-damped` eliminates the gas entirely (the circx reduction with the
 #: roles swapped). MEASURED VERDICT ON PRBS DATA: too crude -- the bed's
 #: holdup reaches the record as a phase shift the reconstruction
 #: itself uses, and deleting it costs tens of percent of range,
@@ -210,7 +210,7 @@ def _compile_adaptive(mech, bed, grid, operators, *, velocity="psu-variable",
     except ImportError as exc:
         raise ValueError(
             f"solver {ADAPTIVE_SOLVER!r} needs diffrax: "
-            "pip install 'tcat-campaign-coox[adaptive]'") from exc
+            "pip install 'tcat-kinetics[adaptive]'") from exc
 
 
 AXIAL_SOLVERS = {

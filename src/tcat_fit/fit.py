@@ -519,7 +519,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         raise ValueError(
             f"simultaneous_options {sorted(simultaneous_options)} were passed under the "
             f"marching solver {solver or _int.DEFAULT_SOLVER!r}, which would ignore them; a "
-            "hashed knob must be READ (fragile 47)")
+            "hashed knob must be READ")
     n_k = mech.n_constants
 
     free_scale = fix_log10_scale is None
@@ -778,8 +778,8 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         message=str(best.message),
         # A held parameter is never identifiable: its stderr is zero because it
         # was not estimated, and reading that zero as a tight interval reports
-        # an assumption as a measurement -- which is precisely the claim the
-        # M9 milestone is counted in.
+        # an assumption as a measurement -- in precisely the flag a count of
+        # identified constants is read from.
         identifiable=[bool(h < IDENTIFIABLE_HALF_WIDTH_DECADES) and i not in pins
                       for i, h in enumerate(half_width)],
         jacobian_source=audit.jacobian_source,
@@ -1090,8 +1090,8 @@ def fit_run_estimable(mech, run, *, rule="magnitude-break", censoring="ignore",
     is why that rule is not offered.
 
     A held constant is reported with zero stderr and `identifiable=False`, so it
-    can never be counted as an identification: that distinction is the one M9 is
-    stated in.
+    can never be counted as an identification: that distinction is the one a count of
+    identified constants is stated in.
 
     Returns ``(FitResult, decision)``.
     """
