@@ -2,16 +2,15 @@
 
 Until 2026-09-04 `audit_jacobian` resolved an AD-vs-FD disagreement by adopting
 the finite differences. That is only sound if the finite differences are the
-trustworthy side, and on the gradientless integrator they are not: fragile
-point 16 records that this objective's fine-scale response is dominated by
+trustworthy side, and on the gradientless integrator they are not:
+this objective's fine-scale response is dominated by
 micro-discontinuities, so |FD| grows like 1/h below the smooth scale. Both
 `AUDIT_STEPS` sit inside that regime.
 
-Measured on B29 200 C: FD column norms fall monotonically toward AD as the step
-grows (k1: 0.535 at h=0.003, 0.377 at 0.01, 0.100 at 0.03 and at 0.1, against
-AD's 0.0992), so the audit manufactured the disagreement, then resolved it the
-wrong way -- minting intervals about 5x too tight at three of five
-temperatures. These tests pin the arbitration in BOTH directions, so it cannot
+Measured on a real run: FD column norms fall monotonically toward AD as the step
+grows, reaching it only above both audit steps, so the audit manufactured the
+disagreement, then resolved it the wrong way -- minting intervals several times
+too tight at most temperatures. These tests pin the arbitration in BOTH directions, so it cannot
 degenerate into "always prefer AD", which would be the same mistake mirrored.
 """
 from __future__ import annotations
@@ -63,7 +62,7 @@ def test_the_arbiter_keeps_ad_when_the_finite_differences_are_contaminated():
     the old rule would have thrown it away for disagreeing with the noise.
     """
     # Sized to the measured case: this inflates the contaminated column by 4.1x,
-    # against the 4-9x seen on B29 at h=0.01.
+    # comparable to what real runs showed at h=0.01.
     period, amp = 1e-4, 5e-2
 
     def res(th):
@@ -129,9 +128,9 @@ def test_a_parameter_flat_over_its_own_claimed_interval_is_refused():
 
     A parameter whose reported 95% half-width spans ground the residual does not
     climb has no bound at all -- and, being narrow, it reads as the best number
-    in the report. Measured on B29 200 C: two fits inside each other's 95%
-    region (RSS ratio 1.0068 against an F-form threshold of 1.0088) sat 7.7
-    decades apart in k5, and one of them reported k5 to 0.017 decades.
+    in the report. Measured on a real run: two fits inside each other's 95%
+    region sat many decades apart in one constant, and one of them reported
+    that constant to hundredths of a decade.
 
     Built as a rank-deficient model so the flat direction is exact: the third
     parameter enters the residual not at all, so its column is null, its
@@ -220,11 +219,10 @@ def test_a_near_tie_falls_back_rather_than_inventing_a_third_rule():
     comes from the finite differences it just overruled. That asymmetry is right
     when the residual has chosen and catastrophic when it has not.
 
-    Measured 2026-09-04, B29 186 C: two calibrations of ONE run scored AD 0.594 /
-    FD 0.613 and AD 0.617 / FD 0.617, landed on opposite verdicts, and reported
-    median intervals of 0.11 and 24.7 decades. The paired clamp comparison then
-    read a treatment effect of 3 constants out of 40 that was entirely this coin
-    flip.
+    Measured 2026-09-04: two calibrations of ONE run scored AD and FD within a few
+    percent, landed on opposite verdicts, and reported median intervals two
+    orders of magnitude apart. The paired clamp comparison then read a
+    treatment effect that was entirely this coin flip.
 
     The fix is that a tie changes NOTHING: it keeps `fd-fallback`, the behaviour
     that pre-dates the arbiter, so this branch can only ever promote AD and only
@@ -273,7 +271,7 @@ def test_a_decisive_win_is_still_called_decisively():
 def test_a_non_finite_probe_loses_the_arbitration_instead_of_crashing_the_fit():
     """LAPACK raises on a NaN matrix, and this runs AFTER the fit completes.
 
-    Reported by the PSU session 2026-09-06: `rise_score` handed its Jacobian
+    Reported 2026-09-06 from an axial-bed session: `rise_score` handed its Jacobian
     straight to `np.linalg.svd`, and the finite-difference probe steps 0.01-0.03
     decades -- far enough at these optima to leave the region where the model
     integrates, so the probe columns come back non-finite. LAPACK's "SVD did not

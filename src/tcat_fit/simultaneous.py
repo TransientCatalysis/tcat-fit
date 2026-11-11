@@ -4,11 +4,10 @@ The shooting path in `axial.py` marches the trajectory and hands residuals to
 `scipy.optimize.least_squares`; this module transcribes the SAME semi-discrete
 equations into one NLP in which the trajectory states and the rate constants
 are solved together (discopt `DAEBuilder`, radau collocation in time, pounce as
-the NLP solver). Why build a second bed at all is argued in
-`DISCOPT-AXIAL-BED-BRIEF.md`; the two-sentence version: the shooting bed's
-default configuration deliberately reproduces PSU's non-conservative outlet so
-that M3 is evaluable, and a defensible-by-construction bed lets M3 and M9 stop
-competing for one implementation -- while a simultaneous formulation is a
+the NLP solver). Why build a second bed at all, in two sentences: the shooting bed's
+default configuration deliberately reproduces the reference model's non-conservative
+outlet so that its constants can be compared, and a defensible-by-construction bed lets
+reproduction and identifiability stop competing for one implementation -- while a simultaneous formulation is a
 genuinely independent numerical path, not a reimplementation of the same
 scheme.
 
@@ -32,17 +31,17 @@ from the constraint Jacobian at the optimum (implicit function theorem on the
 square collocation system -- `_covariance` below) rather than by
 differentiating through a solver.
 
-SIZING (the arithmetic the brief asks for). Per finite element the transcription
+SIZING. Per finite element the transcription
 carries ``(ncp + 1)`` points of every state: ``n_gas * (n_nodes - 1)`` gas
 unknowns (node 0 is the Dirichlet inlet) plus ``n_ads * n_nodes`` coverages.
-For the B29 five-step mechanism on an 11-node grid that is
+For a five-step mechanism with three gases and four adsorbates on an 11-node grid that is
 ``3*10 + 4*11 = 74`` states, ``4 * 74 = 296`` variables per element at
-``ncp = 3``. Elements are GRADED: the 60 s conditioning window (steady inlet,
+``ncp = 3``. Elements are GRADED: the conditioning window (steady inlet,
 surface relaxing toward its periodic state) takes ~2 s elements, the measured
-window takes `element_s` (default 0.15 s, about half a PRBS dwell). A 92.3 s
-horizon is then ``~30 + ~215`` elements, ~73k variables; the full 152 s run
-~19 0k. The window is the cost lever; solve times are measured, not argued --
-see the notebook's ledger.
+window takes `element_s` (default 0.15 s, about half a PRBS dwell). A horizon
+of a minute or two is then a few hundred elements and of order 1e5 variables.
+The window is the cost lever; solve times are measured, not argued --
+see tests/test_simultaneous.py.
 
 Solving goes through `discopt.mkm.transient._solve_feasibility`, not
 `Model.solve`: the front door routes this (nonconvex) model into spatial
@@ -144,7 +143,7 @@ BUFFER_S = 5.0
 #: in fractions of a millisecond at fitted constants) are DEAD by a fraction of
 #: a second; by two seconds the forward state is smooth enough to pin an
 #: initial condition on. Real records begin sampling almost immediately
-#: (B29's stamps start at ~1.3 s), so anchoring the start at
+#: (the first stamp comes within a second or two), so anchoring the start at
 #: `first_stamp - BUFFER_S` alone would put t=0 -- and the layers -- inside
 #: the transcription, which is the measured restoration death. Fitted stamps
 #: earlier than the settled start are DROPPED and counted in the message.
@@ -698,17 +697,17 @@ SOLVER_OPTIONS = {
     # the collocation manifold, so tell the interior point method to BELIEVE
     # the warm start: the default barrier (mu_init ~ 0.1) measurably yanked
     # the iterate off an excellent start toward the central path, and a
-    # 1000-iteration cap caught it 15x WORSE than where it began
-    # (weighted SSE 0.20 -> 2.98, 2026-08-29).
+    # 1000-iteration cap caught it many times WORSE than where it began
+    # (2026-08-29).
     "warm_start_init_point": "yes",
     "mu_init": 1e-6,
 }
 # History depth deliberately left at pounce's default: the deeper history-25
 # configuration was measured ~4x slower per iteration AND still >1e-5
-# infeasible at a 1000-iteration cap on the real 30 s window, where the
-# default-history probe reached violation 1.4e-10 within 300 iterations.
+# infeasible at a 1000-iteration cap on a real measured window, where the
+# default-history probe became feasible within a few hundred iterations.
 # (Changed 2026-08-29, BEFORE any artifact ever minted under this solver
-# name, which is what made the change legal under fragile point 22.)
+# name, which is what made the change legal: the options are constants of the name.)
 
 
 def solve(tr: Transcription, fills: dict, *, solver_options: dict | None = None):
@@ -796,7 +795,7 @@ def covariance_from_kkt(tr: Transcription, x: dict, observed: dict,
     ``cov = s^2 pinv(J^T J)`` on the WEIGHTED residuals -- the same estimator,
     in the same units, as the shooting path's Laplace covariance, so the two
     beds' intervals are comparable. And the same conditionality caveat
-    (fragile point 19) applies verbatim: this conditions on everything the
+    applies verbatim: this conditions on everything the
     shooting fit conditions on.
 
     Returns (residuals, jacobian, covariance) over the free constants.
@@ -819,7 +818,7 @@ def covariance_from_kkt(tr: Transcription, x: dict, observed: dict,
     # than deleted, because an interior point method given lb == ub has no
     # interior on that coordinate -- so without this slice the covariance would
     # be read off columns that cannot move, and report a held value as an
-    # identification. That is fragile point 23 in its original form, and it is
+    # identification. That is the covariance-off-refused-columns defect in its original form, and it is
     # the reason this solver refused pins rather than the constraint being hard.
     free = np.arange(n_k) if free_idx is None else np.asarray(sorted(free_idx), dtype=int)
     param_idx = k_off + free
@@ -961,7 +960,7 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
     if not free_idx:
         raise ValueError("every constant is held; there is nothing to fit")
 
-    # THE WINDOW IS THE COST LEVER (brief section 11.1): variables scale with
+    # THE WINDOW IS THE COST LEVER: variables scale with
     # the transcribed horizon, so a full 260 s record is ~400k of them where a
     # 70 s window is ~20k. `window_s` truncates the FITTED record -- fewer
     # data, said so in the message, hashed whenever passed -- rather than
@@ -981,8 +980,8 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
     t_start = max(float(prepared.times[0]) + SETTLE_S,
                   float(first_stamp) - BUFFER_S)
     # Stamps before the settled start cannot be scored -- the transcription
-    # does not exist there. Drop and COUNT them; on B29 this is the first
-    # ~2 measurements of ~900 per channel.
+    # does not exist there. Drop and COUNT them; on a real record this is the
+    # first few measurements of each channel.
     n_dropped = 0
     clipped = {}
     scoring_from = t_start + element_s

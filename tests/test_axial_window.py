@@ -4,12 +4,11 @@ tcat-reduce#13: a gate on an axial fit needs the RSS and n_eff of the same
 window the gradientless gate uses. The bed integrates from a clean bed
 `data.PULSE_BUFFER_S` before the window and scores only the stamps inside it;
 the inlet is reconstructed over the whole record FIRST and then cut, because
-the tracer shift needs the upstream signal (tcat-campaign-coox
-test_a_window_sliced_after_reconstruction_reproduces_the_whole_record).
+the tracer shift needs the upstream signal.
 
-The run here is synthetic -- PSU's B29 bed geometry and flows with a square-wave
-pulse train -- so the tests run in CI, where the private data spoke is absent.
-They test the plumbing; the campaign's real-data tests test the physics.
+The run here is synthetic -- a lab-scale bed geometry and flows with a square-wave
+pulse train -- so the tests run in CI, with no measured data.
+They test the plumbing; a campaign's real-data tests test the physics.
 """
 
 from __future__ import annotations
@@ -47,7 +46,7 @@ def _mech_and_reactor():
 
 
 def _synthetic_run():
-    """PSU's B29 bed and flows, with three CO pulses on the MS's staggered clocks."""
+    """A lab-scale bed and flows, with three CO pulses on the MS's staggered clocks."""
     sccm = data_mod.SCCM_TO_M3_S
     carrier, injector = 100.0 * sccm, 7.526880304815154 * sccm
     on = lambda t: ((t % 10.0) >= 5.0) & (t >= 10.0)          # pulses from 15 s
@@ -178,7 +177,7 @@ def test_a_window_that_is_empty_or_reversed_is_refused():
 
 def test_the_simultaneous_transcription_refuses_the_window():
     """It windows by its own window_s; accepting start_time there would hash a
-    parameter the computation does not read (fragile 47)."""
+    parameter the computation does not read."""
     from tcat_fit import simultaneous as sim
 
     mech, reactor = _mech_and_reactor()

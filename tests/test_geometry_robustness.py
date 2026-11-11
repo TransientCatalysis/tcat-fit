@@ -1,4 +1,4 @@
-"""Spectrum health on `solution_geometry` (PI, 2026-10-11; tcat-campaign-coox#28).
+"""Spectrum health on `solution_geometry` (2026-10-11).
 
 The rank used to be read off the raw spectrum relative to sigma_max, so it moved
 when one dominant column (`log10_scale`, landing on its bound on one machine and

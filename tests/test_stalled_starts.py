@@ -97,7 +97,7 @@ def test_a_stall_on_a_flat_model_is_flat():
 
 
 def test_a_warm_start_that_stops_at_its_optimum_is_not_flat():
-    """Notebook 05, 2026-11-02: an embedding seed meets gtol at once and is the right answer."""
+    """2026-11-02: an embedding seed meets gtol at once and is the right answer."""
     assert fit.stalled_at_start(_stall([[0.3, 1e-4], [0.1, 0], [0.2, 1e-5]]), [1.0, 2.0])
     assert not fit.flat_at_start(_stall([[0.3, 1e-4], [0.1, 0], [0.2, 1e-5]]), [1.0, 2.0])
 

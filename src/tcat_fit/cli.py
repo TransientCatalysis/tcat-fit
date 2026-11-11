@@ -1,4 +1,4 @@
-"""`tcat-fit`: the CLI, split out of tcat_coox/tools.py on 2026-09-08 by call graph --
+"""`tcat-fit`: the CLI, split out of a campaign's tools module on 2026-09-08 by call graph --
 every name here is reachable from this tool's registration and no other tool's.
 
 The original tools.py docstring, for the record:
@@ -101,7 +101,7 @@ def _fit_name(_args, inputs) -> str:
     """Name a campaign fit after the campaign, not after its first input.
 
     The SDK's default is the first input's name, which for a five-temperature
-    fit reads `fit-coox-b27-run1-200c-...` -- an id that names one run and holds
+    fit reads `fit-<campaign>-run1-<temperature>-...` -- an id that names one run and holds
     all five. The longest shared prefix of the inputs is the campaign.
     """
     stems = [i.split("-20")[0] for i in inputs]
@@ -412,7 +412,7 @@ def _fit(ctx: RunContext) -> None:
     # THE WINDOW. `start_time` / `end_time` (s, the record's clock) score only the
     # stamps between them; the integrator starts data.PULSE_BUFFER_S earlier from
     # a clean surface (data.window). Hashed like every parameter, and READ here or
-    # refused (fragile 47).
+    # refused.
     start_time, end_time = ctx.parameters.get("start_time"), ctx.parameters.get("end_time")
     # On the bed the window is applied in `axial_fit.prepare` (the inlet is
     # reconstructed over the whole record first, then cut), so it is carried there.
@@ -457,11 +457,11 @@ def _fit(ctx: RunContext) -> None:
 
     # THE GRADIENTLESS SOLVER, which until 2026-09-04 this branch ignored while
     # `_fit_hashed` hashed it -- one computation reachable under several ids,
-    # the mirror image of fragile point 2 and cheap only by comparison.
+    # the mirror image of an unhashed knob and cheap only by comparison.
     #
     # The name carries the implicit-solve budget because the budget changes the
-    # trajectory: the retired `-6x6` value left four of five B29 temperatures
-    # with backward-Euler residuals of 0.04-9.06 against a 1e-6 admissibility
+    # trajectory: the retired `-6x6` value left most temperatures of a real
+    # campaign with backward-Euler residuals orders above the 1e-6 admissibility
     # threshold, and an unconverged trajectory outfits any solution of the
     # equations. Both values are kept so artifacts minted under either stay
     # reproducible.
@@ -477,7 +477,7 @@ def _fit(ctx: RunContext) -> None:
             f"(default {_int.DEFAULT_SOLVER}).")
     # The simultaneous transcription's knobs are hashed whenever passed
     # (`_fit_hashed`), so the path that runs must READ them and the path that
-    # cannot must refuse them (fragile 47): a hashed parameter the computation
+    # cannot must refuse them: a hashed parameter the computation
     # ignores is one computation under several ids.
     simultaneous_options = _simultaneous_options(ctx)
     if solver == simultaneous_mod.SOLVER_NAME:
@@ -640,8 +640,8 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
         if entry is None:
             # No run at this temperature: embed from the anchor's NEAREST one.
             # A neighbouring temperature's optimum is the seeding family the
-            # campaign chains through (tcat-campaign-coox#29: cold starts found
-            # nothing usable on B29 run 4), and the embedding is the same
+            # campaign chains through (cold starts can find nothing usable on a
+            # run), and the embedding is the same
             # deterministic copy by constant name; the fit then measures what
             # the temperature step costs rather than where a cold multistart
             # happened to land. Until contract 0.7.0 this refused.
@@ -657,7 +657,7 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
         # `product` (a lumped K k). Seeding from it puts the child at the
         # EMBEDDING POINT of the fit it was reduced against, under any move --
         # without it a lumped constant started at its lower bound and the
-        # anchored refit landed at R2 -0.5 (notebook 5, rung 4, 2026-09-28).
+        # anchored refit landed at a negative R2 (2026-09-28).
         lineage = (mech.document.get("extensions") or {}).get("parameter_lineage") or {}
         for name in mech.constant_names:
             rule = lineage.get(name)
@@ -990,8 +990,8 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     """
     # This path runs the marching solvers only. Until 2026-09-29 it never read
     # `solver`, so a joint spec fitted with `solver=collocation-simultaneous`
-    # would have minted a shooting fit under a simultaneous id -- the hole
-    # fragile 47 names.
+    # would have minted a shooting fit under a simultaneous id: a hashed
+    # parameter that was never read.
     joint_solver = ctx.parameters.get("solver")
     if joint_solver not in (None, *_int.MARCHING_SOLVERS):
         raise ToolError(
@@ -1065,11 +1065,11 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
                 "start must be 'best', 'anchored' or 'physical-scale', "
                 f"got {start_choice!r}")
 
-    # A family whose every start reaches a non-solution is REFUSED by the fitter
-    # (fragile 47); it is logged and the other family decides. Both refused is
+    # A family whose every start reaches a non-solution is REFUSED by the fitter;
+    # it is logged and the other family decides. Both refused is
     # a refusal of the fit.
-    # Each family is DESCENDED here and only the kept one is guarded below (PI,
-    # 2026-10-16): the loser's audit, covariance, rise test and geometry were
+    # Each family is DESCENDED here and only the kept one is guarded below
+    # (2026-10-16): the loser's audit, covariance, rise test and geometry were
     # computed and thrown away, one guard pass of the four a joint fit paid.
     attempts, kept_families = [], []
     for label, start in families:
@@ -1185,7 +1185,7 @@ def _parent_seed(ctx, index: int, directory, spec_document: dict) -> dict:
     better than at its reported optimum; tcat-reduce writes it as
     `parent-seed.json` in the SHAPE of a fit report's anchor, so it is read by the
     anchor's own code below and the refit's provenance cites the rung
-    (tcat-campaign-coox#28; PI, 2026-10-12). Refused by name when the reduce
+    (2026-10-12). Refused by name when the reduce
     artifact carries no seed, or seeds another specification: a point in one
     mechanism's coordinates is not a start for another's.
     """
@@ -1231,9 +1231,9 @@ def _unmeasured(run: dict) -> tuple:
 
     Both kinds seed the joint fit just below their transition-state anchor where they
     sit above it (`joint.warm_start_tst`). Reading only the guard's refusals made the
-    warm start depend on WHICH check flagged an unmeasured constant: on the anchored
-    B29 fits of 2026-09-30, k5 at 191 C was unidentified but not refused, drifted to
-    the TST ceiling, and the joint fit refused to start over 0.03 kJ/mol of head room.
+    warm start depend on WHICH check flagged an unmeasured constant: on a set of
+    anchored fits (2026-09-30) one constant was unidentified but not refused, drifted to
+    the TST ceiling, and the joint fit refused to start over a negligible head room.
     A constant the anchor fit identified is still refused there -- that is the finding."""
     refused = list((run.get("geometry") or {}).get("refused_by_guard", []))
     unidentified = [n for n, ok in zip(run.get("constants", []), run.get("identifiable", [])) if not ok]

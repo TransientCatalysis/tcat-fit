@@ -1,4 +1,4 @@
-"""Every fit records how its winning descent stopped (tcat-campaign-coox#28).
+"""Every fit records how its winning descent stopped.
 
 The reduction ladder's 50-evaluation scoring descent decided a verdict, and
 nothing in the artifact said it had run out of budget: a budget-terminated fit

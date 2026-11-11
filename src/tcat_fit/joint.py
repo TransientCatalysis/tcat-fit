@@ -1,6 +1,6 @@
 """Joint multi-temperature fitting on the thermodynamic parameterisation: warm starts, tau, the fit itself and its audited covariance.
 
-Split out of tcat_coox/campaign.py on 2026-09-08; that module's docstring is kept below for the record.
+Split out of a campaign module on 2026-09-08; that module's docstring is kept below for the record.
 
 ---
 
@@ -85,11 +85,11 @@ def warm_start_for(model, fitted_log10k: dict, temperature_K: float, **kwargs):
 
     Both call sites in `tools.py` called `warm_start` unconditionally until
     2026-09-03, so every TST fit the tool minted was seeded from a corner and
-    recovered, if at all, only through the random multistarts. Measured: the
-    five-step LH TST fit came back at mean R2 0.925 with four starts while the
-    four-step Eley-Rideal one reached 0.085, and eight starts took the latter to
-    0.929 -- an eleven-fold spread in residual that was the START, not the
-    mechanism. Routing through this function is what makes the deterministic
+    recovered, if at all, only through the random multistarts. Measured: one
+    mechanism's TST fit came back at a good mean R2 with four starts while
+    another's barely fitted at all, and eight starts took the latter level
+    with the former -- a many-fold spread in residual that was the START, not
+    the mechanism. Routing through this function is what makes the deterministic
     start deterministic again.
     """
     if model.parameterisation == "tst-detailed-balance":
@@ -378,9 +378,9 @@ def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
 
     # A constant the anchor fit could NOT see (its column refused by the guard, or
     # not identifiable -- `cli._unmeasured`) carries no information about its value, so where it sits above its anchor
-    # it is seeded just below it rather than refused. Measured 2026-09-30: the
-    # 186 C per-temperature fit left k5 (CO2 desorption) on its box ceiling at
-    # 10^13.0, 0.02 decades above kT/h. A constant the data DID see above its
+    # it is seeded just below it rather than refused. Measured 2026-09-30: a
+    # per-temperature fit left an unmeasured desorption constant on its box
+    # ceiling, a hair above kT/h. A constant the data DID see above its
     # anchor is still refused below -- that is the finding this function exists
     # to surface.
     fitted_log10k = dict(fitted_log10k)
@@ -553,7 +553,7 @@ class JointFitResult:
     #: The integrator's convergence certificate at the optimum: the worst
     #: backward-Euler residual over EVERY run's trajectory. Until 2026-09-29 the
     #: joint path carried none, so a joint child could be accepted on a
-    #: trajectory that solved nothing (fragile 47 on this path).
+    #: trajectory that solved nothing.
     newton_residual_max: float = None
     #: scipy's first-order optimality at the returned point (the scaled
     #: gradient's infinity norm), and how many winner restarts it took to stop
@@ -726,8 +726,8 @@ def _joint_problem(model, full0, free_positions):
 
     # The residual AND the certificate from ONE integration per run. Until
     # 2026-10-17 `residual_np` integrated every run for the residual and again
-    # through `integrate` for the certificate: half of every evaluation
-    # (WALLTIME-FLOOR-2026-10-16.md). `production(..., with_certificate=True)` is
+    # through `integrate` for the certificate: half of every evaluation.
+    # `production(..., with_certificate=True)` is
     # proven bit-identical to both calls on every compile path
     # (tcat-kinetics tests/test_production_certificate.py), so the same
     # arithmetic as `full_residual` + `certificate`, in the same order.
@@ -846,7 +846,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     for the tool's start FAMILIES: `cli._fit_joint` descends each family and
     guards only the one it keeps, where it used to guard both and discard the
     loser's audit, covariance, rise test and geometry (measured 2026-10-16 on
-    notebook 03's joint TST fit: one guard pass is ~85 s of 1462 s, and the
+    a joint TST fit: one guard pass is several percent of the walltime, and the
     losing family's was one of four). The jitter probe's descents stay guarded,
     because the guards' OUTPUTS -- rank, held set, verdicts -- are what it
     compares.
@@ -856,8 +856,8 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     with every interval ABSENT (infinite stderr, `jacobian_source` "skipped").
     For scoring a reduction candidate by its residual, where the winner is
     refitted with the guards on before anything reads an interval: measured
-    on the per-temperature path, the guards are what makes a fit cost 84 s a
-    temperature (handoff section 3, PI 2026-09-28).
+    on the per-temperature path, the guards are most of what a fit costs
+    (2026-09-28).
 
     `pins` maps parameter NAME to a held value, and holding is implemented by
     REMOVAL from the optimisation vector rather than by narrowing its bounds --
@@ -971,9 +971,9 @@ def descend_joint(model, x0, *, n_multistart=2, max_nfev=600,
 
     # Restart at the winner (trust-region re-expansion; the same measured
     # 5-18% under-convergence as the axial fitters) -- and AGAIN while it
-    # keeps paying. One restart was the rule until 2026-09-29, and notebook 5
-    # measured its cost: the 19-parameter joint parent's children refitted to
-    # 0.53 of its residual, i.e. the parent had stopped far short of its own
+    # keeps paying. One restart was the rule until 2026-09-29, and a reduction
+    # study measured its cost: a joint parent's children refitted to about
+    # half of its residual, i.e. the parent had stopped far short of its own
     # basin floor and every rung's ratio was read against a number that was
     # not the floor. A restart loop is the cheap half of the cure; the number
     # of rounds and the final first-order optimality are recorded so a reader
@@ -1114,7 +1114,7 @@ class JointDescent:
         beyond_free, direction_half_widths = _derivcheck.beyond_linearization(
             audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
         # And the narrow-and-wrong half, which the width guard structurally cannot
-        # see -- see derivcheck.quadratic_validity and CLAUDE.md fragile 43.
+        # see -- see derivcheck.quadratic_validity.
         unquadratic, direction_rises = _derivcheck.quadratic_validity(
             self.residual_np, np.asarray(best.x), audit.jacobian, s2, at_bounds=active,
             unusable_extra=refused_columns, evaluate=evaluate)

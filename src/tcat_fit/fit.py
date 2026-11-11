@@ -4,8 +4,8 @@ Follows the approach in `TransientCatalysis/examples`, with the same
 justifications:
 
 - **The measured CO and O2 traces drive the ODE directly.** Nothing is idealised
-  to a square wave. In the reference notebook, idealising capped the fit at
-  R^2 ~ 0.5, because the real valve switch is not a step and the bed's dispersion
+  to a square wave. In the reference analysis, idealising capped the quality
+  of the fit, because the real valve switch is not a step and the bed's dispersion
   smears it further.
 - **Only the CO2 channel is fitted**, related to the per-site rate by one shared,
   temperature-independent scale factor. That factor is sites-per-total-flow; it
@@ -17,8 +17,8 @@ justifications:
   `parameter_transform`.
 - **The multistart seed is derived with `zlib.crc32`, never `hash()`.** Python
   salts string hashes per process, so `hash()` gives a different multistart --
-  and a different local optimum -- on every run. The reference notebook hit
-  exactly that: R^2 0.813 with one seed against 0.900 with another.
+  and a different local optimum -- on every run. The reference analysis hit
+  exactly that: a visibly different R^2 from one seed to another.
 """
 
 
@@ -136,7 +136,7 @@ def stalled_at_start(sol, start) -> bool:
 
     On a flat region least_squares meets gtol at its first evaluation and reports
     success, so neither `converged` nor the certificate can tell this from an
-    optimum (tcat-fit#29: a raw seeded draw won the anchor at R^2 -0.39)."""
+    optimum (tcat-fit#29: a raw seeded draw won the anchor at a negative R^2)."""
     nfev = getattr(sol, "nfev", None)
     return (nfev is not None and nfev <= 1) or np.array_equal(np.asarray(sol.x), np.asarray(start))
 
@@ -153,9 +153,9 @@ def flat_at_start(sol, start) -> bool:
     """A start that stalled because the model is flat there, not because it is optimal.
 
     Stalling alone is the WRONG test: a seed at an optimum (an embedding warm start,
-    notebook 05's reversible parent from its irreversible guess) meets gtol at its
+    a reversible parent seeded from its irreversible guess) meets gtol at its
     first evaluation too, and refusing it is a false positive that stopped a
-    notebook of record (2026-11-02). Flatness is what tcat-fit#29's dead starts had
+    study's run of record (2026-11-02). Flatness is what tcat-fit#29's dead starts had
     and an optimum never has."""
     if not stalled_at_start(sol, start):
         return False
@@ -187,8 +187,8 @@ def descent_record(sol, max_nfev, method="least_squares", **extra) -> dict:
     """How the descent that produced a reported optimum stopped.
 
     Without it a budget-terminated fit and a converged one are indistinguishable
-    in an artifact (tcat-campaign-coox#28: the 50-evaluation scoring descent of a
-    reduction ladder decided a verdict, and nothing recorded that it had run out).
+    in an artifact (the 50-evaluation scoring descent of a
+    reduction ladder once decided a verdict, and nothing recorded that it had run out).
     `budget_exhausted` is the status saying the solver stopped on its budget rather
     than on a tolerance; `stop` names which. Reporting only: nothing here is hashed.
     """
@@ -340,7 +340,7 @@ class FitResult:
     newton_residual_max: float = None
     #: scipy's first-order optimality (scaled gradient infinity norm) at the
     #: returned point. A reduction child that refits BELOW its parent's residual
-    #: says the parent stopped short (notebook 5, ratios 0.53-0.92); this is the
+    #: says the parent stopped short (seen at ratios well below one); this is the
     #: number that says so before a child has to.
     optimality: float = None
     #: How many multistarts the admissibility gate refused, of how many ran.
@@ -501,7 +501,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     NOTE for the tool integration: these fits are driven from pipeline and
     notebook scripts, not from the hashed CLI. A pin changes the fitted
     quantity, so when `tools.py` grows a pins parameter it must be HASHED like
-    any other -- see fragile point 2. Until then the FitResult carries
+    any other (anything affecting the output must be hashed). Until then the FitResult carries
     `pinned` by name and value, which keeps the provenance visible even though
     it is not yet in the artifact id.
     """
@@ -597,15 +597,15 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         # An unconverged trajectory is not a solution of the equations, and it
         # is FREE TO FIT THE DATA BETTER than any solution can -- so an
         # optimiser that is not told otherwise will hunt for one. Measured
-        # 2026-09-04 on B29 at the reported per-temperature optima under the
-        # 6x6 budget: worst residuals of 9.06 / 3.8e-2 / 1.33 / 8.45 at
-        # 186-210 C against a 1e-6 threshold, and at 186 C the unconverged
-        # point's RSS sat 11.8% BELOW the converged one at the same constants.
+        # 2026-09-04 at the per-temperature optima of a real campaign under the
+        # 6x6 budget: worst residuals orders of magnitude above the 1e-6
+        # threshold, with an unconverged point's RSS sitting well BELOW the
+        # converged one at the same constants.
         # The certificate was computed and recorded at the winner and gated
-        # nothing, which is how four of five published temperatures came to
+        # nothing, which is how most of the reported temperatures came to
         # rest on trajectories that do not solve the model.
         #
-        # The axial/PSU chain has taken the minimum over ADMISSIBLE starts
+        # The axial chain has taken the minimum over ADMISSIBLE starts
         # since 2026-09-03 (`certificate_is_admissible`); this is the same rule
         # on the path that lacked it.
         if not np.isfinite(certificate) or certificate > _int.NEWTON_ADMISSIBLE:
@@ -675,9 +675,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         # `fd-fallback`, where the AD Jacobian has been DISCARDED: refusing a
         # column there because the tangent nobody is using could not be
         # certified over-refuses, and it silently skips the runaway columns that
-        # ARE in the matrix being inverted. Measured 2026-09-02 on B29 186 C:
-        # the shipped wiring left 4 of 9 constants with a finite interval where
-        # this leaves 8, and its refusal set was decided by a ratio test that
+        # ARE in the matrix being inverted. Measured 2026-09-02 on a real run:
+        # the shipped wiring left under half the constants with a finite interval
+        # where this leaves nearly all, and its refusal set was decided by a ratio test that
         # degenerates when AD and FD are simply unrelated -- which is the
         # gradientless path's normal condition, not an edge case.
         unusable_extra=refused_columns)
@@ -715,7 +715,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     # custom_root, measured 2026-09-29), so the exact Hessian of the objective
     # is one more pass, and derivcheck.curvature_certificate reads it against
     # the Gauss-Newton one the covariance is built from. Recorded, not gated:
-    # the first B29 re-run measures it.
+    # the first re-run on real data measures it.
     curvature = _curvature_report(residual_fn, pack, best.x, audit.jacobian, s2,
                                   slot_names_free, refused_columns, active)
 
@@ -857,8 +857,8 @@ def refuse_unusable_anchor(mech, run, anchor) -> None:
 
     The anchor's log10_scale is held on every other run and its constants seed
     their warm starts, so a dead anchor sets the whole campaign quietly
-    (tcat-fit#29: a stalled anchor at R^2 -0.39 pinned its scale onto four runs
-    that all reported `converged`). R^2 <= 0 is no better than the mean of the
+    (tcat-fit#29: a stalled anchor at a negative R^2 pinned its scale onto the
+    other runs, which all reported `converged`). R^2 <= 0 is no better than the mean of the
     data, which no anchor can be allowed to be; a FLAT winner means every
     admissible start sat where the model does not respond. A winner that stalled
     at an optimum (a seeded anchor) is not refused: that was the false positive of
@@ -1024,8 +1024,8 @@ def arrhenius(results, constant_index):
 #: behaviour every fit had before 2026-09-03 -- so nothing already minted
 #: changes meaning. `magnitude-break` is Yao's prior-free cutoff on the
 #: orthogonalisation ranking; the MSE subset criterion is deliberately NOT
-#: offered here, because it needs an honest PRIOR and this campaign has one only
-#: at 186 C (see `pipeline/offline_chain.py`), and taking nominals from the
+#: offered here, because it needs an honest PRIOR, which a campaign rarely has
+#: at every temperature, and taking nominals from the
 #: fitted optimum makes its bias term identically zero.
 ESTIMABILITY_RULES = ("none", "magnitude-break")
 
@@ -1084,7 +1084,7 @@ def fit_run_estimable(mech, run, *, rule="magnitude-break", censoring="ignore",
     claimed to be one; it is the standard estimability practice of holding a
     parameter the data cannot move at its current best guess. It is safe HERE
     precisely because the rule is `magnitude-break`, which reads only the
-    ranking and needs no nominals -- the trap recorded in CLAUDE.md, where
+    ranking and needs no nominals -- a recorded trap, where
     nominals taken from the optimum make the MSE criterion's bias term
     identically zero and answer k=1 every time, applies to `select_subset` and
     is why that rule is not offered.

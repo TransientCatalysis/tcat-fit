@@ -20,11 +20,10 @@ tcat-conform tcat-fit --as tcat-fit   # the gate
 
 ## Where it came from
 
-Extracted from [`tcat-campaign-coox`](https://github.com/TransientCatalysis/tcat-campaign-coox) on
-2026-09-09 with its history (`git filter-repo`, so `git log --follow` reaches the commits that
-wrote each module under `tcat_coox/`). The CO-oxidation campaign that exercises it stays there,
-as the first **campaign** repository; the measurements that shaped this code are in that
-repository's history and in the project's `LESSONS.md`.
+Extracted on 2026-09-09 from the project's first campaign repository, a CO-oxidation
+study that is private because it analyses unpublished data. The axial-bed path fits the
+port of Penn State's MATLAB reactor model in `tcat-kinetics`, and the mechanism treatment
+follows J. Kitchin's reference fit.
 
 ## Contract
 

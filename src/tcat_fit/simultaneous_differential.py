@@ -8,8 +8,7 @@ dicts `integrate._compile_kinetic_part` reads, term for term -- into one NLP in
 which every collocation value of every coverage and the rate constants are
 solved together. There is no inner integration, and the algebra of a reduction
 -- an equilibrium relation, a rational rate law -- is more constraint rows
-rather than a different integrator. That is what `SIMULTANEOUS-HANDOFF.md`
-asks for.
+rather than a different integrator.
 
 THREE LAYERS, so that the solver is a choice and not the definition:
 
@@ -30,18 +29,18 @@ solution) and the covariance never read a backend's own evaluator.
 
 WHAT HOLDS AT EVERY POINT. Closed constants are affine expressions of the free
 ones; the vacancy is `1 - sum theta` (or `exp(z)` with `z` an algebraic, for a
-lumped step, fragile 52); an equilibrated step's rate is an algebraic pinned by
-its relation at every collocation point (fragile 51). The system is SQUARE in
+lumped step); an equilibrated step's rate is an algebraic pinned by
+its relation at every collocation point. The system is SQUARE in
 the free trajectory variables, which the implicit-function covariance relies
 on. Gas `y(t)` is data at the collocation points (the linear interpolant of the
 run's grid), and the observable is `scale * production` at each measurement's
 own stamp through per-element Lagrange blocks.
 
 THE CERTIFICATE IS WRITTEN ON EVERY SOLVE, by the reference evaluator, and it
-GATES the multistart (min over admissible starts, fragile 35/47; refusals
-counted, 48). A marching re-verification at the optimum is reported beside it.
+GATES the multistart (min over admissible starts; refusals
+counted). A marching re-verification at the optimum is reported beside it.
 
-WHAT WAS MEASURED (2026-09-29, `LESSONS.md`), because it decides the defaults:
+WHAT WAS MEASURED (2026-09-29), because it decides the defaults:
 on the 201-point synthetic run (1.1k variables) Ipopt with its sparse exact
 Hessian and MUMPS reaches the shooting fit's basin floor in ~1 s from most
 starts, where pounce's limited-memory interior point crawls (2000 iterations,
@@ -56,11 +55,11 @@ from data its own model generated: on an abrupt square wave the backward-Euler
 observation differs from the collocation prediction by ~18% of the peak at
 every front, and fitting that biases k_2 by half a decade.
 
-Rules this file answers to: fragile 2 (every knob hashed and READ), 3 (no
-print), 16/23 (a covariance off the columns the guard kept; an active bound is
-an infinite interval), 19 (every interval conditional), 21 (warm fills from a
-marching trajectory), 22 (`SOLVER_OPTIONS` is a constant of the name), 45
-(check vector lengths where a slot is read), 48 (decisions leave a trace).
+Rules this file answers to: every knob hashed and READ; no print; a covariance
+off the columns the guard kept, with an active bound an infinite interval; every
+interval conditional; warm fills from a marching trajectory; `SOLVER_OPTIONS` a
+constant of the name; vector lengths checked where a slot is read; decisions
+leave a trace.
 """
 
 from __future__ import annotations
@@ -128,7 +127,7 @@ CERTIFICATE_ADMISSIBLE = _int.NEWTON_ADMISSIBLE
 #: a fit whose Jacobian is the implicit-function tangent of the collocation
 #: system. Not one of the marching audit's verdicts: finite differences of an
 #: NLP optimum measure the solver's tolerance at 0.01-0.03 decade steps, the
-#: 1/h artefact of fragile 42, so the applicable audit is the two-guards
+#: 1/h artefact of differencing a tolerance, so the applicable audit is the two-guards
 #: equality (`_check_two_guards`) and the IFT's own consistency at the solved
 #: point. `tcat-reduce._load_evidence` accepts any value but None/"none".
 JACOBIAN_SOURCE = "kkt-ift"
@@ -209,11 +208,11 @@ def step_factors(step, theta, vac_pow, y_at, gas_index):
     multiplies by `k[forward_index]` / `k[reverse_index]`, and the ones
     `compile_dae_rhs.constraint` compares through `K`. `vac_pow(p)` is the
     vacancy to the power p: `theta_v ** p` on the mass-action path and
-    `exp(p * z)` when the vacancy is carried as `z = ln theta_v` (fragile 52),
+    `exp(p * z)` when the vacancy is carried as `z = ln theta_v`,
     so a NEGATIVE `rate_sites` never divides.
 
     Returned separately from the constants so a later reparameterisation
-    (`eps_i r_i = K_i Pf - Pr`, handoff Stage 3) composes from the same
+    (`eps_i r_i = K_i Pf - Pr`) composes from the same
     factors this transcription is validated on.
     """
     pf = None
@@ -424,7 +423,7 @@ def transcribe(mech, run, *, k_lin, scale_expr, model, boundaries, ncp=DEFAULT_N
                        element_boundaries=boundaries)
     dae = DAEBuilder(model, cs)
 
-    # Fragile 51: branch on the equilibrated steps FIRST, before any slot read.
+    # Branch on the equilibrated steps FIRST, before any slot read.
     eq_positions = tuple(mech.equilibrated_steps)
     lumped = any(s["rate_sites"] < 0 for s in mech.steps)
     if eq_positions:
@@ -941,7 +940,7 @@ def prepare(mech, run, *, element_s: float = DEFAULT_ELEMENT_S, ncp: int = DEFAU
     The window is the run's grid span clipped to `window_s` (hashed whenever
     passed; fewer data is a different computation). Stamps inside the split
     first element are dropped and COUNTED: the polynomial there is the
-    boundary layer, and on B29 the first stamp sits at t0.
+    boundary layer, and a real record's first stamp can sit at t0.
     """
     grid_t = np.asarray(run.grid_t, dtype=float)
     t0 = float(grid_t[0])
@@ -1028,7 +1027,7 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
     if nlp_backend not in BACKENDS:
         raise ValueError(f"unknown nlp_backend {nlp_backend!r}; expected one of {BACKENDS}")
     # backward Euler, whatever the fitting default: the fills are measured for its
-    # trajectory (fragile 21) and the warm-start march is not what is fitted
+    # trajectory and the warm-start march is not what is fitted
     solver = solver or _int.BACKWARD_EULER_SOLVER
     if solver not in _int.NEWTON_BUDGETS:
         raise ValueError(f"unknown marching solver {solver!r} for the warm start; expected "
@@ -1078,7 +1077,7 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
                     else 0.5 * sum(_data.LOG10_SCALE_BOUNDS)
                 vec = np.concatenate([vec, [default_scale]])
             if len(vec) != n_k + 1:
-                # Fragile 45: a short vector must never read another slot.
+                # A short vector must never read another slot (JAX clamps the index).
                 raise ValueError(f"a start vector needs {n_k + 1} values ({n_k} constants "
                                  f"then log10_scale), got {len(vec)}")
             starts.append(np.clip(vec[free_positions], lo[free_positions], hi[free_positions]))
@@ -1122,7 +1121,7 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
         violation = ref.violation(x)
         # THE CERTIFICATE IS A GATE, computed by us on our rows. A budget-capped
         # or infeasible iterate is not a trajectory, and its lower cost is not
-        # evidence about the constants (fragile 35, 47). Counted (48).
+        # evidence about the constants. Counted.
         if not np.isfinite(violation) or violation > CERTIFICATE_ADMISSIBLE:
             n_refused += 1
             failures.append(f"start {i}: inadmissible -- constraint violation {violation:.3g} "

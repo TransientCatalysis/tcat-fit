@@ -4,7 +4,7 @@ A reduced mechanism (tcat-reduce's output) carries `K{i}` where its parent had
 `k{i}` and `k_{i}`; the anchor path seeds it from the parent's ratio so the
 child re-enters the fitter warm. The simultaneous transcription and the joint
 model have no slot for a multiplier and refuse by name, because under JAX
-``k[None]`` broadcasts instead of raising (fragile 45).
+``k[None]`` broadcasts instead of raising.
 """
 
 from __future__ import annotations

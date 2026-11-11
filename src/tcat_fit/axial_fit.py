@@ -19,12 +19,12 @@ What is genuinely different from the differential fitters, and why:
 
 - **Channels are never resampled onto a shared grid.** The quadrupole timestamps
   each mass separately; the model is evaluated at each channel's own stamps
-  (model -> data, `jnp.interp`), so no 57 ms alignment is invented.
+  (model -> data, `jnp.interp`), so no inter-mass alignment is invented.
 - **The residual can carry several channels**, range-weighted as the reference
   implementation weights them, because under a bed the CO outlet is a prediction
   rather than the forcing. Which channels are fitted is an argument, not a
   constant: the irreversible A/B arm fits CO2 only (one variable changed against
-  the differential baseline), the PSU arm and the joint fit CO and CO2.
+  the differential baseline), the reference-reproduction arm and the joint fit CO and CO2.
 - **The forward model is expensive** (seconds, not milliseconds), so multistart
   counts are small and deterministic starts do the work. Every effort knob is
   hashed by the tool layer exactly as for the differential path.
@@ -150,14 +150,14 @@ class Prepared:
 #: solve (rates are affine in the gas at fixed coverages), removing the
 #: expansion term's STABILITY bound -- but CN advection is dispersive above
 #: Courant ~2, so its usable step is only ~2x the default's and the dense
-#: per-step solve eats the difference on this problem (0.6-2% of range vs the
-#: default at 21 nodes / <=5 ms; 30%+ once Courant exceeds ~4). Wins only where
+#: per-step solve eats the difference on this problem (within a few percent of
+#: range of the default at small steps; far worse once Courant exceeds ~4). Wins only where
 #: fronts are smoother than the grid resolves.
 #:
 #: `qss-gas-damped` eliminates the gas entirely (the cqbax reduction with the
-#: roles swapped). MEASURED VERDICT ON THIS DATA: too crude -- the bed's
-#: 57-100 ms holdup reaches the record as a phase shift the reconstruction
-#: itself uses, and deleting it costs 17% (CO) to 75% (CO2) of range,
+#: roles swapped). MEASURED VERDICT ON PRBS DATA: too crude -- the bed's
+#: holdup reaches the record as a phase shift the reconstruction
+#: itself uses, and deleting it costs tens of percent of range,
 #: dt-independent. Kept as an honest null and for genuinely slowly-forced
 #: regimes; a fit made with it on PRBS data is fitting the wrong reactor.
 #: `collocation-simultaneous` (in `simultaneous.py`, not here -- it is not a
@@ -166,23 +166,22 @@ class Prepared:
 #: `axial.py`'s own spatial operators as constraint coefficients, pounce as
 #: the solver, warm-started from a shooting trajectory. It implements ONLY the
 #: conservative bed (convection='centred', outlet='convective') and refuses
-#: everything else: reproducing PSU's discretisation is the marching solvers'
-#: job. Envelope: measured in tests/test_simultaneous.py and the simultaneous
-#: notebook's ledger.
+#: everything else: reproducing the reference model's discretisation is the
+#: marching solvers' job. Envelope: measured in tests/test_simultaneous.py.
 #: `kvaerno5-diffrax` (added 2026-09-03, `adaptive.py`) integrates the SAME
 #: semi-discrete equations with an error-controlled ESDIRK method (diffrax's
 #: Kvaerno5: L-stable, order 5, embedded error estimate, PID step control) and
-#: differentiates through it in forward mode. It exists because PSU's own solver
-#: was error-controlled and ours was not: the fixed-step scheme's outlet error
-#: at PSU's constants is 2.1% of range at 4 ms, 1.1% at 2 ms and 0.5% at 1 ms
-#: (first order, measured against this solver), while two tolerances of this one
-#: agree to 0.01%. MEASURED at 21 nodes / 186 C: forward 1.1 s against the Strang
-#: scheme's 4.0 s at 1 ms; a 9-column jacfwd 3.3 s against 5.0 s; the derivative
-#: audit verifies the tangent at rtol 1e-6 (the one column it cannot certify is
-#: k_-5, a null direction at PSU's optimum with sensitivity norm 6e-8). Its
+#: differentiates through it in forward mode. It exists because the reference
+#: MATLAB model's solver was error-controlled and ours was not: the fixed-step
+#: scheme's outlet error at the reference constants is a few percent of range at
+#: millisecond steps (first order, measured against this solver), while two
+#: tolerances of this one agree far more closely. MEASURED at 21 nodes: the
+#: forward solve and a full jacfwd are both faster than the Strang scheme at a
+#: 1 ms step; the derivative audit verifies the tangent at rtol 1e-6 (the one
+#: column it cannot certify is a null direction at the reference optimum). Its
 #: certificate slot carries the number of REJECTED steps, or +inf if the solve
 #: did not finish. The tolerance is the tool's hashed `rtol`. diffrax is an
-#: optional dependency (`pip install "tcat-campaign-coox[adaptive]"`): the
+#: optional dependency (the `adaptive` extra of tcat-kinetics): the
 #: solver is registered but refuses with the install instruction when absent.
 ADAPTIVE_SOLVER = "kvaerno5-diffrax"
 
@@ -190,19 +189,14 @@ ADAPTIVE_SOLVER = "kvaerno5-diffrax"
 # `inlet_knots` is accepted and deliberately NOT supplied. Declaring the inlet
 # table's breakpoints as diffrax `jump_ts` was the standing proposal for closing
 # the gap between this solver and the marching one inside a fitter; it does not
-# work, and the measurement is kept here so it is not retried. On the 186 C
-# one-pulse window, 21 nodes, dt 2 ms (jacfwd of the fit's own residual):
-#
-#     marching                        0.26 s
-#     kvaerno5, no knots              7.56 s
-#     kvaerno5, 3 switch-time knots   7.71 s
-#     kvaerno5, all 4200 grid times   9.76 s
-#
-# Passing every grid row is actively WORSE, because forcing a step at each of
-# 4200 knots is the opposite of adaptivity; passing only the three real valve
-# switches changes nothing measurable. The ~29x cost against marching is
-# intrinsic here -- implicit stages on a 21-node system with forward-mode
-# tangents -- and tolerance barely moves it (8.3 s at rtol 1e-4, 9.8 s at 1e-6).
+# work, and the measurement is kept here so it is not retried. On a one-pulse
+# window at 21 nodes (jacfwd of the fit's own residual), the adaptive solver
+# cost a few tens of times the marching one with no knots; passing only the
+# real valve-switch times changed nothing measurable; and passing every grid
+# row was actively WORSE, because forcing a step at each of thousands of knots
+# is the opposite of adaptivity. The cost against marching is intrinsic here --
+# implicit stages on a 21-node system with forward-mode tangents -- and
+# tolerance barely moves it.
 # So this solver stays the accuracy reference and the arbiter of the fixed-step
 # scheme's non-solution attractor, not the fitter's default.
 def _compile_adaptive(mech, bed, grid, operators, *, velocity="psu-variable",
@@ -627,9 +621,9 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         # `fd-fallback`, where the AD Jacobian has been DISCARDED: refusing a
         # column there because the tangent nobody is using could not be
         # certified over-refuses, and it silently skips the runaway columns that
-        # ARE in the matrix being inverted. Measured 2026-09-02 on B29 186 C:
-        # the shipped wiring left 4 of 9 constants with a finite interval where
-        # this leaves 8, and its refusal set was decided by a ratio test that
+        # ARE in the matrix being inverted. Measured 2026-09-02 on a real run:
+        # the shipped wiring left under half the constants with a finite interval
+        # where this leaves nearly all, and its refusal set was decided by a ratio test that
         # degenerates when AD and FD are simply unrelated -- which is the
         # gradientless path's normal condition, not an edge case.
         unusable_extra=audit.unusable_columns
@@ -905,9 +899,9 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
         # `fd-fallback`, where the AD Jacobian has been DISCARDED: refusing a
         # column there because the tangent nobody is using could not be
         # certified over-refuses, and it silently skips the runaway columns that
-        # ARE in the matrix being inverted. Measured 2026-09-02 on B29 186 C:
-        # the shipped wiring left 4 of 9 constants with a finite interval where
-        # this leaves 8, and its refusal set was decided by a ratio test that
+        # ARE in the matrix being inverted. Measured 2026-09-02 on a real run:
+        # the shipped wiring left under half the constants with a finite interval
+        # where this leaves nearly all, and its refusal set was decided by a ratio test that
         # degenerates when AD and FD are simply unrelated -- which is the
         # gradientless path's normal condition, not an edge case.
         unusable_extra=joint_audit.unusable_columns
@@ -1098,7 +1092,7 @@ def free_vector_from_named(mech, named: dict) -> np.ndarray:
     """Free-constant vector in THIS mechanism's slot order, from values by name.
 
     Exists because the positional trap has now bitten three times in one day:
-    PSU's vectors order (..., k4, k_4, k5, k_5) while a closure mechanism's
+    the reference model's vectors order (..., k4, k_4, k5, k_5) while a closure mechanism's
     slots end (k4, k5, k_5, k_4~closure), and a positionally-copied mapping
     silently hands the desorption constant a closure's 1e-22. Names cannot be
     mis-ordered. Raises on a missing or surplus name rather than defaulting.

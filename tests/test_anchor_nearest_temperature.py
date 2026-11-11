@@ -1,5 +1,5 @@
 """A per-temperature anchor seeds a run the anchor never fitted, from its nearest
-temperature (tcat-campaign-coox#29). It used to refuse."""
+temperature. It used to refuse."""
 
 from __future__ import annotations
 

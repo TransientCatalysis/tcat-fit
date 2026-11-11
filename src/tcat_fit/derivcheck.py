@@ -55,12 +55,12 @@ DIVERGENCE_FACTOR = 2.0
 #: column rules are trusted. Below this the verdict is `arbitration-tied` and the
 #: refusals are the UNION of what either side would refuse.
 #:
-#: The cliff this removes was measured 2026-09-04 at B29 186 C. Two calibrations
-#: of the same run scored AD 0.594 / FD 0.613 and AD 0.617 / FD 0.617 -- a 3%
-#: difference in the deciding quantity -- and landed on opposite verdicts. Those
+#: The cliff this removes was measured 2026-09-04 on a real run. Two calibrations
+#: of the same run scored AD and FD within a few percent of each other in the
+#: deciding quantity and landed on opposite verdicts. Those
 #: verdicts refuse different column sets (`fd-fallback` drops FD's unstable
 #: columns; `ad-arbitrated` drops only runaways), so the reported median interval
-#: came out 0.11 decades one way and 24.7 the other, and the paired clamp
+#: came out a tenth of a decade one way and tens of decades the other, and the paired clamp
 #: comparison read a treatment effect that was entirely this coin flip.
 #: A near-tie means the residual does not know which linearisation is right, and
 #: the safe reading of "do not know" is neither side's permissions.
@@ -367,11 +367,11 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
         # AD-versus-FD agreement can only ever say the two differ; it cannot say
         # WHICH is wrong, and this path assumed the finite differences. On the
         # gradientless integrator that assumption is backwards. Measured
-        # 2026-09-04, B29 200 C: FD column norms fall monotonically toward AD as
-        # the step grows (k1: 0.535 at h=0.003, 0.377 at 0.01, 0.100 at 0.03 and
-        # 0.1, against AD's 0.0992), so BOTH audit steps sit inside the
-        # micro-discontinuity regime of fragile point 16 and both FD estimates
-        # are inflated 4-9x. The audit therefore found a disagreement it had
+        # 2026-09-04 on a real run: FD column norms fall monotonically toward AD as
+        # the step grows, reaching it only at steps larger than either audit
+        # step, so BOTH audit steps sit inside the integrator's
+        # micro-discontinuity regime and both FD estimates
+        # are inflated several-fold. The audit therefore found a disagreement it had
         # manufactured, adopted the contaminated Jacobian, and discarded the
         # correct one -- minting intervals ~5x too tight at three of the five
         # temperatures, and convicting AD because FD was the referee.
@@ -420,10 +420,10 @@ def audit_jacobian(residual, x_hat, j_ad, *, steps=AUDIT_STEPS,
             # `ad-arbitrated` drops only runaways because every other flag comes
             # from the finite differences it overruled -- so a near-tie that
             # picked the permissive set turned a 3% difference in evidence into
-            # an order of magnitude in every width. Measured 2026-09-04, B29
-            # 186 C: two calibrations of ONE run scored AD 0.594 / FD 0.613 and
-            # AD 0.617 / FD 0.617, landed on opposite verdicts, and reported
-            # median intervals of 0.11 decades against 24.7. Falling back needs
+            # an order of magnitude in every width. Measured 2026-09-04: two
+            # calibrations of ONE run scored AD and FD within a few percent,
+            # landed on opposite verdicts, and reported median intervals two
+            # orders of magnitude apart. Falling back needs
             # no new rule and cannot regress anything that worked before.
             return DerivativeAudit("fd-fallback", fd_fine, max_error,
                                    max_instability,
@@ -466,8 +466,8 @@ def rise_score(residual, x_hat, jacobian, s2, rss0, *,
     # It arrives routinely rather than exceptionally: the FD probe steps
     # 0.01-0.03 decades, which at these optima is far enough to leave the region
     # where the model integrates, and the probe columns come back non-finite.
-    # Reported by the PSU session 2026-09-06, where it took down two
-    # error-controlled fits and a two-hour cell, and where it turned out to be
+    # Reported 2026-09-06 from an axial-bed session, where it took down two
+    # error-controlled fits and a long-running cell, and where it turned out to be
     # the mechanism behind every "non-finite Jacobian" verdict that campaign had
     # recorded.
     #
@@ -507,7 +507,7 @@ def _excluded_columns(jacobian, unusable_extra, at_bounds):
     disagree about which columns are in play -- if they did, the mask would be
     indexed against a different free set than the variances it qualifies, which
     is the same class of defect as reading a covariance off columns the guard
-    refused (fragile point 23b).
+    refused.
     """
     n_params = jacobian.shape[1]
     column_scale = np.abs(jacobian).max(axis=0, initial=0.0)
@@ -563,9 +563,10 @@ def guarded_covariance(jacobian, s2, *, unusable_extra=(), at_bounds=()):
     # A held parameter is NOT part of the parameter space, and zeroing its
     # column is not the same as removing it: the column stays in the
     # factorisation, and a near-null one drags the whole inverse with it.
-    # Measured on the pinned B29 fit -- k5's column norm is 1e-3 against ~4
-    # for the others, and leaving it in inflated k4's marginal interval by
-    # 104x and the condition number by 19x. So the covariance is formed on
+    # Measured on a pinned fit -- the held constant's column norm was thousands
+    # of times smaller than the others', and leaving it in inflated another
+    # constant's marginal interval a hundredfold and the condition number
+    # more than tenfold. So the covariance is formed on
     # the FREE columns and scattered back.
     excluded = unusable | held
     keep_cols = np.where(~excluded)[0]
@@ -675,8 +676,8 @@ def beyond_linearization(jacobian, s2, *, unusable_extra=(), at_bounds=(),
 #: THE THRESHOLD IS ZERO, and that is a measured decision. A fractional cutoff
 #: was tried first -- refuse a direction climbing at less than a quarter of the
 #: predicted rate -- and it refused three of the four constants whose profiles
-#: came back BOUNDED AND NARROW (186 C: k1 0.064 -> profile 0.050 decades, k_1
-#: 0.074 -> 0.113, k_3 0.150 -> 0.050), a 75% false-refusal rate. The reason is
+#: came back BOUNDED AND NARROW (linearised and profile half-widths both
+#: well under a fifth of a decade), a high false-refusal rate. The reason is
 #: specific and worth keeping: this objective's quadratic validity radius is
 #: HUNDREDTHS of a decade while its genuine half-widths are TENTHS, so the
 #: function is legitimately non-quadratic over the width being claimed and still
@@ -697,24 +698,24 @@ def quadratic_validity(residual, theta, jacobian, s2, *, unusable_extra=(),
     refuses a parameter whose half-width is SMALL and wrong, which reads as a
     good result and therefore ships.
 
-    Measured 2026-09-04, B29 200 C, and it is why this exists. Two fits of the
+    Measured 2026-09-04 on real data, and it is why this exists. Two fits of the
     same mechanism to the same campaign, differing only in a calibration floor,
-    landed 7.7 decades apart in k5 at residuals whose ratio is 1.0068 -- inside
-    the F-form 95% threshold of 1.0088, so each point sits in the other's
-    confidence region and neither is the better fit. One reported k5 unbounded.
-    The other reported a 95% interval of 0.017 decades, which cannot be true of
-    a parameter that moves 7.7 decades for no loss of fit: wrong by a factor of
-    ~450, and every existing guard passed it, because nothing checked the
+    landed many decades apart in one constant at residuals whose ratio sat inside
+    the F-form 95% threshold, so each point sits in the other's
+    confidence region and neither is the better fit. One reported the constant
+    unbounded. The other reported a 95% interval of hundredths of a decade, which
+    cannot be true of a parameter that moves many decades for no loss of fit:
+    wrong by orders of magnitude, and every existing guard passed it, because nothing checked the
     quadratic against the function it approximates.
 
     THE TEST IS PER PARAMETER, AND CONDITIONAL. Both choices are measured.
 
     *Per parameter*, because the obvious design -- walk the Jacobian's singular
     directions and let every parameter with weight on a bad one inherit the
-    refusal, as `beyond_linearization` does -- has a 75% false-refusal rate
-    here. One flat direction condemns everything with any weight on it, and at
-    186 C that discarded k1, k_1 and k_3, all three of whose profiles came back
-    BOUNDED AND NARROW (0.064 -> 0.050 decades, 0.074 -> 0.113, 0.150 -> 0.050).
+    refusal, as `beyond_linearization` does -- has a high false-refusal rate
+    here. One flat direction condemns everything with any weight on it, and on
+    one real run that discarded three constants, all three of whose profiles
+    came back BOUNDED AND NARROW.
     A gate that refuses three real intervals to catch one fake one is not a gate.
 
     *Conditional* -- every other parameter held while this one moves -- because
@@ -790,16 +791,16 @@ def quadratic_validity(residual, theta, jacobian, s2, *, unusable_extra=(),
 
 
 #: A singular value below this fraction of the leading one is a flat direction.
-#: Matches the cut the PSU session's `robust_workflow.geometry` uses, so the two
+#: Matches the cut the axial-bed workflow's geometry report uses, so the two
 #: reactor models describe their manifolds on the same scale. Since 2026-10-11 it
-#: is applied to the COLUMN-SCALED spectrum (see `solution_geometry`); the PSU
-#: session's unscaled one is still reported, as `singular_values_relative_unscaled`.
+#: is applied to the COLUMN-SCALED spectrum (see `solution_geometry`); the
+#: unscaled one is still reported, as `singular_values_relative_unscaled`.
 FLAT_DIRECTION_CUT = 0.05
 
 #: The rank is ROBUST when the singular values across the cut are at least this
-#: far apart. On the joint parent of tcat-campaign-coox#28 (x86) the two values
-#: straddling 0.05 were 0.059 and 0.031, a ratio of 1.9, and the rank flipped
-#: between machines; on the laptop the gap at the cut was 6.8.
+#: far apart. On one joint fit the two values straddling the cut were within a
+#: factor of two of each other and the rank flipped between machines; where the
+#: rank was stable the gap at the cut was several-fold.
 RANK_GAP_MIN = 3.0
 
 #: Below this relative singular value a direction is NUMERICALLY null: under
@@ -841,11 +842,11 @@ def solution_geometry(jacobian, s2, names, *, unusable_extra=(), at_bounds=(),
     next), and which stays reported alongside rather than folded in. One free
     set, two readings of order.
 
-    THE RANK IS COLUMN-SCALED (PI, 2026-10-11, tcat-campaign-coox#28). It used to
+    THE RANK IS COLUMN-SCALED (2026-10-11). It used to
     be read off the raw spectrum relative to sigma_max, so it moved whenever one
     dominant column entered or left the free set: `log10_scale` landing on its
-    bound on x86 (and so being held) lifted sigma_2/sigma_max from 0.135 to 0.761
-    and the rank from 2 to 4, with predictions equal to five digits. Each free
+    bound on one machine (and so being held) lifted sigma_2/sigma_max several-fold
+    and the rank by two, with predictions equal to five digits. Each free
     column is now scaled to unit norm before the decomposition, so no single
     column sets the scale for the rest; `flat_directions` are mapped back to
     parameter space (J D^-1 v = 0 means J (D^-1 v) = 0), so a loading still
@@ -984,8 +985,8 @@ def curvature_certificate(hessian, jacobian, s2, names, *, unusable_extra=(), at
     integrator is second-order differentiable through its implicit steps
     (forward-over-forward through `custom_root`, FD-checked to 1e-9), so the
     exact Hessian costs one such pass and this function reads it against the
-    Gauss-Newton one direction by direction -- the half of fragile 43 that no
-    finite-step rise test sees, because it is about the CURVATURE the interval
+    Gauss-Newton one direction by direction -- the half of the narrow-and-wrong
+    question that no finite-step rise test sees, because it is about the CURVATURE the interval
     stands on, not about whether the residual rises.
 
     Per live singular direction ``v`` of the kept Jacobian columns (widest

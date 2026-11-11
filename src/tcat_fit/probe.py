@@ -1,8 +1,8 @@
 """The jitter probe: is this optimum's geometry a property of the data, or of the last bit?
 
-PI decision 2026-10-11 (tcat-campaign-coox#28; contract 0.7.0, `jitter_probe`).
-The joint parent of notebook 5 was minted as one id on two CPU architectures
-with a different rank (2 vs 4), a different active-bound set (`log10_scale` on
+Decided 2026-10-11 (contract 0.7.0, `jitter_probe`).
+A joint fit was minted as one id on two CPU architectures
+with a different rank, a different active-bound set (`log10_scale` on
 its bound on x86 only) and a flipped reachability verdict, while R^2 agreed to
 five digits. Its spectrum spans twenty decades, so where an optimiser stops
 along a numerically null direction is set by last-bit arithmetic -- and XLA CPU
