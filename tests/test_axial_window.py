@@ -6,8 +6,8 @@ window the gradientless gate uses. The bed integrates from a clean bed
 the inlet is reconstructed over the whole record FIRST and then cut, because
 the tracer shift needs the upstream signal.
 
-The run here is synthetic -- a lab-scale bed geometry and flows with a square-wave
-pulse train -- so the tests run in CI, with no measured data.
+The run here is synthetic -- an INVENTED lab-scale bed (round numbers, no real rig's
+geometry or flows) with a square-wave pulse train -- so the tests run in CI, with no measured data.
 They test the plumbing; a campaign's real-data tests test the physics.
 """
 
@@ -31,7 +31,7 @@ SPEC = _EXAMPLES / "model-spec-co-ox-axial-irreversible.json"
 pytestmark = pytest.mark.skipif(not SPEC.exists(), reason="spec examples not generated")
 
 #: Constants whose trajectory CONVERGES on this coarse grid (6 nodes, 8 ms,
-#: Courant 0.70): worst Newton residual 1.6e-15, CO2 outlet up to 2.8e-4.
+#: Courant below one): Newton residual at machine precision, a CO2 outlet that moves.
 #: The campaign's pinned-constant seed, two decades higher, leaves a residual of
 #: 23 on this synthetic run, and two non-solutions agreeing would prove nothing.
 SEED = np.array([4.00, 1.00, 2.00, -1.00, 2.00, 3.00, 1.90, 3.00])
@@ -46,9 +46,10 @@ def _mech_and_reactor():
 
 
 def _synthetic_run():
-    """A lab-scale bed and flows, with three CO pulses on the MS's staggered clocks."""
+    """An invented bed and flows (round numbers, not a real rig's), with three CO pulses
+    on a quadrupole's staggered clocks."""
     sccm = data_mod.SCCM_TO_M3_S
-    carrier, injector = 100.0 * sccm, 7.526880304815154 * sccm
+    carrier, injector = 100.0 * sccm, 7.5 * sccm
     on = lambda t: ((t % 10.0) >= 5.0) & (t >= 10.0)          # pulses from 15 s
     share = injector / (carrier + injector)
     channels = {}
@@ -61,15 +62,15 @@ def _synthetic_run():
     stamps = np.arange(0.05 + 0.0568 * 3, 40.0, 0.2838)
     channels["Ar"] = (stamps, 0.0035 + np.where(on(stamps), 0.05 * share, 0.0))
     return af.AxialRun(
-        label="synthetic-b29",
+        label="synthetic-bed",
         temperature_K=459.15,
-        bed=ax.Bed(length_m=0.01, diameter_m=0.0039, void_fraction=0.853488,
-                   particle_diameter_m=90.5692e-6, catalyst_mass_kg=2.2e-6,
-                   site_density_mol_per_kg=6.4e-3),
+        bed=ax.Bed(length_m=0.01, diameter_m=0.004, void_fraction=0.85,
+                   particle_diameter_m=1.0e-4, catalyst_mass_kg=2.0e-6,
+                   site_density_mol_per_kg=5.0e-3),
         channels=channels,
         censored={},
         conditions={
-            "pressure_Pa": 107400.0,
+            "pressure_Pa": 1.0e5,
             "carrier_m3_s": carrier,
             "injector_m3_s": injector,
             "total_flow_m3_s": carrier + injector,
