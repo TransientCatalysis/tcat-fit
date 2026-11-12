@@ -62,7 +62,7 @@ def warm_start_for(model, fitted_log10k: dict, temperature_K: float, **kwargs):
     failure `warm_start`'s own docstring describes, arrived at from the other
     direction.
 
-    Both call sites in `tools.py` called `warm_start` unconditionally until
+    Both call sites in the tool called `warm_start` unconditionally until
     2026-09-03, so every TST fit the tool minted was seeded from a corner and
     recovered, if at all, only through the random multistarts. Measured: one
     mechanism's TST fit came back at a good mean R2 with four starts while

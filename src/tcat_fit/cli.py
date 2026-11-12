@@ -914,7 +914,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
                      dataset_documents, anchor_report):
     """The thermodynamically consistent joint fit, in the bed.
 
-    The parameterisation is `campaign.JointThermoModel`, verbatim -- physical
+    The parameterisation is `thermo_model.JointThermoModel`, verbatim -- physical
     (log10A, Ea, dH, dS) parameters, detailed balance, spec-supplied bounds.
     Only the forward model changed, which is the entire point: the (dH, dS)
     this reports MEAN the same thing as the differential joint fit's, so the
@@ -1451,6 +1451,7 @@ def _write_joint_ensemble(ctx, mech, model, result):
             "identifiable": [n for n, ok in zip(result.names, identifiable) if ok],
             "unidentifiable": [n for n, ok in zip(result.names, identifiable) if not ok],
             "not_sampled": not_sampled,
+            "sampled": [n not in not_sampled for n in result.names],
             "max_abs_correlation": _max_off_diagonal(result.covariance),
         },
         notes=(
@@ -1662,6 +1663,7 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
             "identifiable": [n for n, ok in zip(names, flags) if ok],
             "unidentifiable": [n for n, ok in zip(names, flags) if not ok],
             "not_sampled": not_sampled,
+            "sampled": [n not in not_sampled for n in names],
             "scale_was_fitted": bool(anchor.scale_was_free),
             "max_abs_correlation": max_corr,
             "criterion_caveat": (

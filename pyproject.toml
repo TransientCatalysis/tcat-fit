@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tcat-fit"
-version = "0.1.0"
+version = "0.2.0"
 description = "tcat-fit: fit a specified microkinetic model to concentration traces and mint the fit with its uncertainty ensemble."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,12 +13,13 @@ authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
 # The tool standard for the SDK and declarations; tcat-* siblings are on GitHub, not
 # PyPI -- install them from git first (CI shows the order), or editable from a checkout.
 dependencies = [
-    "tcat-tool-standard>=0.5",
-    "tcat-kinetics>=0.1",
+    "tcat-tool-standard>=0.7",      # Tool(known_parameters=...) refuses undeclared --param keys
+    "tcat-data-standard>=0.12",     # validate_model, make_artifact_id
+    "tcat-kinetics>=0.2",
 ]
 
 [project.optional-dependencies]
-fit = ["numpy", "scipy", "jax>=0.4", "discopt>=0.8"]
+fit = ["numpy>=1.24", "scipy>=1.10", "jax>=0.4.30", "discopt>=0.8"]
 # The simultaneous (collocation) solver's two NLP backends: pounce behind discopt's
 # DAEBuilder, and Pyomo writing an .nl file for an Ipopt BINARY that is not a Python
 # dependency (name it with TCAT_IPOPT or put `ipopt` on PATH; IP-DILIGENCE.md).

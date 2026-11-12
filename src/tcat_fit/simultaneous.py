@@ -928,7 +928,7 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
 
     Mirrors `axial_fit.fit_run_axial`'s contract exactly -- same observations,
     same weights, same result shape, scale slot pinned at the bed-computed
-    physical value -- so `fit_campaign_axial`, `tools._write_ensemble`,
+    physical value -- so `fit_campaign_axial`, `cli._write_ensemble`,
     `_write_model` and `product` all work unchanged. `max_nfev` caps the NLP
     solver's iterations (the closest analogue of the shooting path's
     function-evaluation budget).

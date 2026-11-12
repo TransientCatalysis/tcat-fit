@@ -218,3 +218,30 @@ def test_every_solver_name_in_the_registry_is_accepted_or_refused_by_the_code():
     deprecated = {n for n, e in registry.items() if e["status"] == "deprecated"}
     assert deprecated == set(cli.RETIRED_SOLVERS)
     assert {registry[n]["status"] for n in (it.KVAERNO3_SOLVER, sim.SOLVER_NAME)} == {"prototype"}
+
+
+def test_the_ensemble_says_which_parameters_were_sampled_at_zero_variance(tmp_path):
+    """A held or refused parameter has a zero covariance row: its column in the draw is
+    a constant, which the ensemble must not let a reader take for a known value."""
+    from tcat_kinetics import mechanism as mech_mod
+
+    spec = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples" / \
+        "model-spec-co-ox-irreversible.json"
+    mech = mech_mod.from_document(json.loads(spec.read_text("utf-8")))
+    n = mech.n_constants
+    cov = np.eye(n + 1) * 1e-4
+    cov[0, 0] = 0.0                                  # the first constant: held
+    cov[n, n] = 0.0                                  # the scale: held
+    result = _result(log10_k=np.zeros(n), log10_k_stderr=np.r_[0.0, np.full(n - 1, 0.01)],
+                     correlation=np.eye(n + 1), covariance=cov, constant_names=mech.constant_names,
+                     identifiable=[False] + [True] * (n - 1),
+                     beyond_linearization=[False] * (n + 1), scale_was_free=False,
+                     log10_scale_stderr=0.0)
+    ctx = SimpleNamespace(parameters={"method": "laplace"}, workdir=tmp_path, log=lambda s: None)
+    cli._write_ensemble(ctx, mech, [result], -3.0)
+    ensemble = json.loads((tmp_path / "ensemble.json").read_text("utf-8"))
+    ident = ensemble["identifiability"]
+    names = ensemble["parameter_names"]
+    assert ident["not_sampled"] == [names[0], names[-1]]
+    assert ident["sampled"] == [False] + [True] * (n - 1) + [False]
+    assert "ZERO variance" in ensemble["notes"]

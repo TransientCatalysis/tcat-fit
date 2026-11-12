@@ -521,12 +521,10 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     the held set belongs to this fit, and the artifact records which parameters
     were held so the conditionality travels with the numbers.
 
-    NOTE for the tool integration: these fits are driven from pipeline and
-    notebook scripts, not from the hashed CLI. A pin changes the fitted
-    quantity, so when `tools.py` grows a pins parameter it must be HASHED like
-    any other (anything affecting the output must be hashed). Until then the FitResult carries
-    `pinned` by name and value, which keeps the provenance visible even though
-    it is not yet in the artifact id.
+    `pins` is a library argument, not a tool parameter: the CLI holds nothing but
+    the scale (`scale`). A pin changes the fitted quantity, so if the tool ever
+    takes pins it must HASH them; the FitResult carries `pinned` by name and value
+    either way.
     """
     # The simultaneous name is compared as a string on purpose: `simultaneous`
     # imports this module, so importing it here at the top would be circular,
