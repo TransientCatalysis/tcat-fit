@@ -1444,8 +1444,13 @@ def _write_joint_ensemble(ctx, mech, model, result):
     # does not describe: both are HELD at the point estimate in every draw, and the
     # rest are drawn conditional on them, inside the model's box (`laplace_draws`).
     sampled = sampled_mask(cov, result.beyond_linearization)
+    ridges = ridge_pairs(cov, result.beyond_linearization, list(result.names),
+                         getattr(result, "geometry", None))
     samples, n_clipped = laplace_draws(rng, result.theta, cov, sampled, model.lower,
-                                       model.upper, n_samples=400)
+                                       model.upper, n_samples=400, ridges=ridges)
+    for r in ridges:
+        sampled = np.array(sampled, dtype=bool)
+        sampled[r["indices"]] = True
 
     declared_units = {p["name"]: p.get("units")
                       for p in mech.document.get("free_parameters", [])}
@@ -1471,6 +1476,7 @@ def _write_joint_ensemble(ctx, mech, model, result):
             "unidentifiable": [n for n, ok in zip(result.names, identifiable) if not ok],
             "not_sampled": not_sampled,
             "sampled": [n not in not_sampled for n in result.names],
+            "ridges": _ridge_report(ridges, list(result.names)),
             "draws_clipped_to_box": int(n_clipped),
             "max_abs_correlation": _max_off_diagonal(result.covariance),
         },
@@ -1484,6 +1490,12 @@ def _write_joint_ensemble(ctx, mech, model, result):
                f"an uncertainty: {', '.join(not_sampled)}. The rest are drawn conditional "
                "on those values, inside the model's box."
                if not_sampled else "")
+            + "".join(f" {r['parameters'][0]} and {r['parameters'][1]} lie on a ridge: each "
+                      f"alone is beyond the linearisation, but {r['drawn']} is determined "
+                      f"(95% half-width {r['drawn_half_width_95']:.2g}); the ridge direction is "
+                      "held and the combination is drawn, so the two columns move together by "
+                      "the combination's spread, which is not either constant's own interval."
+                      for r in _ridge_report(ridges, list(result.names)))
         ),
     ).write(ctx.workdir)
     ctx.log(f"wrote ensemble: {len(result.names)} physical parameters")
@@ -1623,7 +1635,105 @@ def sampled_mask(cov, beyond) -> np.ndarray:
     return np.isfinite(variances) & (variances > 0.0) & ~beyond[:len(variances)]
 
 
-def laplace_draws(rng, mean, cov, sampled, lower, upper, *, n_samples):
+#: Two parameters whose fitted correlation reaches this are one degree of freedom
+#: wearing two names -- the pair rule `tcat-design` designs on, so the ensemble and
+#: the design read one ridge the same way.
+RIDGE_CORRELATION = 0.95
+
+#: A variance at or below this (sd 1e-6 decades) is the guard's zero, not a precision:
+#: no rate constant is determined to a millionth of a decade (`tcat-design`'s
+#: ZERO_VARIANCE). A pair member at the guard's zero is a null column, never a ridge.
+RIDGE_ZERO_VARIANCE = 1e-12
+
+
+def _combination_label(names, coefficients) -> str:
+    """(`log10_k1`, `log10_k_1`), (1, -1) -> `log10(k1/k_1)`; the design's spelling."""
+    out = ""
+    for i, (name, c) in enumerate(zip(names, coefficients)):
+        base = "scale" if name == "log10_scale" else str(name).removeprefix("log10_")
+        power = f"{abs(c):.3g}"
+        term = base if power == "1" else f"{base}^{power}"
+        out = (term if c > 0 else f"1/{term}") if i == 0 else \
+            out + ("*" if c > 0 else "/") + term
+    return f"log10({out})"
+
+
+def ridge_pairs(cov, beyond, names, geometry=None) -> list[dict]:
+    """The ridges an ensemble should hold as DIRECTIONS rather than as parameters.
+
+    Two parameters each beyond the linearisation can still fix one combination
+    tightly: k1 and k_1 of a fast adsorption slide together along a ridge thousands
+    of decades long while K1 = k1/k_1 is known to thousandths. Holding both
+    parameters holds K1 with them, so the ensemble showed no spread in the quantity
+    the data determine best, and every constant correlated with it came out too
+    narrow (k2 13x in the synthetic example). The ridge is one direction; the
+    combination orthogonal to it is another, and only the first is beyond the
+    linearisation.
+
+    A pair qualifies when both members are beyond the linearisation, both have a
+    variance above the guard's zero and inside the fit's free set, and they are one
+    degree of freedom: a two-constant flat direction in the fit's geometry, or a
+    fitted correlation of at least RIDGE_CORRELATION (the design's pair rule). The
+    combination is released only when its own 95% half-width is inside the
+    linearisation by the fit's own test (`derivcheck.DETERMINED_HALF_WIDTH_DECADES`,
+    the width past which `beyond_linearization` refuses a direction); otherwise the
+    pair stays held. Pairs are disjoint, strongest correlation first.
+
+    Returns one dict per released ridge: indices, the unit `drawn` and `held`
+    2-vectors (smallest- and largest-variance eigenvectors of the pair's covariance
+    block), the combination's name and its 95% half-width."""
+    from .derivcheck import DETERMINED_HALF_WIDTH_DECADES
+
+    cov = np.asarray(cov, dtype=float)
+    n = cov.shape[0]
+    beyond = list(beyond) + [False] * (n - len(beyond))
+    geometry = geometry or {}
+    bare = [str(x).removeprefix("log10_") for x in names]
+    free = {str(x).removeprefix("log10_") for x in geometry.get("free") or []}
+    excluded = {str(x).removeprefix("log10_") for x in
+                (geometry.get("null_columns") or []) + (geometry.get("refused_by_guard") or [])}
+    diag = np.diag(cov)
+    candidates = [i for i in range(n)
+                  if beyond[i] and np.isfinite(diag[i]) and diag[i] > RIDGE_ZERO_VARIANCE
+                  and np.isfinite(cov[i]).all() and bare[i] not in excluded
+                  and (not free or bare[i] in free)]
+    nominated = []
+    for direction in geometry.get("flat_directions") or []:
+        keys = [str(k).removeprefix("log10_") for k in direction]
+        if len(keys) == 2 and all(k in bare for k in keys):
+            i, j = bare.index(keys[0]), bare.index(keys[1])
+            if i in candidates and j in candidates:
+                nominated.append((-2.0, min(i, j), max(i, j)))
+    for a, i in enumerate(candidates):
+        for j in candidates[a + 1:]:
+            r = cov[i, j] / np.sqrt(diag[i] * diag[j])
+            if abs(r) >= RIDGE_CORRELATION:
+                nominated.append((-abs(r), i, j))
+    out, used = [], set()
+    for _r, i, j in sorted(nominated):
+        if i in used or j in used:
+            continue
+        block = cov[np.ix_([i, j], [i, j])]
+        w, v = np.linalg.eigh(0.5 * (block + block.T))
+        drawn, held = v[:, 0], v[:, 1]
+        if drawn[0] < 0:
+            drawn = -drawn
+        if held[0] < 0:
+            held = -held
+        # The width of the NAMED combination (first coefficient 1), not of the unit
+        # eigenvector: log10(k1/k_1) is sqrt(2) wider than (k1 - k_1)/sqrt(2).
+        half = 1.96 * np.sqrt(max(float(w[0]), 0.0)) / abs(float(drawn[0]))
+        if not (w[0] > RIDGE_ZERO_VARIANCE and half <= DETERMINED_HALF_WIDTH_DECADES):
+            continue
+        out.append({"indices": [int(i), int(j)], "drawn": drawn, "held": held,
+                    "combination": _combination_label([names[i], names[j]],
+                                                      drawn / drawn[0]),
+                    "half_width_95": float(half)})
+        used |= {i, j}
+    return out
+
+
+def laplace_draws(rng, mean, cov, sampled, lower, upper, *, n_samples, ridges=()):
     """Draws from the Laplace covariance, held parameters fixed, inside the box.
 
     Parameters not `sampled` are HELD at the point estimate in every row; the sampled
@@ -1632,16 +1742,36 @@ def laplace_draws(rng, mean, cov, sampled, lower, upper, *, n_samples):
     their values -- which is what holding them means -- rather than a marginal that
     still carries the held directions' variance. Rows outside [lower, upper] are
     rejected and redrawn (a truncated Gaussian): a box is a hard statement about
-    what a parameter can be. Returns (samples, n_clipped)."""
+    what a parameter can be. Returns (samples, n_clipped).
+
+    `ridges` (from `ridge_pairs`) hold a DIRECTION instead of two parameters: each
+    pair is rotated onto its (drawn, held) eigenvectors, the held coordinate is
+    conditioned on like a held parameter and the drawn one is sampled, and every row
+    is rotated back. The rotation is orthonormal, so nothing else changes; the box
+    is tested on the rotated-back rows, where it is a box."""
     mean = np.asarray(mean, dtype=float)
     lower, upper = np.asarray(lower, dtype=float), np.asarray(upper, dtype=float)
+    n = len(mean)
     samples = np.tile(mean, (n_samples, 1))
-    s_idx = np.where(np.asarray(sampled, dtype=bool))[0]
+    cov = np.asarray(cov, dtype=float)
+    cov = np.where(np.isfinite(cov), cov, 0.0) if ridges else cov
+    cov = 0.5 * (cov + cov.T)
+    sampled = np.array(sampled, dtype=bool)
+    rotation = np.eye(n)
+    for ridge in ridges:
+        i, j = ridge["indices"]
+        rotation[np.ix_([i, j], [i, j])] = np.vstack([ridge["drawn"], ridge["held"]])
+        sampled[i], sampled[j] = True, False
+    moving = sampled.copy()
+    for ridge in ridges:
+        moving[ridge["indices"]] = True
+    if ridges:
+        cov = rotation @ cov @ rotation.T
+        cov = 0.5 * (cov + cov.T)
+    s_idx = np.where(sampled)[0]
     if len(s_idx) == 0:
         return samples, 0
-    cov = np.asarray(cov, dtype=float)
-    cov = 0.5 * (cov + cov.T)
-    h_idx = np.where(~np.asarray(sampled, dtype=bool))[0]
+    h_idx = np.where(~sampled)[0]
     cov_ss = cov[np.ix_(s_idx, s_idx)]
     if len(h_idx):
         cov_sh = np.where(np.isfinite(cov[np.ix_(s_idx, h_idx)]), cov[np.ix_(s_idx, h_idx)], 0.0)
@@ -1650,20 +1780,39 @@ def laplace_draws(rng, mean, cov, sampled, lower, upper, *, n_samples):
         cov_ss = 0.5 * (cov_ss + cov_ss.T)
     values, vectors = np.linalg.eigh(cov_ss)
     root = vectors * np.sqrt(np.clip(values, 0.0, None))
-    lo, hi = lower[s_idx], upper[s_idx]
+    m_idx = np.where(moving)[0]
+    lo, hi = lower[m_idx], upper[m_idx]
+    rotated_mean = rotation @ mean
+
+    def draw(k):
+        rows = np.tile(rotated_mean, (k, 1))
+        rows[:, s_idx] += rng.normal(size=(k, len(s_idx))) @ root.T
+        return (rows @ rotation)[:, m_idx]       # rotation is orthonormal: R^T x'
+
     accepted = []
     for _round in range(MAX_REJECTION_ROUNDS):
-        draws = mean[s_idx][None, :] + rng.normal(size=(n_samples, len(s_idx))) @ root.T
+        draws = draw(n_samples)
         inside = np.all((draws >= lo) & (draws <= hi), axis=1)
         accepted.extend(draws[inside])
         if len(accepted) >= n_samples:
             break
     n_clipped = max(n_samples - len(accepted), 0)
     if n_clipped:
-        extra = mean[s_idx][None, :] + rng.normal(size=(n_clipped, len(s_idx))) @ root.T
-        accepted.extend(np.clip(extra, lo, hi))
-    samples[:, s_idx] = np.asarray(accepted[:n_samples])
+        accepted.extend(np.clip(draw(n_clipped), lo, hi))
+    samples[:, m_idx] = np.asarray(accepted[:n_samples])
     return samples, n_clipped
+
+
+def _ridge_report(ridges, names) -> list[dict]:
+    """The ensemble's record of each ridge held as a direction."""
+    return [{"parameters": [names[i] for i in r["indices"]],
+             "drawn": r["combination"],
+             "drawn_half_width_95": r["half_width_95"],
+             "held_direction": {names[i]: float(c) for i, c in zip(r["indices"], r["held"])},
+             "meaning": ("drawn along the combination only; the two columns move together "
+                         "by the combination's spread, which is not either constant's own "
+                         "interval -- each alone is beyond the linearisation")}
+            for r in ridges]
 
 
 def _draw_laplace(rng, anchor, *, n_samples, lower, upper):
@@ -1696,8 +1845,14 @@ def _draw_laplace(rng, anchor, *, n_samples, lower, upper):
         sd = np.r_[np.asarray(anchor.log10_k_stderr, float), float(anchor.log10_scale_stderr)]
         cov = np.diag(np.where(np.isfinite(sd), sd, 0.0) ** 2)
     sampled = sampled_mask(cov, anchor.beyond_linearization or [])
-    samples, n_clipped = laplace_draws(rng, mean, cov, sampled, lower, upper, n_samples=n_samples)
-    return samples, sampled, n_clipped
+    ridges = ridge_pairs(cov, anchor.beyond_linearization or [],
+                         list(anchor.free_parameter_names), getattr(anchor, "geometry", None))
+    samples, n_clipped = laplace_draws(rng, mean, cov, sampled, lower, upper,
+                                       n_samples=n_samples, ridges=ridges)
+    for r in ridges:
+        sampled = np.array(sampled, dtype=bool)
+        sampled[r["indices"]] = True
+    return samples, sampled, n_clipped, ridges
 
 
 def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
@@ -1723,7 +1878,7 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
     rng = np.random.default_rng(zlib.crc32(f"{mech.spec_id}:{anchor.label}".encode()))
     kb = fitting.constant_bounds(mech)
     scale_box = data.fitted_scale_box(anchor.scale_policy)
-    samples, sampled, n_clipped = _draw_laplace(
+    samples, sampled, n_clipped, ridges = _draw_laplace(
         rng, anchor, n_samples=400, lower=np.r_[kb[:, 0], scale_box[0]],
         upper=np.r_[kb[:, 1], scale_box[1]])
     # A parameter held by the fit, at a bound, refused by the guard, or lying along
@@ -1748,6 +1903,7 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
             "unidentifiable": [n for n, ok in zip(names, flags) if not ok],
             "not_sampled": not_sampled,
             "sampled": [n not in not_sampled for n in names],
+            "ridges": _ridge_report(ridges, names),
             "draws_clipped_to_box": int(n_clipped),
             "scale_was_fitted": bool(anchor.scale_was_free),
             "max_abs_correlation": max_corr,
@@ -1802,6 +1958,12 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
                f"their constant column is not an uncertainty: {', '.join(not_sampled)}. The "
                "other parameters are drawn conditional on those values."
                if not_sampled else "")
+            + "".join(f" {r['parameters'][0]} and {r['parameters'][1]} lie on a ridge: each "
+                      f"alone is beyond the linearisation, but {r['drawn']} is determined "
+                      f"(95% half-width {r['drawn_half_width_95']:.2g}); the ridge direction is "
+                      "held and the combination is drawn, so the two columns move together by "
+                      "the combination's spread, which is not either constant's own interval."
+                      for r in _ridge_report(ridges, names))
             + " Every draw lies inside the parameters' boxes (a truncated Gaussian)."
         ),
     ).write(ctx.workdir)

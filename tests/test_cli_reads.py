@@ -318,3 +318,62 @@ def test_the_model_id_is_derived_from_the_running_tools_identity():
     running = product.model_id_for(fit_id, cli.FIT.tool_version)
     assert running != product.model_id_for(fit_id, "0.1.0")
     assert running == product.model_id_for(fit_id, cli.FIT.tool_version)
+
+
+def _ridge_cov():
+    """A fast-adsorption ridge: k1 and k_1 each ~5000 decades, K1 = k1/k_1 to 0.004,
+    and k2 correlated with K1 -- the covariance of the synthetic example's 450 K fit,
+    reduced to three parameters."""
+    ridge, k1_sd, k2_sd, rho = 5.0e3, 0.004, 0.0067, 0.99
+    # coordinates (u = K1 direction, w = ridge direction, k2), then rotated back
+    c = np.zeros((3, 3))
+    c[0, 0] = k1_sd ** 2 / 2                     # u = (k1 - k_1)/sqrt2, so var K1 = 2 var u
+    c[1, 1] = ridge ** 2
+    c[2, 2] = k2_sd ** 2
+    c[0, 2] = c[2, 0] = rho * np.sqrt(c[0, 0]) * k2_sd
+    r = np.array([[1, -1, 0], [1, 1, 0], [0, 0, np.sqrt(2)]]) / np.sqrt(2)
+    return r.T @ c @ r
+
+
+def test_a_ridge_is_held_as_a_direction_and_its_combination_keeps_its_spread():
+    """k1 and k_1 are each beyond the linearisation, but K1 = k1/k_1 is known to
+    thousandths of a decade. Holding the two PARAMETERS held K1 with them: the
+    ensemble showed no spread in the best-determined quantity and k2, correlated with
+    it, came out 13x too narrow. Holding the ridge DIRECTION draws K1 at its own
+    spread, keeps k1 + k_1 fixed, and gives k2 its full width."""
+    cov = _ridge_cov()
+    beyond = [True, True, False]
+    ridges = cli.ridge_pairs(cov, beyond, ["log10_k1", "log10_k_1", "log10_k2"])
+    assert len(ridges) == 1 and ridges[0]["combination"] == "log10(k1/k_1)"
+    assert ridges[0]["half_width_95"] == pytest.approx(1.96 * 0.004, rel=1e-3)
+    rng = np.random.default_rng(1)
+    sampled = cli.sampled_mask(cov, beyond)
+    samples, clipped = cli.laplace_draws(rng, [9.0, 7.0, 2.0], cov, sampled, [-20] * 3,
+                                         [20] * 3, n_samples=4000, ridges=ridges)
+    assert clipped == 0
+    K1 = samples[:, 0] - samples[:, 1]
+    assert np.std(K1) == pytest.approx(np.sqrt(np.array([1, -1, 0]) @ cov @ [1, -1, 0]), rel=0.05)
+    assert np.allclose(samples[:, 0] + samples[:, 1], 16.0, atol=1e-9)   # the ridge is held
+    assert np.std(samples[:, 2]) == pytest.approx(np.sqrt(cov[2, 2]), rel=0.05)
+    # the old behaviour, for the record: holding the parameters collapses both
+    old, _ = cli.laplace_draws(np.random.default_rng(1), [9.0, 7.0, 2.0], cov, sampled,
+                               [-20] * 3, [20] * 3, n_samples=4000)
+    assert np.std(old[:, 0] - old[:, 1]) == 0.0
+    assert np.std(old[:, 2]) < 0.2 * np.sqrt(cov[2, 2])
+
+
+def test_a_ridge_whose_combination_is_itself_wide_stays_held():
+    """The combination is released only inside the linearisation's own width test; a
+    pair that is one degree of freedom but determines nothing stays held."""
+    cov = np.array([[1e8, 1e8 - 1e2], [1e8 - 1e2, 1e8]])     # combination sd ~14 decades
+    assert cli.ridge_pairs(cov, [True, True], ["log10_k1", "log10_k_1"]) == []
+
+
+def test_a_null_column_never_forms_a_ridge():
+    """Two null columns carry roundoff-sized variances whose correlation can be ~1;
+    the guard's zero is not a precision and the pair is not a ridge."""
+    cov = np.array([[5e-20, 2.8e-24], [2.8e-24, 1.5e-28]])
+    assert cli.ridge_pairs(cov, [True, True], ["log10_k_2", "log10_k_3"]) == []
+    geometry = {"free": ["k1"], "null_columns": ["k_1"]}
+    assert cli.ridge_pairs(_ridge_cov()[:2, :2], [True, True], ["log10_k1", "log10_k_1"],
+                           geometry) == []
