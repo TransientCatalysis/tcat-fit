@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+from pathlib import Path
 import numpy as np
 from tcat_fit import __version__  # noqa: E402
 from tcat_tool.sdk.contract import RunContext, Tool, ToolError, entry_point
@@ -25,7 +26,7 @@ from . import simultaneous_differential as simdiff_mod
 from . import probe as _probe
 from . import starts as _starts
 from tcat_kinetics import data, integrate as _int, mechanism as mech_mod
-from tcat_kinetics._cli import _short_name
+from tcat_tool.sdk import short_name
 from tcat_kinetics.data import CENSORING_TREATMENTS, FIT_CHANNELS
 
 #: This repository, stamped into every record this tool writes (not hashed:
@@ -115,7 +116,7 @@ def _fit_name(_args, inputs) -> str:
     # Drop the tool prefix the inputs carry (conc-, canon-), keep the rest.
     if shared and shared[0] in ("conc", "canon", "fit"):
         shared = shared[1:]
-    return _short_name("-".join(shared) + "-campaign") if shared else "campaign"
+    return short_name("-".join(shared) + "-campaign") if shared else "campaign"
 
 
 def _fit_hashed(args, params: dict) -> dict:
@@ -458,24 +459,33 @@ def _fit(ctx: RunContext) -> None:
     runs = []
     dataset_documents = []
     anchor_report = None
-    for index in range(1, len(ctx.inputs)):
+    # One classifier for every tool that reads a fit's inputs (tcat_kinetics.data):
+    # the profile and the reduction rebuild a fit's residual from its provenance by
+    # the SAME rule this fitter routes its --in list by, so they cannot drift again.
+    if len(ctx.inputs) < 2:
+        raise ToolError(
+            "no concentration traces given. Input 0 is the model specification; "
+            "pass at least one --in after it."
+        )
+    try:
+        sorted_inputs = data.classify_fit_inputs(_Materialised(ctx.store),
+                                                 {"inputs": list(ctx.inputs)})
+    except data.FitInputsError as exc:
+        raise ToolError(f"{exc}. Input 0 is the model specification; pass at least one "
+                        "concentration dataset after it.") from None
+    if len(sorted_inputs.seeds) > 1:
+        raise ToolError("this fit was given two seeds (a fit anchor and a parent seed, "
+                        "or two of either); pass one")
+    for artifact_id, kind, index in sorted_inputs.seeds:
         directory = ctx.input_path(index)
-        if not (directory / "dataset.json").exists() \
-                and (directory / "reduce-report.json").exists():
-            if anchor_report is not None:
-                raise ToolError("this fit was given two seeds (a fit anchor and a parent seed, "
-                                "or two of either); pass one")
+        if kind == data.PARENT_SEED:
             anchor_report = _parent_seed(ctx, index, directory, spec_document)
-            continue
-        if not (directory / "dataset.json").exists() \
-                and (directory / "report.json").exists():
-            if anchor_report is not None:
-                raise ToolError("this fit was given two seeds (a fit anchor and a parent seed, "
-                                "or two of either); pass one")
+        else:
             anchor_report = json.loads(
                 (directory / "report.json").read_text(encoding="utf-8"))
-            ctx.log(f"warm-start anchor: {ctx.inputs[index]}")
-            continue
+            ctx.log(f"warm-start anchor: {artifact_id}")
+    for artifact_id in sorted_inputs.data:
+        directory = Path(ctx.store.get(artifact_id))
         document = data.read_dataset_document(directory)
         table = data.read_table(directory)
         dataset_documents.append(document)
@@ -1323,6 +1333,24 @@ PARENT_SEED_FILE = "parent-seed.json"
 PARENT_SEED_KIND = "parent-seed"
 
 
+class _Materialised:
+    """The store as the fitter sees its own --in list: every input is materialised.
+
+    The shared classifier treats an input the store does not hold as a seed it may
+    skip (right for a tool REBUILDING a recorded fit) or refuses it. The fitter
+    starts from the seed it is given and may pull an input from another site, so
+    here every input exists and `get` pulls it, or raises naming it, as before."""
+
+    def __init__(self, store):
+        self._store = store
+
+    def exists(self, artifact_id: str) -> bool:
+        return True
+
+    def get(self, artifact_id: str):
+        return self._store.get(artifact_id)
+
+
 def _parent_seed(ctx, index: int, directory, spec_document: dict) -> dict:
     """A tcat-reduce artifact as this fit's seed (contract 0.8.0, `parent_seed`).
 
@@ -1724,6 +1752,12 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
         "n_free_constants": mech.n_constants,
         "constants": list(mech.constant_names),
         "shared_log10_scale": float(log10_scale),
+        # The gas each run's objective compared against, as the joint report states
+        # it: a consumer predicting this fit's observable (tcat-design) reads it here
+        # instead of assuming one.
+        **({"observed_species": observed} if (observed := sorted(
+            {r.observed_species for r in results if getattr(r, "observed_species", None)}))
+           else {}),
         "runs": [r.as_dict() for r in results],
         **({"jitter_probe": jitter_probe} if jitter_probe else {}),
         "arrhenius": [

@@ -860,7 +860,16 @@ def solution_geometry(jacobian, s2, names, *, unusable_extra=(), at_bounds=(),
     unusable, held = _excluded_columns(jacobian, unusable_extra, at_bounds)
     excluded = unusable | held
     norms = np.linalg.norm(np.where(np.isfinite(jacobian), jacobian, 0.0), axis=0)
-    null = norms <= 0.0
+    # A column is NULL when it is numerically zero RELATIVE to the largest kept
+    # column, not only when it is exactly zero. Scaling a column of norm 1e-13
+    # to unit norm magnifies its last-bit noise to order one, and mapping a flat
+    # direction back to parameter space divides by that norm: on a six-run
+    # synthetic fit one such column (a reverse constant the data never saw) read
+    # as the whole of BOTH flat directions, `{k_2: -1}` twice, while the
+    # covariance showed the real ridge, k1 against k_1 at correlation 1.
+    kept_norms = [norms[j] for j in range(jacobian.shape[1]) if not excluded[j]]
+    reference = max(kept_norms, default=0.0)
+    null = (norms <= 0.0) | (norms <= NUMERICALLY_NULL * reference)
     free = [j for j in range(jacobian.shape[1]) if not excluded[j] and not null[j]]
 
     report = {
@@ -895,11 +904,8 @@ def solution_geometry(jacobian, s2, names, *, unusable_extra=(), at_bounds=(),
     rank = int((~flat).sum())
     raw = np.linalg.svd(block, compute_uv=False)
     gap = float(rel[rank - 1] / rel[rank]) if 0 < rank < len(rel) and rel[rank] > 0 else float("inf")
-    directions = []
-    for k in np.where(flat)[0]:
-        v = vt[k] / scale                             # back to parameter space
-        v = v / np.max(np.abs(v))
-        directions.append({names[free[i]]: round(float(w), 3) for i, w in enumerate(v) if abs(w) > 0.2})
+    directions = [{names[free[i]]: round(float(w), 3) for i, w in enumerate(v) if abs(w) > 0.2}
+                  for v in flat_basis(vt[np.where(flat)[0]], scale)]
     report.update(
         rank=rank,
         n_flat=int(flat.sum()),
@@ -914,6 +920,38 @@ def solution_geometry(jacobian, s2, names, *, unusable_extra=(), at_bounds=(),
         flat_directions=directions,
     )
     return report
+
+
+def flat_basis(flat_rows, scale):
+    """A readable basis of the flat subspace, in parameter space, one row per direction.
+
+    The flat singular vectors span the subspace but their ORIENTATION inside it is
+    a rotation, not a fact (a near-degenerate pair mixes freely), and
+    each one mapped back to parameter space (`v / scale`, since J D^-1 v = 0 means
+    J (D^-1 v) = 0) can be dominated by the same small-norm column. Read one at a
+    time, two directions then say the same thing. So the subspace is re-expressed
+    in reduced form: pivot parameters are chosen by column-pivoted QR, and each
+    direction carries a unit loading on its own pivot and zero on every other
+    pivot -- distinct by construction, and as sparse as the subspace allows (a
+    pure ridge `k1 + k_1` reads as exactly that). Each row is then scaled to a
+    largest loading of one, as before.
+    """
+    flat_rows = np.atleast_2d(np.asarray(flat_rows, dtype=float))
+    if flat_rows.size == 0:
+        return []
+    basis = flat_rows / np.asarray(scale, dtype=float)    # back to parameter space
+    m = basis.shape[0]
+    # Column-pivoted Householder QR of basis (m x p): the first m pivots are the
+    # parameters with the largest independent loadings on the subspace.
+    from scipy.linalg import qr
+    _q, _r, pivots = qr(basis, mode="economic", pivoting=True)
+    pivots = list(pivots[:m])
+    reduced = np.linalg.solve(basis[:, pivots], basis)  # unit at its pivot, 0 at the others
+    out = []
+    for row in reduced:
+        peak = float(np.max(np.abs(row)))
+        out.append(row / peak if peak > 0 else row)
+    return out
 
 
 def _near_bounds(names, theta, lower, upper, held, fraction=NEAR_BOUND_FRACTION):

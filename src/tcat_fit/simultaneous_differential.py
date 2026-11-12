@@ -1227,7 +1227,8 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
             newton_residual_max=float(best["violation"]),
             multistart_total=len(starts), multistart_refused=n_refused,
             starts=tally.as_dict(), solver=SOLVER_NAME, scale_policy=scale_policy,
-            channels=(run.observed_species,))
+            channels=(run.observed_species,),
+            observed_species=run.observed_species)
 
     residuals, jacobian = ref.response_jacobian(x, free_k_idx, scale_free)
     names = [mech.constant_names[j] for j in free_k_idx] + (["log10_scale"] if scale_free else [])
@@ -1301,7 +1302,8 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
         geometry=geometry, newton_residual_max=float(best["violation"]),
         multistart_total=len(starts), multistart_refused=n_refused,
         starts=tally.as_dict(), solver=SOLVER_NAME, scale_policy=scale_policy,
-            channels=(run.observed_species,))
+            channels=(run.observed_species,),
+            observed_species=run.observed_species)
     if mech.derived_names:
         result.derived_constants = _thermo.derived_constants_report(mech, result)
     return result

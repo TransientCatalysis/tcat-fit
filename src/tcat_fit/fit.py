@@ -361,6 +361,10 @@ class FitResult:
     solver: str = None
     #: The measured channels the objective scored, read from the run.
     channels: tuple = ()
+    #: The gas the gradientless objective compares the predicted rate against (the
+    #: run's `observed_species`), read from the run; None where the objective is the
+    #: bed's several outlet channels (`channels` says which).
+    observed_species: str = None
     #: Error-controlled solvers only: the steps the controller rejected at the
     #: optimum. Cost, not failure; the certificate is `newton_residual_max`.
     rejected_steps: float = None
@@ -430,6 +434,8 @@ class FitResult:
             "scale_policy": dict(self.scale_policy),
             "solver": self.solver,
             "channels": list(self.channels),
+            **({"observed_species": self.observed_species}
+               if self.observed_species is not None else {}),
             **({"rejected_steps": float(self.rejected_steps)}
                if self.rejected_steps is not None else {}),
             "descent": dict(self.descent),
@@ -674,6 +680,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
                                       censoring)
         unguarded.starts, unguarded.scale_policy, unguarded.solver = tally.as_dict(), scale_policy, solver
         unguarded.channels = (run.observed_species,)
+        unguarded.observed_species = run.observed_species
         unguarded.descent = descent_record(best, max_nfev, stalled_at_start=bool(best.stalled_at_start),
                                            flat_at_start=bool(best.flat_at_start),
                                            multistart_stalled=int(n_stalled),
@@ -813,6 +820,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         scale_policy=scale_policy,
         solver=solver,
         channels=(run.observed_species,),
+        observed_species=run.observed_species,
         descent=descent_record(best, max_nfev, stalled_at_start=bool(best.stalled_at_start),
                                            flat_at_start=bool(best.flat_at_start),
                                            multistart_stalled=int(n_stalled),

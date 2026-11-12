@@ -42,6 +42,14 @@ computation). Every path reads `model` (`microkinetic`), `method` (`laplace`), `
 | bed, per temperature (`reactor`) | `backward-euler-damped`, `kvaerno5-diffrax`; experimental `collocation-simultaneous` | `channels`, `start_time`, `end_time`; `rtol` under `kvaerno5-diffrax`; `element_s`, `ncp`, `window_s` under collocation |
 | joint bed (`reactor` + `thermodynamics`) | `backward-euler-damped`, `kvaerno5-diffrax` | `channels`, `start`, `start_time`, `end_time`; `rtol` under `kvaerno5-diffrax` |
 
+**The bed's closures** come from the specification's `reactor` block. A specification that
+names no `outlet` gets the conservative `convective` closure (the reference's `psu` closure,
+which drops the last cell's outflow, has to be named). A specification that names no
+`velocity` gets `psu-variable`, which reproduces the reference model's velocity treatment:
+the superficial velocity rises with the injector pulse and each species is convected by the
+expansion gradient. `velocity: frozen` (velocity held at its feed value) is the alternative.
+Both fields are hashed through the specification.
+
 Refused by name: `backward-euler-damped-6x6` (retired; kept in the library so what was
 minted under it stays reproducible), `linear-cn-damped` and `qss-gas-damped` (reserved
 names, no longer implemented). For bed numbers to quote use `kvaerno5-diffrax`: the

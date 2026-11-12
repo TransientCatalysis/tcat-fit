@@ -1,21 +1,33 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tcat-fit"
-version = "0.2.0"
+dynamic = ["version"]
 description = "tcat-fit: fit a specified microkinetic model to concentration traces and mint the fit with its uncertainty ensemble."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
 # The tool standard for the SDK and declarations; tcat-* siblings are on GitHub, not
 # PyPI -- install them from git first (CI shows the order), or editable from a checkout.
 dependencies = [
-    "tcat-tool-standard>=0.7",      # Tool(known_parameters=...) refuses undeclared --param keys
+    "tcat-tool-standard>=0.7",      # Tool(known_parameters=...), sdk.short_name
     "tcat-data-standard>=0.12",     # validate_model, make_artifact_id
-    "tcat-kinetics>=0.2",
+    "tcat-kinetics>=0.2",           # classify_fit_inputs, the scale policy, the gated solvers
 ]
 
 [project.optional-dependencies]
@@ -36,10 +48,17 @@ tcat-fit = "tcat_fit._entry:fit_main"   # refuses by name without the [fit] extr
 Homepage = "https://github.com/TransientCatalysis/tcat-fit"
 "Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
 
+[tool.setuptools.dynamic]
+# One source of truth: the package's own `__version__`, read without importing it.
+version = { attr = "tcat_fit.__version__" }
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# `setup.py` writes `_tcat_build.json` (the commit a wheel was built from) into the
+# package, so a wheel install can name its commit; editable installs are unchanged.
 [tool.setuptools.package-data]
+tcat_fit = ["_tcat_build.json"]
 "*" = ["*.json"]
 
 [tool.pytest.ini_options]
