@@ -110,6 +110,13 @@ def test_a_constant_resting_on_the_anchors_undetermined_scale_is_not_identifiabl
     assert held.conditional_on == {"k2": ["log10_scale"]}
     assert held.held_scale["anchor_scale_identifiable"] is False
     assert held.held_scale["log10_k_stderr_marginal"][2] > 1.0
+    # k2 moves one-for-one against the held scale: the data fixes k2 * scale, and the
+    # constant's error is the held value's error times this sensitivity
+    assert held.held_scale["scale_sensitivity"][2] == pytest.approx(-1.0, abs=0.02)
+    anchor = next(r for r in fitted if r.scale_was_free)
+    k2_error = held.log10_k[2] - TRUE[held.temperature_K][2]
+    scale_error = anchor.log10_scale - LOG10_SCALE
+    assert k2_error == pytest.approx(-scale_error, abs=0.05)
     # the conditional interval is still reported, and still narrow: it is the
     # curvature at the held value, and it is labelled as such
     assert held.log10_k_stderr[2] < 0.05
@@ -148,6 +155,7 @@ def test_the_marginal_is_the_scale_variance_along_an_exact_product():
     rng = np.random.default_rng(0)
     a, b = rng.normal(size=50), rng.normal(size=50)
     jac = np.column_stack([a, b])
-    stderr = F.marginal_over_held_scale(jac, b, s2=1e-6, variance=0.25)
+    stderr, sensitivity = F.marginal_over_held_scale(jac, b, s2=1e-6, variance=0.25)
     assert stderr[1] == pytest.approx(0.5, rel=1e-3)
     assert stderr[0] < 1e-2
+    assert sensitivity == pytest.approx([0.0, -1.0], abs=1e-9)

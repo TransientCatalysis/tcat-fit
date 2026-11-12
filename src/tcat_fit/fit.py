@@ -128,7 +128,12 @@ def marginal_over_held_scale(jacobian, scale_column, s2, variance, *, unusable_e
     uses reads the result -- so a constant degenerate with the scale inherits the
     scale's variance and nothing else changes. `variance` inf is the scale free;
     zero would be the conditional answer and is refused (pass no prior instead).
-    Returns the stderr of the FREE parameters (the scale's own entry dropped).
+    Returns ``(stderr, sensitivity)`` over the FREE parameters (the scale's own entry
+    dropped): the marginal stderr, and d(estimate)/d(log10 scale) at the optimum --
+    how far each estimate moves when the held value moves by a decade (-1 for a
+    constant the observable carries as a product with the scale). The second is what
+    names the combination such a constant stands for (`k2 * scale` on the example),
+    and times the held value's error it is that constant's error.
     """
     if not variance > 0.0:
         raise ValueError(f"held-scale variance must be positive, got {variance!r}")
@@ -138,29 +143,39 @@ def marginal_over_held_scale(jacobian, scale_column, s2, variance, *, unusable_e
     prior[-1] = np.sqrt(s2 / variance) if np.isfinite(variance) else 0.0
     _cov, stderr, _undetermined = _derivcheck.guarded_covariance(
         np.vstack([augmented, prior]), s2, unusable_extra=unusable_extra, at_bounds=at_bounds)
-    return stderr[:-1]
+    # Gauss-Newton implicit-function sensitivity on the columns the guard kept:
+    # d theta / d s = -(J^T J)^+ J^T j_s, with (J^T J)^+ = cov / s2 on the live directions.
+    conditional, _se, _u = _derivcheck.guarded_covariance(
+        jacobian, s2, unusable_extra=unusable_extra, at_bounds=at_bounds)
+    sensitivity = -(conditional / s2) @ (jacobian.T @ np.asarray(scale_column, dtype=float))
+    return stderr[:-1], sensitivity
 
 
-def apply_held_scale_prior(result, prior, marginal_stderr_free, free_positions, held,
+def apply_held_scale_prior(result, prior, marginal, free_positions, held,
                            beyond_full) -> None:
     """Re-read a held-scale run's identifiability on the MARGINAL widths, in place.
 
-    `identifiable` becomes the rule on the half-widths with the held scale's variance
-    propagated; a constant that passes conditionally and fails marginally is recorded
+    `marginal` is `marginal_over_held_scale`'s (stderr, sensitivity) over the free
+    positions. `identifiable` becomes the rule on the half-widths with the held scale's
+    variance propagated; a constant that passes conditionally and fails marginally is recorded
     in `conditional_on` as resting on `log10_scale`, which is the reason a reader
     needs. `log10_k_stderr` and `covariance` stay CONDITIONAL (they are the curvature
     at the held value, and the Arrhenius slopes, which a common scale offset does not
     move, are weighted by them); the marginal widths are in `held_scale`."""
     n_k = len(result.log10_k)
-    marginal = np.zeros(n_k + 1)
-    marginal[list(free_positions)] = marginal_stderr_free
+    stderr_free, sensitivity_free = marginal
+    stderr = np.zeros(n_k + 1)
+    stderr[list(free_positions)] = stderr_free
+    sensitivity = np.zeros(n_k + 1)
+    sensitivity[list(free_positions)] = sensitivity_free
     conditional = list(result.identifiable)
-    flags = identifiable_flags(1.96 * marginal[:n_k], beyond_full[:n_k], held)
+    flags = identifiable_flags(1.96 * stderr[:n_k], beyond_full[:n_k], held)
     names = list(result.constant_names)
     result.identifiable = flags
     result.conditional_on = {names[i]: [SCALE_PIN_NAME] for i in range(n_k)
                              if conditional[i] and not flags[i]}
-    result.held_scale = {**prior, "log10_k_stderr_marginal": [float(v) for v in marginal[:n_k]],
+    result.held_scale = {**prior, "log10_k_stderr_marginal": [float(v) for v in stderr[:n_k]],
+                         "scale_sensitivity": [float(v) for v in sensitivity[:n_k]],
                          "identifiable_conditional": [bool(v) for v in conditional]}
 
 
@@ -453,8 +468,9 @@ class FitResult:
     #: that value's variance is propagated, so it is NOT counted identifiable.
     conditional_on: dict = field(default_factory=dict)
     #: On a run that held another fit's scale: where the value came from, the
-    #: variance propagated for it and why, the marginal stderr per constant and the
-    #: conditional flags (`held_scale_prior`, `apply_held_scale_prior`). Empty when
+    #: variance propagated for it and why, the marginal stderr per constant, the
+    #: conditional flags, and each constant's sensitivity to the held value
+    #: (`held_scale_prior`, `apply_held_scale_prior`). Empty when
     #: the scale was fitted here or held as a stated assumption.
     held_scale: dict = field(default_factory=dict)
     #: The integrator that ran (its hashed name), read from the call, not stamped.

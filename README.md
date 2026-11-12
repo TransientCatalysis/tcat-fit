@@ -74,8 +74,9 @@ that value is an estimate: their identifiable flags are read on the half-width w
 variance propagated (the anchor's interval when the anchor identified the scale, else the
 variance of a uniform distribution over the box it searched). A constant that is narrow
 only at the held value -- one the observable carries as a product with the scale -- is
-recorded in `conditional_on` and not counted; `held_scale` carries the marginal widths,
-while `log10_k_stderr` stays the conditional one. A scale held as a stated assumption
+recorded in `conditional_on` and not counted; `held_scale` carries the marginal widths
+and each constant's sensitivity to the held value (-1 for `k2` on the example: the data
+fixes `k2 * scale`), while `log10_k_stderr` stays the conditional one. A scale held as a stated assumption
 (`physical`, a number) propagates nothing.
 
 ## A worked command, on the synthetic example
