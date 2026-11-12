@@ -1440,21 +1440,12 @@ def _write_joint_ensemble(ctx, mech, model, result):
     rng = np.random.default_rng(zlib.crc32(f"{mech.spec_id}:joint".encode()))
     cov = np.asarray(result.covariance, dtype=float)
     # An INFINITE diagonal entry marks a curvature-artifact direction (see the
-    # fitter's guard): its interval is honestly unbounded, but a sampler cannot
-    # draw from it. Those directions are sampled at ZERO variance -- visibly
-    # under-dispersed rather than explosively wrong -- and land in
-    # not_identifiable below, which is the claim that matters.
-    unusable = ~np.isfinite(np.diag(cov))
-    if unusable.any():
-        cov = cov.copy()
-        cov[unusable, :] = 0.0
-        cov[:, unusable] = 0.0
-    # Regularise onto the PSD cone exactly as the per-temperature draw does.
-    sym = 0.5 * (cov + cov.T)
-    vals, vecs = np.linalg.eigh(sym)
-    cov_psd = (vecs * np.clip(vals, 0.0, None)) @ vecs.T
-    samples = rng.multivariate_normal(result.theta, cov_psd, size=400,
-                                      method="svd")
+    # fitter's guard), and a direction beyond the linearisation is one the quadratic
+    # does not describe: both are HELD at the point estimate in every draw, and the
+    # rest are drawn conditional on them, inside the model's box (`laplace_draws`).
+    sampled = sampled_mask(cov, result.beyond_linearization)
+    samples, n_clipped = laplace_draws(rng, result.theta, cov, sampled, model.lower,
+                                       model.upper, n_samples=400)
 
     declared_units = {p["name"]: p.get("units")
                       for p in mech.document.get("free_parameters", [])}
@@ -1465,7 +1456,7 @@ def _write_joint_ensemble(ctx, mech, model, result):
                     and not bool(b) and n not in held
                     for n, s, lo, hi, b in zip(result.names, stderr, model.lower, model.upper,
                                                result.beyond_linearization)]
-    not_sampled = [n for n, v in zip(result.names, np.diag(cov_psd)) if not v > 0.0]
+    not_sampled = [n for n, ok in zip(result.names, sampled) if not ok]
 
     Ensemble(
         method=ctx.parameters.get("method", "laplace"),
@@ -1480,6 +1471,7 @@ def _write_joint_ensemble(ctx, mech, model, result):
             "unidentifiable": [n for n, ok in zip(result.names, identifiable) if not ok],
             "not_sampled": not_sampled,
             "sampled": [n not in not_sampled for n in result.names],
+            "draws_clipped_to_box": int(n_clipped),
             "max_abs_correlation": _max_off_diagonal(result.covariance),
         },
         notes=(
@@ -1487,8 +1479,10 @@ def _write_joint_ensemble(ctx, mech, model, result):
             "parameter_transform 'mixed' -- log10 pre-exponentials beside "
             "linear kJ/mol and J/(mol K); read parameter_units. Samples are "
             "Laplace draws; the tau-inflated errors are in report.json."
-            + (f" Sampled at ZERO variance (held, or with no usable curvature), so their "
-               f"spread here is not an uncertainty: {', '.join(not_sampled)}."
+            + (f" Held at the point estimate in every draw (held, with no usable "
+               f"curvature, or beyond the linearisation), so their constant column is not "
+               f"an uncertainty: {', '.join(not_sampled)}. The rest are drawn conditional "
+               "on those values, inside the model's box."
                if not_sampled else "")
         ),
     ).write(ctx.workdir)
@@ -1503,7 +1497,8 @@ def _write_joint_model(ctx, mech, model, result, tau, dataset_documents, *, solv
         mech=mech, model=model, result=result, tau=tau,
         dataset_documents=dataset_documents,
         fit_artifact_id=ctx.artifact_id, parameters=ctx.parameters,
-        solver=solver, channels=channels, scale_policy=scale_policy)
+        solver=solver, channels=channels, scale_policy=scale_policy,
+        tool_version=FIT.tool_version)
     report = validate_model(document)
     if not report.ok:
         raise ToolError(
@@ -1542,6 +1537,7 @@ def _write_model(ctx, mech, results, log10_scale, dataset_documents):
         fit_artifact_id=ctx.artifact_id,
         parameters=ctx.parameters,
         seed=seed,
+        tool_version=FIT.tool_version,
     )
     report = validate_model(document)
     if not report.ok:
@@ -1606,7 +1602,71 @@ def _to_run(mech, document, table, dt, observed_species="CO2"):
         raise ToolError(str(exc)) from exc
 
 
-def _draw_laplace(rng, anchor, *, n_samples):
+#: Truncation by rejection gives up after this many rounds of `n_samples` draws;
+#: rows still outside the box are then clipped onto it, and the ensemble says how many.
+MAX_REJECTION_ROUNDS = 200
+
+
+def sampled_mask(cov, beyond) -> np.ndarray:
+    """Which parameters a Laplace draw may move: a finite positive variance AND not
+    beyond the linearisation (`FitResult.beyond_linearization`).
+
+    The second condition is the one that was missing. The guarded covariance keeps
+    a poorly determined direction's variance FINITE on purpose (its ordering is
+    information), so a draw along it moved constants by tens or thousands of decades
+    -- a value no box admits and no rate constant has. Beyond the linearisation the
+    quadratic the variance is read from does not describe the residual; drawing from
+    it is drawing from an approximation outside its own domain.
+    """
+    variances = np.diag(np.asarray(cov, dtype=float))
+    beyond = np.asarray(list(beyond) + [False] * (len(variances) - len(beyond)), dtype=bool)
+    return np.isfinite(variances) & (variances > 0.0) & ~beyond[:len(variances)]
+
+
+def laplace_draws(rng, mean, cov, sampled, lower, upper, *, n_samples):
+    """Draws from the Laplace covariance, held parameters fixed, inside the box.
+
+    Parameters not `sampled` are HELD at the point estimate in every row; the sampled
+    ones are drawn from the CONDITIONAL covariance given the held ones (the Schur
+    complement), so the rows describe the sampled parameters with the others at
+    their values -- which is what holding them means -- rather than a marginal that
+    still carries the held directions' variance. Rows outside [lower, upper] are
+    rejected and redrawn (a truncated Gaussian): a box is a hard statement about
+    what a parameter can be. Returns (samples, n_clipped)."""
+    mean = np.asarray(mean, dtype=float)
+    lower, upper = np.asarray(lower, dtype=float), np.asarray(upper, dtype=float)
+    samples = np.tile(mean, (n_samples, 1))
+    s_idx = np.where(np.asarray(sampled, dtype=bool))[0]
+    if len(s_idx) == 0:
+        return samples, 0
+    cov = np.asarray(cov, dtype=float)
+    cov = 0.5 * (cov + cov.T)
+    h_idx = np.where(~np.asarray(sampled, dtype=bool))[0]
+    cov_ss = cov[np.ix_(s_idx, s_idx)]
+    if len(h_idx):
+        cov_sh = np.where(np.isfinite(cov[np.ix_(s_idx, h_idx)]), cov[np.ix_(s_idx, h_idx)], 0.0)
+        cov_hh = np.where(np.isfinite(cov[np.ix_(h_idx, h_idx)]), cov[np.ix_(h_idx, h_idx)], 0.0)
+        cov_ss = cov_ss - cov_sh @ np.linalg.pinv(cov_hh, hermitian=True) @ cov_sh.T
+        cov_ss = 0.5 * (cov_ss + cov_ss.T)
+    values, vectors = np.linalg.eigh(cov_ss)
+    root = vectors * np.sqrt(np.clip(values, 0.0, None))
+    lo, hi = lower[s_idx], upper[s_idx]
+    accepted = []
+    for _round in range(MAX_REJECTION_ROUNDS):
+        draws = mean[s_idx][None, :] + rng.normal(size=(n_samples, len(s_idx))) @ root.T
+        inside = np.all((draws >= lo) & (draws <= hi), axis=1)
+        accepted.extend(draws[inside])
+        if len(accepted) >= n_samples:
+            break
+    n_clipped = max(n_samples - len(accepted), 0)
+    if n_clipped:
+        extra = mean[s_idx][None, :] + rng.normal(size=(n_clipped, len(s_idx))) @ root.T
+        accepted.extend(np.clip(extra, lo, hi))
+    samples[:, s_idx] = np.asarray(accepted[:n_samples])
+    return samples, n_clipped
+
+
+def _draw_laplace(rng, anchor, *, n_samples, lower, upper):
     """Draw from the FULL Laplace covariance, not from its diagonal.
 
     Drawing each parameter independently was the original mistake here, and it
@@ -1631,19 +1691,13 @@ def _draw_laplace(rng, anchor, *, n_samples):
     quietly return nonsense.
     """
     cov = anchor.covariance
-    mean = anchor.free_point_estimate
+    mean = np.asarray(anchor.free_point_estimate, dtype=float)
     if cov is None:
-        sigma = np.where(np.isfinite(anchor.log10_k_stderr), anchor.log10_k_stderr, 0.0)
-        return anchor.log10_k[None, :] + rng.normal(
-            size=(n_samples, len(sigma))) * sigma[None, :]
-
-    cov = np.asarray(cov, dtype=float)
-    cov = 0.5 * (cov + cov.T)
-    values, vectors = np.linalg.eigh(cov)
-    values = np.clip(values, 0.0, None)
-    root = vectors @ np.diag(np.sqrt(values))
-    draws = rng.normal(size=(n_samples, cov.shape[0])) @ root.T
-    return mean[None, :] + draws
+        sd = np.r_[np.asarray(anchor.log10_k_stderr, float), float(anchor.log10_scale_stderr)]
+        cov = np.diag(np.where(np.isfinite(sd), sd, 0.0) ** 2)
+    sampled = sampled_mask(cov, anchor.beyond_linearization or [])
+    samples, n_clipped = laplace_draws(rng, mean, cov, sampled, lower, upper, n_samples=n_samples)
+    return samples, sampled, n_clipped
 
 
 def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
@@ -1667,14 +1721,16 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
     import zlib
 
     rng = np.random.default_rng(zlib.crc32(f"{mech.spec_id}:{anchor.label}".encode()))
-    samples = _draw_laplace(rng, anchor, n_samples=400)
-    # A parameter whose covariance row is zero -- held, at a bound, or refused by
-    # the guard -- is SAMPLED AT ZERO VARIANCE: its column in the ensemble is a
-    # constant, which is not a statement that it is known.
-    cov = anchor.covariance
-    variances = (np.diag(np.asarray(cov, dtype=float)) if cov is not None
-                 else np.asarray(list(anchor.log10_k_stderr) + [anchor.log10_scale_stderr]) ** 2)
-    not_sampled = [n for n, v in zip(names, variances) if not (np.isfinite(v) and v > 0.0)]
+    kb = fitting.constant_bounds(mech)
+    scale_box = data.fitted_scale_box(anchor.scale_policy)
+    samples, sampled, n_clipped = _draw_laplace(
+        rng, anchor, n_samples=400, lower=np.r_[kb[:, 0], scale_box[0]],
+        upper=np.r_[kb[:, 1], scale_box[1]])
+    # A parameter held by the fit, at a bound, refused by the guard, or lying along
+    # a direction beyond the linearisation is HELD AT ITS POINT ESTIMATE in every
+    # draw: its column in the ensemble is a constant, which is not a statement that
+    # it is known.
+    not_sampled = [n for n, ok in zip(names, sampled) if not ok]
     flags = product.identifiable_with_scale(anchor)
     policy = (anchor.scale_policy or {}).get("policy", "fitted")
     max_corr = _max_off_diagonal(anchor.covariance)
@@ -1692,6 +1748,7 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
             "unidentifiable": [n for n, ok in zip(names, flags) if not ok],
             "not_sampled": not_sampled,
             "sampled": [n not in not_sampled for n in names],
+            "draws_clipped_to_box": int(n_clipped),
             "scale_was_fitted": bool(anchor.scale_was_free),
             "max_abs_correlation": max_corr,
             "criterion_caveat": (
@@ -1735,12 +1792,17 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
                else "(supplied by the bed).")
             + "\n\nThe samples are a Laplace (delta-method) draw about the optimum in "
             "log10 space: they describe local curvature, not the full posterior."
-            + (" The non-anchor runs held the anchor's fitted scale, so their intervals "
-               "omit that value's uncertainty; the flags here are the anchor's."
+            + (" The non-anchor runs held the anchor's fitted scale: their stderr is "
+               "conditional on that value, their identifiable flags propagate its "
+               "uncertainty (report.json runs[].held_scale, conditional_on); the flags "
+               "here are the anchor's."
                if policy == "fitted" and len(results) > 1 else "")
-            + (f" Sampled at ZERO variance (held, at a bound, or refused by the guard), so "
-               f"their spread here is not an uncertainty: {', '.join(not_sampled)}."
+            + (f" Held at the point estimate in every draw (held by the fit, at a bound, "
+               f"refused by the guard, or along a direction beyond the linearisation), so "
+               f"their constant column is not an uncertainty: {', '.join(not_sampled)}. The "
+               "other parameters are drawn conditional on those values."
                if not_sampled else "")
+            + " Every draw lies inside the parameters' boxes (a truncated Gaussian)."
         ),
     ).write(ctx.workdir)
 
@@ -1768,8 +1830,10 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
             "NOT PHYSICALLY RECONCILED. These are weighted regressions of the fitted "
             "per-temperature constants against 1/T, a diagnostic of how well the "
             "temperatures agree with each other, not a kinetic result: nothing "
-            "constrains an activation energy's sign, and a held scale's uncertainty is "
-            "not propagated into the per-run intervals. A thermodynamically consistent "
+            "constrains an activation energy's sign, and the regressions are weighted by "
+            "the per-run CONDITIONAL stderr: a held scale's error is one offset common to "
+            "every run, which moves an intercept and not a slope (each run's "
+            "`held_scale` carries the marginal widths). A thermodynamically consistent "
             "fit across temperature is a specification with a thermodynamics block."
         ),
         "identifiability_criterion": fitting.IDENTIFIABILITY_CRITERION,

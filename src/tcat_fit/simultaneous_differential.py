@@ -1014,6 +1014,7 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
                                       nlp_backend: str = DEFAULT_BACKEND,
                                       ipopt_executable: str | None = None,
                                       linear_solver: str | None = None,
+                                      held_scale=None,
                                       log=lambda s: None):
     """Fit one mechanism to one run by simultaneous transcription.
 
@@ -1304,6 +1305,15 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
         starts=tally.as_dict(), solver=SOLVER_NAME, scale_policy=scale_policy,
             channels=(run.observed_species,),
             observed_species=run.observed_species)
+    if held_scale is not None and not scale_free:
+        # the same propagation as the marching path (`fit.apply_held_scale_prior`):
+        # the scale's IFT column, from the transcription with the scale free
+        _r, with_scale = ref.response_jacobian(x, free_k_idx, True)
+        marginal = _fit.marginal_over_held_scale(
+            jacobian, with_scale[:, -1], s2, held_scale["variance"],
+            unusable_extra=unusable, at_bounds=active)
+        _fit.apply_held_scale_prior(result, held_scale, marginal, free_positions,
+                                    set(pins_out) | at_bounds_full, full_beyond)
     if mech.derived_names:
         result.derived_constants = _thermo.derived_constants_report(mech, result)
     return result

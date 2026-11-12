@@ -118,7 +118,8 @@ def test_the_model_document_reads_the_solver_and_budget_that_ran():
         dataset_documents=[{"dataset_id": "d", "access_status": "public", "license": "CC-BY-4.0",
                             "batch_id": "b1"}],
         fit_artifact_id="fit-x-2026-11-12-abcdef",
-        parameters={"dt": 0.05, "multistart": 4, "max_nfev": 50}, seed=1)
+        parameters={"dt": 0.05, "multistart": 4, "max_nfev": 50}, seed=1,
+        tool_version=cli.FIT.tool_version)
     hp = document["hyperparameters"]
     assert hp["solver"] == "sdirk2-gated-20x40"
     assert hp["newton_budget"] == {"projected": 20, "polish": 40}
@@ -244,4 +245,76 @@ def test_the_ensemble_says_which_parameters_were_sampled_at_zero_variance(tmp_pa
     names = ensemble["parameter_names"]
     assert ident["not_sampled"] == [names[0], names[-1]]
     assert ident["sampled"] == [False] + [True] * (n - 1) + [False]
-    assert "ZERO variance" in ensemble["notes"]
+    assert "Held at the point estimate" in ensemble["notes"]
+
+
+def _irreversible_mech():
+    from tcat_kinetics import mechanism as mech_mod
+
+    spec = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples" / \
+        "model-spec-co-ox-irreversible.json"
+    return mech_mod.from_document(json.loads(spec.read_text("utf-8")))
+
+
+def test_no_draw_moves_along_a_direction_beyond_the_linearisation_or_leaves_the_box(tmp_path):
+    """The guarded covariance keeps an undetermined direction's variance FINITE (its
+    ordering is information), and the ensemble drew along it: a constant with a
+    standard error of a thousand decades came out of the sampler thousands of decades
+    from any value its box admits. Such a parameter is held at its point estimate in
+    every draw and marked unsampled; every other draw stays inside the box."""
+    mech = _irreversible_mech()
+    n = mech.n_constants
+    fitting_bounds = np.asarray(F_bounds(mech))
+    centre = 0.5 * (fitting_bounds[:, 0] + fitting_bounds[:, 1])
+    estimate = centre.copy()
+    estimate[1] = fitting_bounds[1, 1] - 0.05           # near its upper edge
+    cov = np.eye(n + 1) * 0.3 ** 2                       # 0.3 decades: crosses that edge
+    cov[0, 0] = 1.0e6                                    # a thousand decades
+    cov[0, 2] = cov[2, 0] = 0.9 * 1.0e3 * 0.3            # and correlated with another
+    result = _result(log10_k=estimate, log10_k_stderr=np.sqrt(np.diag(cov))[:n],
+                     log10_scale=-3.0, correlation=np.eye(n + 1), covariance=cov,
+                     constant_names=mech.constant_names, identifiable=[False] + [True] * (n - 1),
+                     beyond_linearization=[True] + [False] * n, scale_was_free=True,
+                     log10_scale_stderr=0.3,
+                     scale_policy={"policy": "fitted", "bounds": [-4.0, -2.0]})
+    ctx = SimpleNamespace(parameters={"method": "laplace"}, workdir=tmp_path, log=lambda s: None)
+    cli._write_ensemble(ctx, mech, [result], -3.0)
+    ensemble = json.loads((tmp_path / "ensemble.json").read_text("utf-8"))
+    samples = np.loadtxt(tmp_path / "samples.csv", delimiter=",", skiprows=1)
+    upper = np.r_[fitting_bounds[:, 1], -2.0]
+    lower = np.r_[fitting_bounds[:, 0], -4.0]
+    assert (samples >= lower).all() and (samples <= upper).all()
+    assert np.all(samples[:, 0] == estimate[0])
+    assert ensemble["identifiability"]["sampled"][0] is False
+    assert ensemble["identifiability"]["sampled"][1:] == [True] * n
+    # the constant near its edge is still drawn, on both sides of its estimate
+    assert samples[:, 1].min() < estimate[1] < samples[:, 1].max()
+    assert ensemble["identifiability"]["draws_clipped_to_box"] == 0
+
+
+def F_bounds(mech):
+    from tcat_fit import fit as F
+
+    return F.constant_bounds(mech)
+
+
+def test_held_parameters_condition_the_others_rather_than_widen_them():
+    """A parameter held at its estimate takes its covariance with it: the others are
+    drawn from the conditional (Schur complement), which for a perfectly correlated
+    pair is a point."""
+    rng = np.random.default_rng(0)
+    cov = np.array([[1.0, 0.999999], [0.999999, 1.0]])
+    samples, clipped = cli.laplace_draws(rng, [0.0, 0.0], cov, [False, True], [-10, -10],
+                                         [10, 10], n_samples=200)
+    assert clipped == 0
+    assert np.all(samples[:, 0] == 0.0)
+    assert np.std(samples[:, 1]) < 0.01
+
+
+def test_the_model_id_is_derived_from_the_running_tools_identity():
+    """Not from a literal version: a literal hashed every model id under a version no
+    tool had, so two tool versions minting from one fit id gave one model id."""
+    fit_id = "fit-x-2026-11-12-abcdef"
+    running = product.model_id_for(fit_id, cli.FIT.tool_version)
+    assert running != product.model_id_for(fit_id, "0.1.0")
+    assert running == product.model_id_for(fit_id, cli.FIT.tool_version)

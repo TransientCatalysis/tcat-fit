@@ -69,6 +69,14 @@ physical value -- catalyst mass x site density / total flow, read from
 
 **A constant is identifiable** when it was estimated (not held), its 95% half-width is
 under 0.5 decades, and the rise test did not refuse its interval (`beyond_linearization`).
+Under `scale=fitted` the runs other than the anchor HOLD the anchor's fitted scale, and
+that value is an estimate: their identifiable flags are read on the half-width with its
+variance propagated (the anchor's interval when the anchor identified the scale, else the
+variance of a uniform distribution over the box it searched). A constant that is narrow
+only at the held value -- one the observable carries as a product with the scale -- is
+recorded in `conditional_on` and not counted; `held_scale` carries the marginal widths,
+while `log10_k_stderr` stays the conditional one. A scale held as a stated assumption
+(`physical`, a number) propagates nothing.
 
 ## A worked command, on the synthetic example
 
@@ -84,7 +92,9 @@ CONC=$(tcat-ingest --manifest ../tcat-data-synth-coox/manifests/synth-coox-460k-
 tcat-fit --in $SPEC --in $CONC --multistart 4 --store $STORE
 ```
 
-The artifact holds `ensemble.json` (Laplace draws from the full covariance),
+The artifact holds `ensemble.json` (Laplace draws from the full covariance, inside the
+parameters' boxes, with every parameter that is held, at a bound, refused, or beyond the
+linearisation fixed at its estimate and marked `sampled: false`),
 `report.json` (per run: constants, intervals, certificate, start tally, scale policy,
 identifiability) and `model.json`.
 

@@ -52,7 +52,10 @@ def test_a_stall_still_wins_when_every_start_stalled():
 
 def _anchor(r2, flat, stalled=None):
     stalled = flat if stalled is None else stalled
-    return SimpleNamespace(r_squared=r2, log10_scale=-3.0, log10_k=np.zeros(2),
+    return SimpleNamespace(r_squared=r2, log10_scale=-3.0, log10_k=np.zeros(2), label="r513.0",
+                           # the scale fields the other runs' held-scale prior is read from
+                           scale_was_free=True, log10_scale_stderr=0.05,
+                           beyond_linearization=[False, False, False], scale_policy={},
                            descent={"stalled_at_start": stalled, "flat_at_start": flat,
                                     "nfev": 1 if stalled else 40, "stop": "gtol"})
 

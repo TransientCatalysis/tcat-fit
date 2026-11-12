@@ -23,7 +23,7 @@ import numpy as np
 
 from tcat_data import make_artifact_id
 
-from tcat_fit.fit import IDENTIFIABILITY_CRITERION, IDENTIFIABLE_HALF_WIDTH_DECADES
+from tcat_fit.fit import IDENTIFIABILITY_CRITERION, scale_identifiable
 from tcat_kinetics import integrate as _int
 
 #: Most restrictive first. A model inherits the most restrictive access and
@@ -49,12 +49,14 @@ def _most_restrictive(values, order, field):
     return chosen
 
 
-def model_id_for(fit_artifact_id: str) -> str:
+def model_id_for(fit_artifact_id: str, tool_version: str) -> str:
     """Mint the model document's id from the fit artifact it describes.
 
     Deterministic in the fit id, so a cache-hit re-run of the fit reproduces the
     same model id -- the two documents travel together, and two ids for one fit
     would mean a registry could hold both without either being wrong.
+    `tool_version` is the RUNNING tool's identity (`Tool.tool_version`), read, never
+    stamped: a literal here once hashed every model id under a version no tool had.
     """
     match = _ID_PATTERN.match(fit_artifact_id)
     if not match:
@@ -64,7 +66,7 @@ def model_id_for(fit_artifact_id: str) -> str:
         name=match["name"],
         when=match["date"],
         tool_name="tcat-fit",
-        tool_version="0.1.0",
+        tool_version=str(tool_version),
         inputs=[fit_artifact_id],
         parameters={},
     )
@@ -94,12 +96,13 @@ def _channels(results) -> list[str]:
 
 
 def build_model_document(*, mech, results, log10_scale, dataset_documents,
-                         fit_artifact_id, parameters, seed):
+                         fit_artifact_id, parameters, seed, tool_version):
     """Assemble a validating `model` document from what the fit computed.
 
     `dataset_documents` are the dataset docs of the traces fitted, in input
     order. `parameters` is the fit's hashed-parameter dict, which is where the
-    solver configuration already lives.
+    solver configuration already lives. `tool_version` is the running tool's
+    identity, hashed into the model id.
     """
     anchor = max(results, key=lambda r: r.temperature_K)
 
@@ -122,7 +125,7 @@ def build_model_document(*, mech, results, log10_scale, dataset_documents,
 
     return {
         "schema_version": "0.1.0",
-        "model_id": model_id_for(fit_artifact_id),
+        "model_id": model_id_for(fit_artifact_id, tool_version),
         "family": "microkinetic",
         # The registry name the fit ran under. Which MECHANISM was fitted is not
         # a registry name at all -- it is the model-spec artifact cited in
@@ -216,7 +219,7 @@ def _no_split(batch_ids) -> dict:
 
 def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
                                fit_artifact_id, parameters, solver=None, channels=(),
-                               scale_policy=None):
+                               scale_policy=None, tool_version):
     """The model document for a thermodynamically consistent JOINT fit.
 
     One model across every campaign temperature: the parameters are physical
@@ -268,7 +271,7 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
 
     return {
         "schema_version": "0.1.0",
-        "model_id": model_id_for(fit_artifact_id),
+        "model_id": model_id_for(fit_artifact_id, tool_version),
         "family": "microkinetic",
         "algorithm": "microkinetic",
         "interpretable": True,
@@ -396,13 +399,8 @@ def _spec_ref(mech):
 
 def identifiable_with_scale(anchor) -> list[bool]:
     """The constants' flags plus the scale's, by the same criterion
-    (`fit.identifiable_flags`): a held scale is never identifiable."""
-    beyond = list(anchor.beyond_linearization or [])
-    scale_beyond = bool(beyond[-1]) if len(beyond) == len(anchor.log10_k) + 1 else False
-    scale_ok = (bool(anchor.scale_was_free)
-                and bool(1.96 * anchor.log10_scale_stderr < IDENTIFIABLE_HALF_WIDTH_DECADES)
-                and not scale_beyond)
-    return list(anchor.identifiable) + [scale_ok]
+    (`fit.scale_identifiable`): a held scale is never identifiable."""
+    return list(anchor.identifiable) + [scale_identifiable(anchor)]
 
 
 def _max_abs_correlation(cov):

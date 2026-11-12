@@ -74,6 +74,96 @@ def identifiable_flags(half_width, beyond, held) -> list[bool]:
             for i, (h, b) in enumerate(zip(half_width, beyond))]
 
 
+def scale_identifiable(result) -> bool:
+    """The scale's flag by the constants' rule (`identifiable_flags`): fitted, narrow,
+    and inside the quadratic's validity. A held scale is never identifiable."""
+    beyond = list(result.beyond_linearization or [])
+    n_k = len(result.log10_k)
+    scale_beyond = bool(beyond[n_k]) if len(beyond) == n_k + 1 else False
+    stderr = float(result.log10_scale_stderr)
+    return (bool(result.scale_was_free) and np.isfinite(stderr)
+            and bool(1.96 * stderr < IDENTIFIABLE_HALF_WIDTH_DECADES) and not scale_beyond)
+
+
+def held_scale_prior(anchor) -> dict:
+    """The uncertainty a run that HOLDS `anchor`'s fitted scale must carry for it.
+
+    A run fitted at a held scale reports intervals conditional on that value. When
+    the value is an assumption the caller stated (`scale=physical`, a number) that
+    conditionality is the documented contract of every interval here. When it is
+    another fit's ESTIMATE it is not: the constants that only the scale separates
+    from the data (a constant whose effect on the observable is a product with the
+    scale) inherit the anchor's uncertainty in it, and quoting them conditionally
+    reports a precision the campaign never had -- measured on a synthetic campaign,
+    a constant called identifiable at a hundredth of a decade on every held run sat
+    most of a decade from the truth, exactly the distance the anchor's undetermined
+    scale had landed from the true one.
+
+    So the held value carries a variance: the anchor's own when the anchor
+    IDENTIFIED its scale (`scale_identifiable`), otherwise the variance of a uniform
+    distribution over the box the anchor searched (`fitted_scale_box`) -- the anchor
+    established no more than that the scale is in its box, and a uniform box is the
+    proper, maximum-entropy statement of exactly that.
+    """
+    identified = scale_identifiable(anchor)
+    if identified:
+        variance = float(anchor.log10_scale_stderr) ** 2
+        source = "the anchor run's fitted interval"
+    else:
+        lower, upper = _data.fitted_scale_box(anchor.scale_policy)
+        variance = (float(upper) - float(lower)) ** 2 / 12.0
+        source = (f"the anchor run did not identify its scale, so the variance of a uniform "
+                  f"distribution over the box it searched [{float(lower):.3f}, {float(upper):.3f}]")
+    return {"from_run": anchor.label, "anchor_scale_identifiable": bool(identified),
+            "variance": variance, "variance_source": source}
+
+
+def marginal_over_held_scale(jacobian, scale_column, s2, variance, *, unusable_extra=(),
+                             at_bounds=()):
+    """Stderr of the free parameters with a held scale's own variance propagated.
+
+    The Gaussian marginal over a scale whose value is known only to N(held, variance):
+    the scale is returned to the problem as a free column with one prior row,
+    sqrt(s2 / variance) on that column, and the same `guarded_covariance` every path
+    uses reads the result -- so a constant degenerate with the scale inherits the
+    scale's variance and nothing else changes. `variance` inf is the scale free;
+    zero would be the conditional answer and is refused (pass no prior instead).
+    Returns the stderr of the FREE parameters (the scale's own entry dropped).
+    """
+    if not variance > 0.0:
+        raise ValueError(f"held-scale variance must be positive, got {variance!r}")
+    jacobian = np.asarray(jacobian, dtype=float)
+    augmented = np.column_stack([jacobian, np.asarray(scale_column, dtype=float)])
+    prior = np.zeros(augmented.shape[1])
+    prior[-1] = np.sqrt(s2 / variance) if np.isfinite(variance) else 0.0
+    _cov, stderr, _undetermined = _derivcheck.guarded_covariance(
+        np.vstack([augmented, prior]), s2, unusable_extra=unusable_extra, at_bounds=at_bounds)
+    return stderr[:-1]
+
+
+def apply_held_scale_prior(result, prior, marginal_stderr_free, free_positions, held,
+                           beyond_full) -> None:
+    """Re-read a held-scale run's identifiability on the MARGINAL widths, in place.
+
+    `identifiable` becomes the rule on the half-widths with the held scale's variance
+    propagated; a constant that passes conditionally and fails marginally is recorded
+    in `conditional_on` as resting on `log10_scale`, which is the reason a reader
+    needs. `log10_k_stderr` and `covariance` stay CONDITIONAL (they are the curvature
+    at the held value, and the Arrhenius slopes, which a common scale offset does not
+    move, are weighted by them); the marginal widths are in `held_scale`."""
+    n_k = len(result.log10_k)
+    marginal = np.zeros(n_k + 1)
+    marginal[list(free_positions)] = marginal_stderr_free
+    conditional = list(result.identifiable)
+    flags = identifiable_flags(1.96 * marginal[:n_k], beyond_full[:n_k], held)
+    names = list(result.constant_names)
+    result.identifiable = flags
+    result.conditional_on = {names[i]: [SCALE_PIN_NAME] for i in range(n_k)
+                             if conditional[i] and not flags[i]}
+    result.held_scale = {**prior, "log10_k_stderr_marginal": [float(v) for v in marginal[:n_k]],
+                         "identifiable_conditional": [bool(v) for v in conditional]}
+
+
 def at_bounds(x, lower, upper) -> list[int]:
     """Positions within `AT_BOUND_TOLERANCE` of a box edge."""
     return [i for i in range(len(x))
@@ -357,6 +447,16 @@ class FitResult:
     #: How the site-count scale was treated: the policy, the record's physical value
     #: (or the fields it lacked), the box searched or the value held.
     scale_policy: dict = field(default_factory=dict)
+    #: Constants whose determination is CONDITIONAL on a held parameter that carries
+    #: uncertainty of its own (today: the anchor's fitted scale), by name -> the held
+    #: parameters it rests on. Each is identifiable at the held value and not once
+    #: that value's variance is propagated, so it is NOT counted identifiable.
+    conditional_on: dict = field(default_factory=dict)
+    #: On a run that held another fit's scale: where the value came from, the
+    #: variance propagated for it and why, the marginal stderr per constant and the
+    #: conditional flags (`held_scale_prior`, `apply_held_scale_prior`). Empty when
+    #: the scale was fitted here or held as a stated assumption.
+    held_scale: dict = field(default_factory=dict)
     #: The integrator that ran (its hashed name), read from the call, not stamped.
     solver: str = None
     #: The measured channels the objective scored, read from the run.
@@ -432,6 +532,8 @@ class FitResult:
             "multistart_refused": int(self.multistart_refused),
             "starts": dict(self.starts),
             "scale_policy": dict(self.scale_policy),
+            "conditional_on": {str(k): list(v) for k, v in self.conditional_on.items()},
+            **({"held_scale": dict(self.held_scale)} if self.held_scale else {}),
             "solver": self.solver,
             "channels": list(self.channels),
             **({"observed_species": self.observed_species}
@@ -466,8 +568,14 @@ def _run_problem(mech, run, censoring, solver, held_values, free_positions):
     def jac_np(free):
         return np.asarray(jac_fn(pack(free)))[:, free_positions]
 
+    def column_np(full, position):
+        """d residual / d parameter `position` at the full vector, one forward pass."""
+        tangent = jnp.zeros(len(held_values)).at[position].set(1.0)
+        _r, out = jax.jvp(residual_fn, (jnp.asarray(full, dtype=float),), (tangent,))
+        return np.asarray(out)
+
     return SimpleNamespace(predict=predict, residual_fn=residual_fn, newton_worst=newton_worst,
-                           pack=pack, residual_np=residual_np, jac_np=jac_np)
+                           pack=pack, residual_np=residual_np, jac_np=jac_np, column_np=column_np)
 
 
 def _descend_start(problem, unit):
@@ -492,7 +600,7 @@ def _descend_start(problem, unit):
 
 def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
             x0=None, max_nfev=400, pins=None, censoring="ignore", solver=None,
-            guards=True, simultaneous_options=None, scale_bounds=None):
+            guards=True, simultaneous_options=None, scale_bounds=None, held_scale=None):
     """Fit one mechanism to one run. Returns a FitResult.
 
     ``solver="collocation-simultaneous"`` routes the whole call to the
@@ -527,6 +635,11 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     the held set belongs to this fit, and the artifact records which parameters
     were held so the conditionality travels with the numbers.
 
+    `held_scale` (a `held_scale_prior` dict) says the held `fix_log10_scale` is
+    another fit's ESTIMATE with a variance, not an assumption: identifiability is
+    then read on the marginal widths with that variance propagated
+    (`apply_held_scale_prior`). Ignored when the scale is free or guards are off.
+
     `pins` is a library argument, not a tool parameter: the CLI holds nothing but
     the scale (`scale`). A pin changes the fitted quantity, so if the tool ever
     takes pins it must HASH them; the FitResult carries `pinned` by name and value
@@ -541,7 +654,8 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         return _sd.fit_run_simultaneous_differential(
             mech, run, seed_label=seed_label, n_multistart=n_multistart,
             fix_log10_scale=fix_log10_scale, x0=x0, max_nfev=max_nfev, pins=pins,
-            censoring=censoring, guards=guards, **(simultaneous_options or {}))
+            censoring=censoring, guards=guards, held_scale=held_scale,
+            **(simultaneous_options or {}))
     if simultaneous_options:
         raise ValueError(
             f"simultaneous_options {sorted(simultaneous_options)} were passed under the "
@@ -826,6 +940,13 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
                                            multistart_stalled=int(n_stalled),
                                            multistart_flat=int(n_flat)),
     )
+    if held_scale is not None and n_k in pins:
+        # The scale column is AD whatever the audit's verdict: the scale multiplies
+        # the predicted rate, so its column is the prediction times ln 10, exactly.
+        marginal = marginal_over_held_scale(
+            audit.jacobian, problem.column_np(pack(best.x), n_k), s2, held_scale["variance"],
+            unusable_extra=refused_columns, at_bounds=active)
+        apply_held_scale_prior(result, held_scale, marginal, free_positions, pins, full_beyond)
     if mech.derived_names:
         result.derived_constants = _thermo.derived_constants_report(mech, result)
     return result
@@ -993,6 +1114,7 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
     anchor.scale_policy = {**(getattr(anchor, "scale_policy", None) or {}), "policy": policy}
     refuse_unusable_anchor(mech, runs[anchor_index], anchor)
     results = {anchor_index: anchor}
+    anchor_prior = held_scale_prior(anchor) if (held is None and guards) else None
 
     order = sorted(range(len(runs)),
                    key=lambda i: abs(runs[i].temperature_K - runs[anchor_index].temperature_K))
@@ -1009,6 +1131,9 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
             n_multistart=max(2, n_multistart // 2), max_nfev=max_nfev,
             censoring=censoring, solver=solver, guards=guards,
             simultaneous_options=simultaneous_options,
+            # The anchor's scale is an ESTIMATE; a stated one (physical, a value) is
+            # an assumption and carries none.
+            held_scale=anchor_prior,
         )
         results[i].scale_policy = {
             **(getattr(results[i], "scale_policy", None) or {}), "policy": policy,
