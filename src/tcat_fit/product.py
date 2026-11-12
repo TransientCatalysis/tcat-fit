@@ -23,8 +23,8 @@ import numpy as np
 
 from tcat_data import make_artifact_id
 
-from tcat_fit.fit import IDENTIFIABLE_HALF_WIDTH_DECADES
-from tcat_kinetics.integrate import N_NEWTON
+from tcat_fit.fit import IDENTIFIABILITY_CRITERION, IDENTIFIABLE_HALF_WIDTH_DECADES
+from tcat_kinetics import integrate as _int
 
 #: Most restrictive first. A model inherits the most restrictive access and
 #: license among its training datasets: derived numbers are not more releasable
@@ -70,6 +70,29 @@ def model_id_for(fit_artifact_id: str) -> str:
     )
 
 
+def solver_record(solver) -> dict:
+    """The integrator that ran and what its name denotes, READ from the solver name
+    (never a literal: a stamped value once named a solver no implementation had)."""
+    out = {"solver": solver}
+    if solver in _int.NEWTON_BUDGETS or solver in _int.SDIRK2_SOLVERS:
+        projected, polish = _int._budget(solver)
+        out["newton_budget"] = {"projected": int(projected), "polish": int(polish)}
+    elif solver == "backward-euler-damped":
+        projected, polish = _int.AXIAL_NEWTON_BUDGET
+        out["newton_budget"] = {"projected": int(projected), "polish": int(polish)}
+    return out
+
+
+def _channels(results) -> list[str]:
+    """The fitted channels, read from what each run reports."""
+    out = []
+    for r in results:
+        for name in (getattr(r, "channels", None) or ()):
+            if name not in out:
+                out.append(name)
+    return out
+
+
 def build_model_document(*, mech, results, log10_scale, dataset_documents,
                          fit_artifact_id, parameters, seed):
     """Assemble a validating `model` document from what the fit computed.
@@ -107,7 +130,7 @@ def build_model_document(*, mech, results, log10_scale, dataset_documents,
         "algorithm": "microkinetic",
         "interpretable": True,
         "description": (
-            f"{mech.name}, fitted to {len(results)} PRBS transient(s) spanning "
+            f"{mech.name}, fitted to {len(results)} transient(s) spanning "
             f"{min(r.temperature_K for r in results) - 273.15:.0f}-"
             f"{max(r.temperature_K for r in results) - 273.15:.0f} C. "
             f"Mechanism {mech.spec_id!r}; the fitted parameters ARE the cited "
@@ -115,17 +138,15 @@ def build_model_document(*, mech, results, log10_scale, dataset_documents,
         ),
         "architecture": _architecture(mech),
         "hyperparameters": {
-            "solver": str(parameters.get("solver", "backward-euler")),
-            "dt_s": float(parameters.get("dt", 0.05)),
-            "n_newton": N_NEWTON,
-            "multistart": int(parameters.get("multistart", 8)),
-            "max_nfev": int(parameters.get("max_nfev", 600)),
+            **solver_record(anchor.solver),
+            "dt_s": float(parameters["dt"]),
+            "multistart": int(parameters["multistart"]),
+            "max_nfev": int(parameters["max_nfev"]),
+            "channels": _channels(results),
             "parameter_transform": "log10",
             "anchor_run": anchor.label,
-            "scale_policy": (
-                "fitted freely at the anchor temperature, held at that estimate "
-                "for the others"
-            ),
+            "scale_policy": dict(anchor.scale_policy or {}),
+            "starts_rule": dict(anchor.starts or {}),
         },
         "seed": int(seed),
         "parameters_ref": f"art://{fit_artifact_id}",
@@ -134,21 +155,7 @@ def build_model_document(*, mech, results, log10_scale, dataset_documents,
             "dataset_ids": dataset_ids,
             "sample_ids": sample_ids,
             "n_observations": int(sum(r.n_points for r in results)),
-            "splits": {
-                # 'none' is the honest value and the schema says it is legal
-                # BECAUSE it must be stated: it changes what every metric below
-                # means. All five runs share one batch, so no grouped split is
-                # even possible from this campaign alone.
-                "strategy": "none",
-                "grouped_by": ["batch_id"],
-                "train": batch_ids,
-                "notes": (
-                    "Fit to all data; nothing held out. Every run shares "
-                    f"batch_id {batch_ids} and one lineage, so a grouped split "
-                    "within this campaign is impossible -- a held-out test needs "
-                    "a second batch or a second campaign."
-                ),
-            },
+            "splits": _no_split(batch_ids),
         },
         "metrics": {
             "trace_r_squared": {
@@ -167,13 +174,9 @@ def build_model_document(*, mech, results, log10_scale, dataset_documents,
             },
         },
         "identifiability": {
-            "identifiable": [n for n, ok in zip(names, _flags(anchor)) if ok],
-            "unidentifiable": [n for n, ok in zip(names, _flags(anchor)) if not ok],
-            "criterion": (
-                f"marginal 95% interval half-width below "
-                f"{IDENTIFIABLE_HALF_WIDTH_DECADES} decades, at the anchor "
-                "temperature"
-            ),
+            "identifiable": [n for n, ok in zip(names, identifiable_with_scale(anchor)) if ok],
+            "unidentifiable": [n for n, ok in zip(names, identifiable_with_scale(anchor)) if not ok],
+            "criterion": IDENTIFIABILITY_CRITERION + ", at the anchor temperature",
             "notes": (
                 "MARGINAL flags, and on this fit that is not sufficient: the "
                 f"largest off-diagonal parameter correlation is {max_corr:.3f}, so "
@@ -197,8 +200,23 @@ def build_model_document(*, mech, results, log10_scale, dataset_documents,
     }
 
 
+def _no_split(batch_ids) -> dict:
+    """The split block of a fit to all data. 'none' is legal BECAUSE it must be
+    stated: it changes what every metric means. The note is read off the batches."""
+    if len(batch_ids) == 1:
+        note = (f"Fit to all data; nothing held out. Every run shares batch_id "
+                f"{batch_ids[0]}, so no grouped split is possible from these runs -- a "
+                "held-out test needs a second batch.")
+    else:
+        note = (f"Fit to all data; nothing held out, although the runs span batches "
+                f"{batch_ids} and a grouped split by batch_id is possible.")
+    return {"strategy": "none", "grouped_by": ["batch_id"], "train": list(batch_ids),
+            "notes": note}
+
+
 def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
-                               fit_artifact_id, parameters):
+                               fit_artifact_id, parameters, solver=None, channels=(),
+                               scale_policy=None):
     """The model document for a thermodynamically consistent JOINT fit.
 
     One model across every campaign temperature: the parameters are physical
@@ -236,12 +254,15 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
                 if name.startswith(("dH_", "dS_", "Ea_"))}
 
     block = _architecture(mech)
+    forwards = ("transition-state (dH#, dS#) forward constants"
+                if model.parameterisation == "tst-detailed-balance"
+                else "Arrhenius (log10A, Ea) forward constants")
     block["summary"] = (
         f"{len(mech.steps)} elementary steps over adsorbates "
         f"{', '.join(mech.adsorbates)}; thermodynamically consistent JOINT "
-        f"parameterisation -- {len(result.names)} physical parameters "
-        "(Arrhenius forward constants, fitted adsorption dH/dS, one shared "
-        "site-count scale), every reverse constant from detailed balance."
+        f"parameterisation ({model.parameterisation}) -- {len(result.names)} physical "
+        f"parameters ({forwards}, fitted adsorption dH/dS, one site-count scale), "
+        "every reverse constant from detailed balance."
     )
     block["n_parameters"] = len(result.names)
 
@@ -252,21 +273,24 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
         "algorithm": "microkinetic",
         "interpretable": True,
         "description": (
-            f"{mech.name}, fitted JOINTLY to {len(model.runs)} PRBS "
+            f"{mech.name}, fitted JOINTLY to {len(model.runs)} "
             f"transient(s) spanning {min(temps) - 273.15:.0f}-"
             f"{max(temps) - 273.15:.0f} C under the specification's "
-            "arrhenius-detailed-balance parameterisation. The fitted "
+            f"{model.parameterisation} parameterisation. The fitted "
             "adsorption enthalpies and entropies are physical quantities; "
             "comparing them against an independently measured catalyst "
             "property is the test of whether they mean anything."
         ),
         "architecture": block,
         "hyperparameters": {
-            "solver": str(parameters.get("solver", "backward-euler")),
-            "dt_s": float(parameters.get("dt", 0.05)),
-            "n_newton": N_NEWTON,
-            "multistart": int(parameters.get("multistart", 8)),
-            "max_nfev": int(parameters.get("max_nfev", 600)),
+            **solver_record(solver),
+            "dt_s": float(parameters["dt"]),
+            "multistart": int(parameters["multistart"]),
+            "max_nfev": int(parameters["max_nfev"]),
+            "channels": list(channels),
+            "parameterisation": model.parameterisation,
+            "scale_policy": dict(scale_policy or {}),
+            "starts_rule": dict(getattr(result, "starts", {}) or {}),
             "parameter_transform": "mixed",
             "gas_data_source":
                 mech.document["thermodynamics"]["gas_data_source"],
@@ -278,17 +302,7 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
             "dataset_ids": dataset_ids,
             "sample_ids": sample_ids,
             "n_observations": int(result.n_points),
-            "splits": {
-                "strategy": "none",
-                "grouped_by": ["batch_id"],
-                "train": batch_ids,
-                "notes": (
-                    "Fit to all data; nothing held out. Every run shares "
-                    f"batch_id {batch_ids}, so a grouped split within this "
-                    "campaign is impossible -- a held-out test needs a second "
-                    "batch."
-                ),
-            },
+            "splits": _no_split(batch_ids),
         },
         "metrics": {
             "trace_r_squared": {
@@ -299,10 +313,10 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
                 "interval_kind": "min-max over runs",
                 "n": len(r2),
                 "notes": (
-                    "Per-temperature R^2 of one JOINT model -- a few points "
-                    "below the per-temperature scheme's, because 19 physical "
-                    "parameters no longer absorb the correlated model error "
-                    "that ~41 loosely coupled ones could hide."
+                    "Per-temperature R^2 of one JOINT model. Expect it below the "
+                    "per-temperature scheme's: fewer, physically coupled parameters "
+                    "no longer absorb correlated model error the way independent "
+                    "per-temperature constants can."
                 ),
             },
         },
@@ -327,12 +341,11 @@ def build_joint_model_document(*, mech, model, result, tau, dataset_documents,
         "limitations": (
             "Joint Laplace covariance on a ridged landscape: interval "
             "magnitudes move more between near-equivalent optima than the "
-            "ranking does. CO2* thermochemistry is undetermined by a CO2 "
-            "transient once both its formation and consumption reverses are "
-            "negligible; the fit reports that rather than inventing it. The "
-            "fitted dH_ads/dS_ads are conditional on the mechanism; the "
-            "independent check (calorimetry or chemisorption on THIS "
-            "catalyst) has not been run."
+            "ranking does. A parameter the fitted channels do not inform carries "
+            "an interval this fit cannot narrow (read beyond_linearization and the "
+            "geometry in the report). The fitted dH_ads/dS_ads are conditional on "
+            "the mechanism and on the gas tables the specification names. No held-out "
+            "data: metrics are goodness of fit, not predictive skill."
         ),
         "example_use": "tcat-fit --in <model spec with a thermodynamics block> --in <traces at several temperatures>",
         "access_status": access,
@@ -381,13 +394,15 @@ def _spec_ref(mech):
     return (mech.document.get("extensions") or {}).get("artifact_id")
 
 
-def _flags(anchor):
-    flags = list(anchor.identifiable)
-    if anchor.scale_was_free:
-        # The scale's own flag, by the same criterion the constants use.
-        half_width = 1.96 * anchor.log10_scale_stderr
-        flags.append(bool(half_width < IDENTIFIABLE_HALF_WIDTH_DECADES))
-    return flags
+def identifiable_with_scale(anchor) -> list[bool]:
+    """The constants' flags plus the scale's, by the same criterion
+    (`fit.identifiable_flags`): a held scale is never identifiable."""
+    beyond = list(anchor.beyond_linearization or [])
+    scale_beyond = bool(beyond[-1]) if len(beyond) == len(anchor.log10_k) + 1 else False
+    scale_ok = (bool(anchor.scale_was_free)
+                and bool(1.96 * anchor.log10_scale_stderr < IDENTIFIABLE_HALF_WIDTH_DECADES)
+                and not scale_beyond)
+    return list(anchor.identifiable) + [scale_ok]
 
 
 def _max_abs_correlation(cov):
@@ -450,9 +465,8 @@ def _limitations(mech, results, log10_scale, max_corr):
     axial = _mech.spec_reactor(mech) is not None
     t_lo = min(r.temperature_K for r in results) - 273.15
     t_hi = max(r.temperature_K for r in results) - 273.15
-    channels = "CO2 traces only"
-    if axial and results and "CO=" in (results[0].message or ""):
-        channels = "the CO and CO2 outlet traces"
+    fitted = _channels(results)
+    channels = (f"the {' and '.join(fitted)} trace(s)" if fitted else "the observed trace")
     parts = [
         f"Fitted to {channels}, at {t_lo:.0f}-{t_hi:.0f} C, on data with no "
         "stated measurement uncertainty -- every interval derives from residual "
@@ -468,16 +482,25 @@ def _limitations(mech, results, log10_scale, max_corr):
             "so individual values must not be quoted as separately measured."
         )
     if not axial:
-        parts.append(
-            f"The shared site-count scale factor (10^{log10_scale:.2f}) was fitted, "
-            "not measured, and disagrees with the chemisorption-based estimate; "
-            "absolute per-site rates inherit that discrepancy."
-        )
-        parts.append(
-            "No held-out data: metrics are goodness of fit, not predictive skill. "
-            "Non-anchor temperatures were fitted with the scale factor held, so "
-            "their intervals are narrower than a joint fit would give."
-        )
+        anchor = max(results, key=lambda r: r.temperature_K)
+        policy = (anchor.scale_policy or {}).get("policy", "fitted")
+        physical = (anchor.scale_policy or {}).get("physical_log10_scale")
+        if policy == "fitted":
+            parts.append(
+                f"The shared site-count scale factor (10^{log10_scale:.2f}) was fitted, not "
+                "measured, and is degenerate with the product-forming constant: absolute "
+                "per-site rates are only as good as it."
+                + (f" The record's physical value is 10^{physical:.2f}." if physical is not None
+                   else " The records state no physical value to compare it with."))
+            parts.append(
+                "No held-out data: metrics are goodness of fit, not predictive skill. "
+                "Non-anchor temperatures were fitted with the scale factor held, so "
+                "their intervals omit its uncertainty.")
+        else:
+            parts.append(
+                f"The site-count scale factor was HELD ({policy}), not fitted: every rate "
+                "constant is conditional on that value.")
+            parts.append("No held-out data: metrics are goodness of fit, not predictive skill.")
     else:
         parts.append(
             "No held-out data: metrics are goodness of fit, not predictive skill."

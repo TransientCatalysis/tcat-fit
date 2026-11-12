@@ -18,25 +18,47 @@ d = 1 it is the profile threshold exactly (tested).
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from scipy import stats
 
 
 def integrated_autocorrelation(residual) -> float:
     """Initial-positive-sequence estimate of the integrated autocorrelation
-    time. 1.0 for white residuals; of order ten on a measured PRBS CO2 channel."""
+    time. 1.0 for white residuals; of order ten on a measured PRBS CO2 channel.
+
+    THE one estimator: every path's tau (the per-temperature gate, the joint fits'
+    tau-inflated errors, the bed's scoring summary) reads this function. Its sums
+    are exactly rounded (`math.fsum`), never BLAS dot products, whose last bit
+    depends on the buffer's alignment: two processes computing one tau must agree.
+    A non-finite residual has no autocorrelation time and returns NaN.
+    """
     residual = np.asarray(residual, dtype=float)
-    centred = residual - residual.mean()
-    denom = float(centred @ centred)
+    if not np.isfinite(residual).all():
+        return float("nan")
+    centred = residual - math.fsum(residual) / max(len(residual), 1)
+    denom = math.fsum(centred * centred)
     if denom <= 0:
         return 1.0
     total = 1.0
     for lag in range(1, len(residual) // 2):
-        c = float(centred[lag:] @ centred[:-lag]) / denom
+        c = math.fsum(centred[lag:] * centred[:-lag]) / denom
         if c <= 0:
             break
         total += 2 * c
     return total
+
+
+#: The tau a joint fit reports when no run's residual yields one.
+TAU_WHEN_UNMEASURED = 20.0
+
+
+def median_tau(residuals) -> tuple[float, list[float]]:
+    """``(median tau, per-segment taus)`` over residual segments, skipping a
+    non-finite one; `TAU_WHEN_UNMEASURED` when none yields a tau."""
+    taus = [t for t in (integrated_autocorrelation(r) for r in residuals) if np.isfinite(t)]
+    return (float(np.median(taus)) if taus else TAU_WHEN_UNMEASURED), taus
 
 
 def effective_n(residual_segments) -> float:

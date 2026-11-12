@@ -154,10 +154,13 @@ def test_after_the_buffer_the_windowed_bed_is_the_whole_record_bed(pair):
 
 def test_a_windowed_fit_scores_the_window_and_reports_what_it_scored(pair):
     """The fitter is RUN on a windowed preparation (budget-starved: plumbing),
-    and the scoring summary's counts are the residual the fit used."""
+    and the scoring summary's counts are the residual the fit used. One evaluation
+    from the certified seed, because every start is gated on the certificate: two
+    evaluations used to walk this coarse grid onto a non-solution and report it."""
     mech, reactor, _whole, windowed = pair
     result = af.fit_run_axial(mech, reactor, windowed, mode="co-and-co2",
-                              n_multistart=1, max_nfev=2, x0=[SEED])
+                              n_multistart=1, max_nfev=1, x0=[SEED])
+    assert result.newton_residual_max <= 1e-6
     summary = af.scoring_summary(
         windowed, af.per_run_constants(mech, windowed.run, result.log10_k),
         ("CO", "CO2"))

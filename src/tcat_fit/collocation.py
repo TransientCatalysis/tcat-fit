@@ -36,6 +36,8 @@ fixed, and the square-system check counts rows against free variables.
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -374,7 +376,7 @@ class ReferenceEvaluator:
 
     def objective(self, x) -> float:
         r = self.residual(x) / self.plan.objective_scale
-        return float(r @ r)
+        return math.fsum(r * r)               # exactly rounded: never a BLAS reduction
 
     def rows(self, x) -> np.ndarray:
         """Every transcribed row at `x`: element blocks, continuity, initial."""

@@ -23,68 +23,79 @@ from . import axial_fit as axial_fit_mod, fit as fitting, product
 from . import simultaneous as simultaneous_mod
 from . import simultaneous_differential as simdiff_mod
 from . import probe as _probe
+from . import starts as _starts
 from tcat_kinetics import data, integrate as _int, mechanism as mech_mod
-from tcat_kinetics._cli import _short_name  # noqa: F401
+from tcat_kinetics._cli import _short_name
+from tcat_kinetics.data import CENSORING_TREATMENTS, FIT_CHANNELS
 
 #: This repository, stamped into every record this tool writes (not hashed:
 #: the identity is the source digest; this says where that source lives).
 SPOKE = "tcat-fit"
 from tcat_kinetics.thermo_model import build_from_spec, spec_thermodynamics
 from .joint import (UNSEEN_ANCHOR_MARGIN, default_start, descend_joint, fit_joint, measure_tau,
-                    warm_start_for, warm_start_from_parent)
+                    scale_centre, warm_start_for, warm_start_from_parent)
 
 
 MODEL_FAMILY = "microkinetic"
 
 
+#: The one uncertainty method this tool implements. The registry declares others;
+#: stamping one of them on a Laplace draw would label an asymptotic approximation a
+#: sampled posterior.
+METHODS = ("laplace",)
+
+#: Solver names the library keeps (for reproducibility of what was minted under
+#: them) and the tool refuses, each with the reason.
+RETIRED_SOLVERS = {
+    "backward-euler-damped-6x6": (
+        "is the retired 6+6 Newton budget, which left most trajectories at fitted "
+        "constants unconverged; use backward-euler-damped-20x20 or the default"),
+    **{name: f"was {why}, and is reserved but no longer implemented"
+       for name, why in axial_fit_mod.REMOVED_SOLVERS.items()},
+}
+
+#: `rtol` is read by the error-controlled bed only, and this is its default there.
+RTOL_DEFAULT = 1e-8
+
+
 def _fit_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model", default=MODEL_FAMILY,
-                   help="model FAMILY from the hub's `models` registry. Which "
-                        "mechanism is fitted comes from input 0, not from here")
+                   help="model FAMILY from the hub's `models` registry (only "
+                        f"{MODEL_FAMILY!r} is implemented). Which mechanism is fitted "
+                        "comes from input 0, not from here")
     p.add_argument("--method", default="laplace",
-                   help="uncertainty method from the hub's registry")
-    # backward-euler-damped: same primal (fixed-iteration Newton, bit-identical
-    # trajectories); derivatives by the implicit function theorem at the solved
-    # step rather than through the unrolled iterations. Renamed BECAUSE it is
-    # hashed: the unrolled tangent recursion has its own stability boundary,
-    # and past it (a constant on its 1e9 bound) the AD Jacobian reached 1e150
-    # where finite differences of the same prediction give 1e-2 -- so fits made
-    # under the two derivative rules are different computations and must not
-    # share an id. Artifacts minted as "backward-euler" carry the old rule in
-    # their parameters, truthfully.
+                   help="uncertainty method (only 'laplace' is implemented: a draw from "
+                        "the Laplace covariance at the optimum)")
     p.add_argument("--solver", default=None,
-                   help="transient integrator (identity includes the derivative "
-                        "rule). Gradientless specs: sdirk2-damped-20x40 (default), "
-                        "sdirk2-gated-20x40 (the same with each Newton phase stopped "
-                        "at convergence; ~5x cheaper per iteration), "
-                        "backward-euler-damped-20x20, backward-euler-damped-6x6, "
-                        "kvaerno3-diffrax-rtol1e-3, or collocation-simultaneous (the "
-                        "coverage ODEs transcribed whole). Axial specs: "
-                        "backward-euler-damped (default), kvaerno5-diffrax (an "
-                        "error-controlled ESDIRK whose tolerance is --rtol), and "
+                   help="the integrator; its name is part of the artifact id. "
+                        "Gradientless specifications (no reactor block): "
+                        "sdirk2-damped-20x40 (default), sdirk2-gated-20x40 (the same "
+                        "scheme with each Newton phase stopped at convergence), "
+                        "backward-euler-damped-20x20; EXPERIMENTAL: "
+                        "kvaerno3-diffrax-rtol1e-3 and collocation-simultaneous. "
+                        "Bed specifications: backward-euler-damped (default, first order, "
+                        "every start gated on its certificate), kvaerno5-diffrax "
+                        "(error-controlled, tolerance --rtol; the choice for numbers to "
+                        "quote; needs the adaptive extra), EXPERIMENTAL: "
                         "collocation-simultaneous (conservative bed only)")
-    p.add_argument("--rtol", type=float, default=1e-8,
-                   help="relative tolerance of an error-controlled solver "
-                        "(kvaerno5-diffrax); otherwise used only when "
-                        "cross-checking the integrator")
+    p.add_argument("--rtol", type=float, default=None,
+                   help="relative tolerance of the error-controlled bed solver "
+                        f"(kvaerno5-diffrax only; default {RTOL_DEFAULT:g}); refused "
+                        "elsewhere")
     p.add_argument("--dt", type=float, default=0.05,
                    help="integration timestep in seconds")
     p.add_argument("--multistart", type=int, default=8,
-                   help="number of optimiser starts for the anchor run")
+                   help="number of optimiser starts for the anchor run (other runs "
+                        "get half, at least two)")
     p.add_argument("--max-nfev", type=int, default=600,
                    help="maximum residual evaluations per start")
-    p.add_argument("--seed", type=int, default=None,
-                   help="unused; multistart seeds derive from the run label so a "
-                        "fit is reproducible without one")
     p.add_argument("--censoring", default="ignore",
-                   choices=fitting.CENSORING_TREATMENTS,
+                   choices=CENSORING_TREATMENTS,
                    help="how to score a point whose observation is a bound. "
                         "ignore treats the bound as an exact measurement, which "
                         "is what least squares does and what biases the fit "
                         "toward it. one_sided penalises only predictions ABOVE "
                         "the bound, which is what the datum actually asserts")
-    p.add_argument("--resume-from", default=None, metavar="ARTIFACT_ID",
-                   help="resume from an ephemeral checkpoint")
 
 
 def _fit_name(_args, inputs) -> str:
@@ -110,10 +121,6 @@ def _fit_name(_args, inputs) -> str:
 def _fit_hashed(args, params: dict) -> dict:
     """Every flag that changes the numbers, and nothing that does not.
 
-    `--resume-from` is excluded on purpose, and the hub's declaration records
-    why: a fit resumed from a checkpoint and one run straight through are the
-    same computation and must land on the same id.
-
     `--dt`, `--multistart` and `--max-nfev` ARE hashed even though they look
     like effort knobs. They are not: the timestep sets the discretisation error,
     and the start count and evaluation budget decide which local optimum is
@@ -133,15 +140,28 @@ def _fit_hashed(args, params: dict) -> dict:
     # computation under one id, per path.
     if args.solver is not None:
         out.setdefault("solver", args.solver)
-    out.setdefault("rtol", args.rtol)
+    # `rtol` is read by one solver only (kvaerno5-diffrax on the bed), so it is
+    # hashed only when passed, its default spelling canonicalised away, and refused
+    # on every path that does not read it (`_check_reads`).
+    if args.rtol is not None:
+        out.setdefault("rtol", args.rtol)
+    if "rtol" in out and float(out["rtol"]) == RTOL_DEFAULT:
+        del out["rtol"]
     out.setdefault("dt", args.dt)
     out.setdefault("multistart", args.multistart)
     out.setdefault("max_nfev", args.max_nfev)
-    # Hashed: on this corpus the two treatments differ on 18.4% of the fitted
-    # channel's points, so they are different computations and must not collide.
+    # Hashed: the two treatments differ wherever a prediction can fall below the
+    # bound, so they are different computations and must not collide.
     out.setdefault("censoring", args.censoring)
-    if args.seed is not None:
-        out.setdefault("seed", args.seed)
+    # `scale` (contract 0.10.0): hashed when passed, `fitted` canonicalised away; a
+    # number is hashed in one spelling so `-3.5` and `-3.50` are one computation.
+    if out.get("scale") == "fitted":
+        del out["scale"]
+    elif "scale" in out and out["scale"] != "physical":
+        try:
+            out["scale"] = repr(float(out["scale"]))
+        except (TypeError, ValueError):
+            pass                                   # refused, naming the field, in _fit
     # `start` arrives only when named (there is no argparse flag for it), so
     # unlike every parameter above it is absent by default. Canonicalise the
     # default AWAY rather than in, so `--param start=best` and omitting it are
@@ -219,6 +239,47 @@ def _check_weighting(ctx: RunContext, path: str) -> None:
             "layer fitted with the calibration inside the forward model; "
             "rewiring the objective is task B0, not a flag."
         )
+
+
+#: Every parameter each fit path READS. A hashed parameter that the dispatched path
+#: does not read is one computation under several ids (and the wrong one when a
+#: user meant it to change something), so anything outside the path's set is
+#: REFUSED by name (`_check_reads`). `model`, `method`, `dt`, `multistart`,
+#: `max_nfev` and `censoring` are always in the parameters, and every path reads
+#: them (the joint paths refuse a censoring treatment other than `ignore`).
+_ALWAYS_READ = frozenset({"model", "method", "dt", "multistart", "max_nfev", "censoring",
+                          "weighting"})
+_PATH_READS = {
+    "differential": {"solver", "start_time", "end_time", "jitter_probe", "scale"},
+    "differential-simultaneous": {"solver", "element_s", "ncp", "window_s", "nlp_backend",
+                                  "jitter_probe", "scale"},
+    "joint": {"solver", "start", "start_time", "end_time", "jitter_probe", "scale"},
+    "axial": {"solver", "channels", "start_time", "end_time"},
+    "axial-simultaneous": {"solver", "channels", "element_s", "ncp", "window_s"},
+    "joint-axial": {"solver", "channels", "start", "start_time", "end_time"},
+}
+
+
+def _check_reads(ctx: RunContext, path: str, solver: str | None) -> None:
+    """Refuse every parameter the dispatched path would not read, naming each."""
+    allowed = _ALWAYS_READ | _PATH_READS[path]
+    if path in ("axial", "joint-axial") and solver == axial_fit_mod.ADAPTIVE_SOLVER:
+        allowed = allowed | {"rtol"}
+    unread = sorted(set(ctx.parameters) - allowed)
+    if unread:
+        raise ToolError(
+            f"{', '.join(unread)} {'is' if len(unread) == 1 else 'are'} not read on the "
+            f"{path} path (solver {solver or 'default'}): refused, because a hashed "
+            "parameter nothing reads mints a new id for an unchanged computation. This "
+            f"path reads {', '.join(sorted(allowed))}.")
+
+
+def _scale(ctx):
+    """The `scale` policy as `fit.resolve_scale` reads it, refused by name when bad."""
+    try:
+        return fitting.resolve_scale(ctx.parameters.get("scale", "fitted"))
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 #: Which channel the objective is computed against. Censoring on this one
@@ -355,6 +416,42 @@ def _fit(ctx: RunContext) -> None:
                "parameters, joint across temperature"
                if thermo_block else f"{mech.n_constants} free constants"))
 
+    method = str(ctx.parameters.get("method", "laplace"))
+    if method not in METHODS:
+        raise ToolError(
+            f"method={method!r} is not implemented: this tool draws its ensemble from the "
+            f"Laplace covariance ({list(METHODS)}), and labelling that draw {method!r} would "
+            "claim a different kind of uncertainty")
+    if ctx.parameters.get("marginalize"):
+        raise ToolError(
+            "marginalize is declared and hashed but not implemented in this "
+            "tool: no public module propagates upstream uncertainty into a fit yet. "
+            "Refusing rather than minting a conditional interval under a "
+            "marginalized id."
+        )
+    solver_param = ctx.parameters.get("solver")
+    if reactor_block and thermo_block:
+        if solver_param == simultaneous_mod.SOLVER_NAME:
+            raise ToolError(
+                f"solver={solver_param!r} is not implemented on the joint bed fit, which "
+                f"marches with {axial_fit_mod.DEFAULT_SOLVER!r} or "
+                f"{axial_fit_mod.ADAPTIVE_SOLVER!r}; refused rather than marched under a "
+                "simultaneous id")
+        path = "joint-axial"
+    elif reactor_block:
+        path = ("axial-simultaneous" if solver_param == simultaneous_mod.SOLVER_NAME
+                else "axial")
+    elif thermo_block:
+        path = "joint"
+    else:
+        path = ("differential-simultaneous" if solver_param == simultaneous_mod.SOLVER_NAME
+                else "differential")
+    _check_reads(ctx, path, solver_param)
+    if solver_param in RETIRED_SOLVERS:
+        raise ToolError(
+            f"solver={solver_param!r} {RETIRED_SOLVERS[solver_param]}; it stays in the "
+            "library so artifacts minted under it remain reproducible, and is refused here")
+
     dt = float(ctx.parameters.get("dt", 0.05))
     censoring = ctx.parameters.get("censoring", "ignore")
     _check_censoring(censoring, thermo_block)
@@ -418,14 +515,6 @@ def _fit(ctx: RunContext) -> None:
             "no concentration traces given. Input 0 is the model specification; "
             "pass at least one --in after it."
         )
-    if ctx.parameters.get("marginalize"):
-        raise ToolError(
-            "marginalize is declared and hashed but not implemented in this "
-            "tool: no public module propagates upstream uncertainty into a fit yet. "
-            "Refusing rather than minting a conditional interval under a "
-            "marginalized id."
-        )
-
     if reactor_block and thermo_block:
         _check_weighting(ctx, path="axial")
         _fit_joint_axial(ctx, mech, reactor_block, runs, dataset_documents,
@@ -494,15 +583,27 @@ def _fit(ctx: RunContext) -> None:
         seeds = _embedded_seeds(ctx, mech, runs, anchor_report)
         ctx.log("seeding every run from the anchor's optimum by constant name; "
                 "constants the anchor lacks start at their lower bound")
-    results, log10_scale = fitting.fit_campaign(
-        mech, runs,
-        n_multistart=int(ctx.parameters.get("multistart", 8)),
-        max_nfev=int(ctx.parameters.get("max_nfev", 600)),
-        censoring=censoring,
-        seeds=seeds,
-        solver=solver,
-        simultaneous_options=simultaneous_options or None,
-    )
+    policy, value = _scale(ctx)
+    ctx.log(f"scale: {policy}" + (f" at {value:g}" if value is not None else "")
+            + "; physical log10 scale per run: "
+            + ", ".join(f"{r.label} {r.physical_log10_scale:.3f}" if r.physical_log10_scale
+                        is not None else f"{r.label} not stated ({', '.join(r.scale_missing)})"
+                        for r in runs))
+    try:
+        results, log10_scale = fitting.fit_campaign(
+            mech, runs,
+            n_multistart=int(ctx.parameters["multistart"]),
+            max_nfev=int(ctx.parameters["max_nfev"]),
+            censoring=censoring,
+            seeds=seeds,
+            solver=solver,
+            simultaneous_options=simultaneous_options or None,
+            scale=ctx.parameters.get("scale", "fitted"),
+        )
+    except (_starts.NoAdmissibleStart, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
+    except RuntimeError as exc:                   # an anchor refused as unusable
+        raise ToolError(str(exc)) from exc
     for r in results:
         ctx.log(f"{r.label}: R2={r.r_squared:.4f}, "
                 f"{sum(r.identifiable)}/{mech.n_constants} identifiable")
@@ -527,7 +628,7 @@ def _probe_per_run(ctx, mech, runs, results, log10_scale, censoring, solver, sim
     kb = fitting.constant_bounds(mech)
     lower = np.concatenate([kb[:, 0], [-np.inf]])
     upper = np.concatenate([kb[:, 1], [np.inf]])
-    max_nfev = int(ctx.parameters.get("max_nfev", 600))
+    max_nfev = int(ctx.parameters["max_nfev"])
     per_run = {}
     for run, r in zip(runs, results):
         x = np.concatenate([np.asarray(r.log10_k, dtype=float), [float(r.log10_scale)]])
@@ -538,7 +639,7 @@ def _probe_per_run(ctx, mech, runs, results, log10_scale, censoring, solver, sim
             _probe_descend_run, mech=mech, run=run, fit_kwargs=dict(
                 max_nfev=max_nfev,
                 # the anchor run fitted its scale; the others held the anchor's
-                fix_log10_scale=None if r.scale_was_free else log10_scale,
+                fix_log10_scale=None if r.scale_was_free else float(r.log10_scale),
                 censoring=censoring, solver=solver,
                 simultaneous_options=simultaneous_options,
                 seed_label=f"{mech.spec_id}:{run.label}:jitter-probe"))
@@ -561,13 +662,13 @@ def _summarize_joint(res):
     return _probe.summary(res.geometry, dict(zip(res.names, res.beyond_linearization)))
 
 
-def _probe_descend_joint(x0, *, model, max_nfev, seed_label):
+def _probe_descend_joint(x0, *, model, max_nfev, seed_label, pins=None):
     """One joint probe descent (picklable: `probe.run` may run it in a worker)."""
     return _summarize_joint(fit_joint(model, x0, n_multistart=1, max_nfev=max_nfev,
-                                      seed_label=seed_label))
+                                      seed_label=seed_label, pins=pins))
 
 
-def _probe_joint(ctx, mech, model, result, max_nfev):
+def _probe_joint(ctx, mech, model, result, max_nfev, pins=None):
     """The joint path's probe: k guarded `fit_joint` descents from the optimum,
     compared on rank, held bounds and the linearisation flags."""
     k = _jitter_k(ctx)
@@ -575,7 +676,7 @@ def _probe_joint(ctx, mech, model, result, max_nfev):
         return None
 
     descend = functools.partial(_probe_descend_joint, model=model, max_nfev=max_nfev,
-                                seed_label=f"{mech.spec_id}:jitter-probe")
+                                seed_label=f"{mech.spec_id}:jitter-probe", pins=pins)
 
     one = _probe.run(k, np.asarray(result.theta, dtype=float), _summarize_joint(result), descend,
                      mech.spec_id, model.lower, model.upper, log=ctx.log)
@@ -726,9 +827,9 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
     began = time.perf_counter()
     dt = float(ctx.parameters.get("dt", 0.05))
     mode = str(ctx.parameters.get("channels", "co2"))
-    if mode not in axial_fit_mod.FIT_CHANNELS:
+    if mode not in FIT_CHANNELS:
         raise ToolError(
-            f"channels must be one of {sorted(axial_fit_mod.FIT_CHANNELS)}, "
+            f"channels must be one of {sorted(FIT_CHANNELS)}, "
             f"got {mode!r}")
     censoring = ctx.parameters.get("censoring", "ignore")
     _check_weighting(ctx, path="axial")
@@ -750,7 +851,7 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
             prepared.append(axial_fit_mod.prepare(
                 mech, reactor, run, dt, solver=solver,
                 simultaneous_options=simultaneous_options,
-                rtol=float(ctx.parameters.get("rtol", 1e-8)),
+                rtol=float(ctx.parameters.get("rtol", RTOL_DEFAULT)),
                 **_axial_window(ctx)))
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
@@ -769,11 +870,14 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
             ctx, mech, [p.run for p in prepared], anchor_report)]
         ctx.log("seeding every run from the anchor's optimum by constant name")
 
-    results = axial_fit_mod.fit_campaign_axial(
-        mech, reactor, prepared, mode=mode, censoring=censoring,
-        n_multistart=int(ctx.parameters.get("multistart", 3)),
-        max_nfev=int(ctx.parameters.get("max_nfev", 150)),
-        seeds=seeds, log=ctx.log)
+    try:
+        results = axial_fit_mod.fit_campaign_axial(
+            mech, reactor, prepared, mode=mode, censoring=censoring,
+            n_multistart=int(ctx.parameters["multistart"]),
+            max_nfev=int(ctx.parameters["max_nfev"]),
+            seeds=seeds, log=ctx.log)
+    except RuntimeError as exc:          # no admissible start, or an unusable anchor
+        raise ToolError(str(exc)) from exc
     elapsed = time.perf_counter() - began
     for r in results:
         ctx.log(f"{r.label}: R2={r.r_squared:.4f}, "
@@ -787,7 +891,7 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
     report_path = ctx.workdir / "report.json"
     report = json.loads(report_path.read_text(encoding="utf-8"))
     report["reactor"] = dict(reactor)
-    report["channels_fitted"] = list(axial_fit_mod.FIT_CHANNELS[mode])
+    report["channels_fitted"] = list(FIT_CHANNELS[mode])
     report["elapsed_s"] = round(elapsed, 1)
     report["derivative_audit_verdicts"] = {
         run_entry.get("label", str(i)): run_entry.get("jacobian_source")
@@ -795,14 +899,14 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
     report["scoring"] = [
         axial_fit_mod.scoring_summary(
             p, axial_fit_mod.per_run_constants(mech, p.run, r.log10_k),
-            axial_fit_mod.FIT_CHANNELS[mode])
+            FIT_CHANNELS[mode])
         for p, r in zip(prepared, results)]
     report["scale_note"] = (
         "shared_log10_scale is the BED-COMPUTED physical coupling "
         "log10(N_sites / n_dot_total), reported in the slot the differential "
         "result shape reserves. It was not fitted: under the axial reactor the "
-        "measured site density supplies it, which is what removes the "
-        "differential treatment's scale/k5 degeneracy.")
+        "measured site density supplies it, which removes the differential "
+        "treatment's degeneracy between the scale and the product-forming constant.")
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
@@ -823,12 +927,12 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
     began = time.perf_counter()
     dt = float(ctx.parameters.get("dt", 0.05))
     mode = str(ctx.parameters.get("channels", "co2"))
-    if mode not in axial_fit_mod.FIT_CHANNELS:
+    if mode not in FIT_CHANNELS:
         raise ToolError(
-            f"channels must be one of {sorted(axial_fit_mod.FIT_CHANNELS)}, "
+            f"channels must be one of {sorted(FIT_CHANNELS)}, "
             f"got {mode!r}")
-    multistart = int(ctx.parameters.get("multistart", 4))
-    max_nfev = int(ctx.parameters.get("max_nfev", 300))
+    multistart = int(ctx.parameters["multistart"])
+    max_nfev = int(ctx.parameters["max_nfev"])
 
     solver = str(ctx.parameters.get("solver") or "backward-euler-damped")
     model = build_from_spec(mech, axial_runs)
@@ -837,7 +941,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         try:
             prepared.append(axial_fit_mod.prepare(
                 mech, reactor, run, dt, solver=solver,
-                rtol=float(ctx.parameters.get("rtol", 1e-8)),
+                rtol=float(ctx.parameters.get("rtol", RTOL_DEFAULT)),
                 **_axial_window(ctx)))
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
@@ -845,7 +949,15 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         if note:
             ctx.log(f"{run.label}:{note}")
 
-    if anchor_report is not None and "runs" in anchor_report:
+    if anchor_report is not None and "runs" not in anchor_report:
+        # A joint anchor or a parent seed: the joint bed fit has no embedding rule
+        # for either (the differential joint path does), so it is refused by name
+        # rather than silently ignored in favour of the default start.
+        raise ToolError(
+            "the joint bed fit takes a PER-TEMPERATURE fit artifact as its anchor; it was "
+            "given a joint fit report or a parent seed, which it cannot embed. Pass a "
+            "per-temperature fit, or no anchor.")
+    if anchor_report is not None:
         anchor_runs = sorted(anchor_report["runs"],
                              key=lambda r: r["temperature_K"])
         mid = anchor_runs[len(anchor_runs) // 2]
@@ -871,13 +983,21 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
             raise ToolError("start must be 'best', 'anchored' or 'default', "
                             f"got {start_choice!r}")
 
-    attempts = []
+    attempts, kept = [], []
     for label, start in families:
         ctx.log(f"start family {label}...")
-        attempts.append(axial_fit_mod.fit_joint_axial(
-            model, prepared, start, mode=mode,
-            n_multistart=max(1, multistart // 2), max_nfev=max_nfev,
-            seed_label=f"{mech.spec_id}:{label}", log=ctx.log))
+        try:
+            attempts.append(axial_fit_mod.fit_joint_axial(
+                model, prepared, start, mode=mode,
+                n_multistart=max(1, multistart // 2), max_nfev=max_nfev,
+                seed_label=f"{mech.spec_id}:{label}", log=ctx.log))
+            kept.append((label, start))
+        except _starts.NoAdmissibleStart as exc:
+            ctx.log(f"start {label}: refused -- {exc}")
+    if not attempts:
+        raise ToolError("every start family of the joint bed fit was refused (no admissible "
+                        "start); see the log for each family's reasons")
+    families = tuple(kept)
     best_index = min(range(len(attempts)),
                      key=lambda i: (not attempts[i].jacobian_was_finite,
                                     attempts[i].rss))
@@ -897,7 +1017,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         "spec_id": mech.spec_id,
         "parameterisation": model.parameterisation,
         "reactor": dict(reactor),
-        "channels_fitted": list(axial_fit_mod.FIT_CHANNELS[mode]),
+        "channels_fitted": list(FIT_CHANNELS[mode]),
         "gas_parents": model.gas_parents,
         "gas_data_source": mech.document["thermodynamics"]["gas_data_source"],
         "parameters": list(result.names),
@@ -916,7 +1036,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
             axial_fit_mod.scoring_summary(
                 p, 10.0 ** np.asarray(model.log10_constants(
                     result.theta, p.run.temperature_K, model.gas_terms[i])),
-                axial_fit_mod.FIT_CHANNELS[mode])
+                FIT_CHANNELS[mode])
             for i, p in enumerate(prepared)],
         "run_temperatures_K": [float(r.temperature_K) for r in axial_runs],
         "start": start_choice,
@@ -929,6 +1049,8 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         "optimality": result.optimality,
         "n_restarts": int(result.n_restarts),
         "descent": dict(getattr(result, "descent", {}) or {}),
+        "starts": dict(result.starts),
+        "solver": solver,
         # Whether each variance may be quoted as an interval -- a separate claim
         # from the variance itself, carried so no reader has to infer it from
         # the magnitude. See derivcheck.beyond_linearization.
@@ -937,12 +1059,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         # instead of forming a second opinion about which directions are flat.
         "geometry": dict(getattr(result, "geometry", {}) or {}),
         "direction_half_widths": [float(v) for v in result.direction_half_widths],
-        # No `direction_rises` here, deliberately: `fit_joint_axial` does not
-        # call `derivcheck.quadratic_validity`, so there is nothing to report
-        # and an empty list would read as "no direction failed" rather than
-        # "nobody asked". The gradientless joint path DOES compute it, which
-        # means the axial joint's intervals are missing a guard the others
-        # have -- recorded as a gap, not papered over with a default.
+        "direction_rises": [float(v) for v in result.direction_rises],
         "derivative_audit": result.derivative_audit,
         "converged": bool(result.converged),
         "message": result.message,
@@ -962,7 +1079,9 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
     }, indent=2) + "\n", encoding="utf-8")
 
     _write_joint_ensemble(ctx, mech, model, result)
-    _write_joint_model(ctx, mech, model, result, tau, dataset_documents)
+    _write_joint_model(ctx, mech, model, result, tau, dataset_documents, solver=solver,
+                       channels=FIT_CHANNELS[mode],
+                       scale_policy={"policy": "bed", "note": "pinned; the bed supplies the coupling"})
 
 
 def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
@@ -991,8 +1110,30 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         raise ToolError("element_s / ncp / window_s / nlp_backend are parameters of the "
                         "collocation-simultaneous solver, which the joint path does not run")
     model = build_from_spec(mech, runs, solver=joint_solver)
-    multistart = int(ctx.parameters.get("multistart", 8))
-    max_nfev = int(ctx.parameters.get("max_nfev", 600))
+    multistart = int(ctx.parameters["multistart"])
+    max_nfev = int(ctx.parameters["max_nfev"])
+    # THE SCALE POLICY. `fitted`: the model's scale box is centred on the records'
+    # physical value where every record states one (`thermo_model.build_from_spec`).
+    # `physical` or a number: the scale is HELD, by removal from the optimisation
+    # vector, at that value.
+    policy, value = _scale(ctx)
+    *_, iscale = model.slices()
+    physical = data.campaign_physical_scale(runs)
+    scale_pins = {}
+    if policy == "physical":
+        if physical is None:
+            missing = sorted({m for r in runs for m in getattr(r, "scale_missing", ())})
+            raise ToolError(
+                "scale=physical needs every record's physical site-count scale, and "
+                f"{[r.label for r in runs if r.physical_log10_scale is None]} do not state "
+                f"{missing or 'it'}")
+        scale_pins = {"log10_scale": physical}
+    elif policy == "value":
+        scale_pins = {"log10_scale": value}
+    scale_record = {"policy": policy, "physical_log10_scale": physical,
+                    **({"held_at": scale_pins["log10_scale"]} if scale_pins else
+                       {"bounds": [float(model.lower[iscale]), float(model.upper[iscale])]})}
+    ctx.log(f"scale: {scale_record}")
 
     if anchor_report is not None and "runs" not in anchor_report:
         # A JOINT anchor: the parent of a reduced mechanism, fitted jointly.
@@ -1033,8 +1174,14 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
                     f"seeded at most {UNSEEN_ANCHOR_MARGIN} decades below a TST anchor: {list(unseen)}")
     else:
         x0 = default_start(model)
+    # The second family brackets the widest degeneracy -- the scale against the
+    # product-forming constant -- by starting the scale at the centre of its box:
+    # the record's physical value where the records state one (`joint.scale_centre`).
     x0_physical = x0.copy()
-    x0_physical[-1] = -3.75          # bracket the widest degeneracy: the scale
+    x0_physical[iscale] = scale_centre(model)
+    for name, held in scale_pins.items():
+        x0[model.names.index(name)] = held
+        x0_physical[model.names.index(name)] = held
 
     # `start` is hashed (when passed) because it selects the BASIN. On this
     # landscape the two deterministic start families converge to different
@@ -1062,7 +1209,8 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     for label, start in families:
         try:
             attempts.append(descend_joint(model, start, n_multistart=max(1, multistart // 2),
-                                          max_nfev=max_nfev, seed_label=f"{mech.spec_id}:{label}"))
+                                          max_nfev=max_nfev, seed_label=f"{mech.spec_id}:{label}",
+                                          pins=scale_pins or None))
             kept_families.append((label, start))
         except RuntimeError as exc:
             ctx.log(f"start {label}: refused -- {exc}")
@@ -1088,9 +1236,12 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
             f"sqrt(tau) wider; per-run R2 "
             + " ".join(f"{v:.3f}" for v in result.per_run_r2))
 
-    feed_o2 = float(np.mean([np.asarray(r.y)[:, list(mech.gas).index("O2")].mean()
-                             for r in runs]))
-    jitter = _probe_joint(ctx, mech, model, result, max_nfev)
+    # The mean driving composition per gas species, read off the mechanism's own
+    # gas list (a fixed species name here used to raise AFTER the fit for a
+    # mechanism without it).
+    feed_mean = {name: float(np.mean([np.asarray(r.y)[:, j].mean() for r in runs]))
+                 for j, name in enumerate(mech.gas)}
+    jitter = _probe_joint(ctx, mech, model, result, max_nfev, pins=scale_pins or None)
 
     (ctx.workdir / "report.json").write_text(json.dumps({
         "spec_id": mech.spec_id,
@@ -1109,7 +1260,11 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         "n_points": int(result.n_points),
         "per_run_r_squared": [float(v) for v in result.per_run_r2],
         "run_temperatures_K": [float(r.temperature_K) for r in runs],
-        "feed_o2_mol_frac": feed_o2,
+        "feed_mean_mol_frac": feed_mean,
+        "observed_species": sorted({r.observed_species for r in runs}),
+        "solver": joint_solver or _int.DEFAULT_SOLVER,
+        "scale_policy": scale_record,
+        "starts": dict(result.starts),
         "start": start_choice,
         "start_label": start_label,
         "start_costs": {label: float(a.rss)
@@ -1157,7 +1312,10 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
     }, indent=2) + "\n", encoding="utf-8")
 
     _write_joint_ensemble(ctx, mech, model, result)
-    _write_joint_model(ctx, mech, model, result, tau, dataset_documents)
+    _write_joint_model(ctx, mech, model, result, tau, dataset_documents,
+                       solver=joint_solver or _int.DEFAULT_SOLVER,
+                       channels=sorted({r.observed_species for r in runs}),
+                       scale_policy=scale_record)
 
 
 #: The document tcat-reduce writes when a rung stops `parent-not-optimal`.
@@ -1239,6 +1397,15 @@ def _at_bounds(result, model, rel_tol: float = 1e-4) -> list:
     return out
 
 
+#: The joint fit's identifiability flag, for coordinates in mixed units: a 95%
+#: half-width below this fraction of the parameter's declared half-range, the
+#: variance inside the quadratic's validity, and the parameter estimated.
+JOINT_IDENTIFIABLE_FRACTION = 0.25
+JOINT_IDENTIFIABILITY_CRITERION = (
+    f"estimated (not held), 1.96*stderr below {JOINT_IDENTIFIABLE_FRACTION} of the declared "
+    "half-range, and not beyond_linearization -- a coarse flag; read the covariance")
+
+
 def _write_joint_ensemble(ctx, mech, model, result):
     import zlib
 
@@ -1265,8 +1432,12 @@ def _write_joint_ensemble(ctx, mech, model, result):
                       for p in mech.document.get("free_parameters", [])}
     units = [declared_units.get(n) or "" for n in result.names]
     stderr = result.stderr(tau=1.0)
-    identifiable = [bool(1.96 * s < 0.25 * (hi - lo) / 2) for s, lo, hi in
-                    zip(stderr, model.lower, model.upper)]
+    held = set(getattr(result, "pinned", {}) or {})
+    identifiable = [bool(1.96 * s < JOINT_IDENTIFIABLE_FRACTION * (hi - lo) / 2)
+                    and not bool(b) and n not in held
+                    for n, s, lo, hi, b in zip(result.names, stderr, model.lower, model.upper,
+                                               result.beyond_linearization)]
+    not_sampled = [n for n, v in zip(result.names, np.diag(cov_psd)) if not v > 0.0]
 
     Ensemble(
         method=ctx.parameters.get("method", "laplace"),
@@ -1276,30 +1447,34 @@ def _write_joint_ensemble(ctx, mech, model, result):
         point_estimate=[float(v) for v in result.theta],
         samples=[[float(v) for v in row] for row in samples],
         identifiability={
-            "criterion": ("1.96*stderr below a quarter of the declared "
-                          "half-range -- a coarse flag; read the covariance"),
+            "criterion": JOINT_IDENTIFIABILITY_CRITERION,
             "identifiable": [n for n, ok in zip(result.names, identifiable) if ok],
-            "not_identifiable": [n for n, ok in zip(result.names, identifiable)
-                                 if not ok],
+            "unidentifiable": [n for n, ok in zip(result.names, identifiable) if not ok],
+            "not_sampled": not_sampled,
             "max_abs_correlation": _max_off_diagonal(result.covariance),
         },
         notes=(
             "JOINT thermodynamically consistent fit: physical parameters, "
             "parameter_transform 'mixed' -- log10 pre-exponentials beside "
             "linear kJ/mol and J/(mol K); read parameter_units. Samples are "
-            "Laplace draws; the honest tau-inflated errors are in report.json."
+            "Laplace draws; the tau-inflated errors are in report.json."
+            + (f" Sampled at ZERO variance (held, or with no usable curvature), so their "
+               f"spread here is not an uncertainty: {', '.join(not_sampled)}."
+               if not_sampled else "")
         ),
     ).write(ctx.workdir)
     ctx.log(f"wrote ensemble: {len(result.names)} physical parameters")
 
 
-def _write_joint_model(ctx, mech, model, result, tau, dataset_documents):
+def _write_joint_model(ctx, mech, model, result, tau, dataset_documents, *, solver,
+                       channels, scale_policy):
     from tcat_data import validate_model
 
     document = product.build_joint_model_document(
         mech=mech, model=model, result=result, tau=tau,
         dataset_documents=dataset_documents,
-        fit_artifact_id=ctx.artifact_id, parameters=ctx.parameters)
+        fit_artifact_id=ctx.artifact_id, parameters=ctx.parameters,
+        solver=solver, channels=channels, scale_policy=scale_policy)
     report = validate_model(document)
     if not report.ok:
         raise ToolError(
@@ -1464,6 +1639,16 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
 
     rng = np.random.default_rng(zlib.crc32(f"{mech.spec_id}:{anchor.label}".encode()))
     samples = _draw_laplace(rng, anchor, n_samples=400)
+    # A parameter whose covariance row is zero -- held, at a bound, or refused by
+    # the guard -- is SAMPLED AT ZERO VARIANCE: its column in the ensemble is a
+    # constant, which is not a statement that it is known.
+    cov = anchor.covariance
+    variances = (np.diag(np.asarray(cov, dtype=float)) if cov is not None
+                 else np.asarray(list(anchor.log10_k_stderr) + [anchor.log10_scale_stderr]) ** 2)
+    not_sampled = [n for n, v in zip(names, variances) if not (np.isfinite(v) and v > 0.0)]
+    flags = product.identifiable_with_scale(anchor)
+    policy = (anchor.scale_policy or {}).get("policy", "fitted")
+    max_corr = _max_off_diagonal(anchor.covariance)
 
     Ensemble(
         method=ctx.parameters.get("method", "laplace"),
@@ -1473,61 +1658,59 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
         point_estimate=[float(v) for v in anchor.free_point_estimate],
         samples=[[float(v) for v in row] for row in samples],
         identifiability={
-            "criterion": (
-                f"95% interval half-width below "
-                f"{fitting.IDENTIFIABLE_HALF_WIDTH_DECADES} decades in log10 space"
-            ),
-            "identifiable": [n for n, ok in zip(names, anchor.identifiable) if ok],
-            "not_identifiable": [n for n, ok in zip(names, anchor.identifiable) if not ok],
+            "criterion": fitting.IDENTIFIABILITY_CRITERION,
+            "identifiable": [n for n, ok in zip(names, flags) if ok],
+            "unidentifiable": [n for n, ok in zip(names, flags) if not ok],
+            "not_sampled": not_sampled,
             "scale_was_fitted": bool(anchor.scale_was_free),
-            "max_abs_correlation": _max_off_diagonal(anchor.covariance),
+            "max_abs_correlation": max_corr,
             "criterion_caveat": (
-                "The identifiable flags above are MARGINAL: each is a 95% interval "
-                "half-width for one constant with the others free. That is not "
-                "sufficient on this fit. The largest off-diagonal correlation is "
-                f"{_max_off_diagonal(anchor.covariance):.3f}, meaning at least two "
-                "constants are determined essentially only as a product -- each has "
-                "a tight marginal interval while the pair is undetermined along the "
-                "ridge between them. A constant can therefore be flagged "
-                "identifiable here and still not be separately measurable. Counting "
-                "identifiable constants honestly needs "
-                "a criterion that looks at the covariance rather than its diagonal: "
-                "profile likelihood is the usual one."
-            ),
+                "The identifiable flags are MARGINAL: each is a 95% interval half-width "
+                "for one constant with the others free. A large off-diagonal correlation "
+                f"({max_corr:.3f} here) means constants can be determined essentially only "
+                "in combination -- each with a tight marginal interval while the pair is "
+                "undetermined along the ridge between them. Profile likelihood "
+                "(tcat-profile) is the criterion that looks at the covariance rather than "
+                "its diagonal." if max_corr is not None else
+                "The identifiable flags are MARGINAL; no covariance was recorded."),
         },
         convergence={
             "converged": all(r.converged for r in results),
             "r_squared": {r.label: float(r.r_squared) for r in results},
             # Derivative provenance: which Jacobian each run's covariance was
             # built on, per the mint-time audit (derivcheck.audit_jacobian).
-            # "ad-verified" or "fd" are usable; "none" means every stderr in
-            # that run is infinite because nothing could be certified.
             "jacobian_source": {r.label: r.jacobian_source for r in results},
             "newton_residual_max": {
                 r.label: (float(r.newton_residual_max)
                           if r.newton_residual_max is not None else None)
                 for r in results},
+            "solver": anchor.solver,
+            "starts": {r.label: dict(r.starts) for r in results},
         },
         notes=(
             "Samples are drawn from the FULL Laplace covariance, not from its "
             "diagonal: the correlation structure is the part an experiment-design "
-            "criterion actually uses, and several of these constants are only "
-            "determined as products.\n\n"
+            "criterion actually uses.\n\n"
             f"Fitted by tcat-fit against mechanism {mech.spec_id!r} "
             f"({mech.name}): {len(mech.steps)} steps, {mech.n_constants} free "
-            "constants. The mechanism is input 0 of this artifact, so the "
+            "constants, solver "
+            f"{anchor.solver}. The mechanism is input 0 of this artifact, so the "
             "provenance chain records exactly which one produced these numbers and "
             "a different mechanism is a different artifact rather than an edit. "
             f"The point estimate is the {anchor.temperature_K - 273.15:.0f} C anchor "
-            "run, whose site-count scale factor was fitted and then held for the "
-            "other temperatures.\n\n"
-            "Two honest caveats. The samples are a Laplace (delta-method) draw about "
-            "the optimum in log10 space, so they describe local curvature and not the "
-            "full posterior. And the non-anchor runs were fitted with the scale factor "
-            "HELD at the anchor's estimate, which makes their intervals narrower than "
-            "they should be, because the uncertainty in that held value is not "
-            "propagated. The identifiability flags reported here are the anchor's, "
-            "which does not have that problem."
+            f"run; site-count scale policy {policy!r} "
+            + ("(fitted at the anchor and held at that value for the other runs)."
+               if policy == "fitted" and not (anchor.scale_policy or {}).get("policy") == "bed"
+               else "(held, not fitted)." if policy in ("physical", "value")
+               else "(supplied by the bed).")
+            + "\n\nThe samples are a Laplace (delta-method) draw about the optimum in "
+            "log10 space: they describe local curvature, not the full posterior."
+            + (" The non-anchor runs held the anchor's fitted scale, so their intervals "
+               "omit that value's uncertainty; the flags here are the anchor's."
+               if policy == "fitted" and len(results) > 1 else "")
+            + (f" Sampled at ZERO variance (held, at a bound, or refused by the guard), so "
+               f"their spread here is not an uncertainty: {', '.join(not_sampled)}."
+               if not_sampled else "")
         ),
     ).write(ctx.workdir)
 
@@ -1546,15 +1729,14 @@ def _write_ensemble(ctx, mech, results, log10_scale, jitter_probe=None):
                         for i in range(mech.n_constants)) if a
         ],
         "arrhenius_caveat": (
-            "NOT PHYSICALLY RECONCILED. These are regressions of the fitted "
-            "constants against 1/T, and they are reported because the regression is "
-            "what the data supports -- not because the activation energies are "
-            "believable. Several come out negative for steps where that is hard to "
-            "justify, and the intervals on the non-anchor runs are too narrow "
-            "because the site-count scale factor was held rather than propagated. "
-            "Treat this block as a diagnostic of how well the temperatures agree "
-            "with each other, not as a kinetic result."
+            "NOT PHYSICALLY RECONCILED. These are weighted regressions of the fitted "
+            "per-temperature constants against 1/T, a diagnostic of how well the "
+            "temperatures agree with each other, not a kinetic result: nothing "
+            "constrains an activation energy's sign, and a held scale's uncertainty is "
+            "not propagated into the per-run intervals. A thermodynamically consistent "
+            "fit across temperature is a specification with a thermodynamics block."
         ),
+        "identifiability_criterion": fitting.IDENTIFIABILITY_CRITERION,
     }
     (ctx.workdir / "report.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
@@ -1571,7 +1753,9 @@ FIT = Tool(
     prefix="fit",
     help="Fit the microkinetic mechanism of the model specification (input 0) to "
          "measured concentration transients.",
-    epilog="Backed by discopt-mkm for the mechanism; see integrate.py for the solver.",
+    epilog="Input 0 is the model specification; inputs 1.. are concentration datasets, "
+           "plus at most one seed (a fit artifact or a tcat-reduce parent seed), routed by "
+           "document kind. See the README for which parameters each path reads.",
     run=_fit,
     min_inputs=1,
     add_arguments=_fit_arguments,
@@ -1582,6 +1766,10 @@ FIT = Tool(
     # machine-sensitive, in which case THAT run is minted stochastic
     # (`probe.apply`; tcat-tool-standard#22, stage 2).
     determinism="deterministic",
+    # A --param key the hub declaration does not list is refused before the id is
+    # computed; a key the declaration lists but the dispatched path does not read
+    # is refused in `_check_reads`.
+    known_parameters="declaration",
     notes="The mechanism is input 0, a model-spec artifact; see tcat_kinetics.mechanism.",
 )
 

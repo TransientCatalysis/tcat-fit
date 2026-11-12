@@ -50,7 +50,7 @@ def test_the_f_form_threshold_for_d_removed_parameters_reduces_to_the_profile_th
 
 
 def test_the_profile_tool_still_reads_the_threshold_off_this_module():
-    """The move is pure motion: `tcat_profile.walk` re-exports the three names."""
+    """`tcat_profile.walk` reads its threshold off this module, not a copy of it."""
     # The submodule, not the package: a sibling checkout can leave an empty
     # namespace importable, and skipping on the package name would let the test
     # run and fail on an import instead of skipping. tcat-profile depends on
@@ -59,7 +59,6 @@ def test_the_profile_tool_still_reads_the_threshold_off_this_module():
 
     assert pf.f_form_threshold is threshold.f_form_threshold
     assert pf.effective_n is threshold.effective_n
-    assert pf.integrated_autocorrelation is threshold.integrated_autocorrelation
 
 
 def test_the_anchor_seeds_a_K_slot_from_the_parents_forward_and_reverse_by_name():

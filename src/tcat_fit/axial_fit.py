@@ -1,53 +1,72 @@
-"""Fitting the axially-dispersed bed: per-temperature campaigns and the joint fit.
+"""Fitting the axially dispersed bed: per-temperature campaigns and the joint fit.
 
-This module is to `axial.py` what `fit.py` + `campaign.py` are to `integrate.py`,
-and it deliberately reuses their machinery wherever the machinery is about the
-PARAMETERISATION rather than the reactor:
+This module is to `tcat_kinetics.axial` what `fit.py` and `joint.py` are to the
+gradientless integrator, and it reuses their machinery wherever the machinery is
+about the PARAMETERISATION or the guards rather than the reactor:
 
-- `fit.FitResult` is the per-run result container, so `_write_ensemble`,
-  `_write_model`, `product` and `fit.arrhenius` work unchanged. The scale slot --
-  which the axial model does not fit, because the bed's measured site density
-  supplies the coupling -- is pinned at its bed-computed physical value with
-  `scale_was_free=False`, which is a true statement rather than a placeholder.
-- `campaign.JointThermoModel`, `build_from_spec`, `warm_start`, `default_start`
-  and `JointFitResult` carry over verbatim for the joint fit: they map physical
-  (log10A, Ea, dH, dS) parameters to rate-constant vectors and know nothing about
-  any integrator. Only the residual and the autocorrelation measurement are
-  axial-specific. The joint model's scale parameter is pinned here too.
+- `fit.FitResult` is the per-run result container, so the report and model writers
+  work unchanged. The scale slot -- which the bed does not fit, because the record's
+  measured site density supplies the coupling -- carries the bed-computed physical
+  value with `scale_was_free=False`.
+- `thermo_model.JointThermoModel` and `joint.JointFitResult` carry over for the
+  joint fit: they map physical (log10A, Ea, dH, dS) parameters to rate-constant
+  vectors and know nothing about any integrator. The joint model's scale is pinned.
+- The guards are the gradientless path's: the integrator's certificate gates every
+  start and the winner is the minimum over ADMISSIBLE starts; the audited Jacobian,
+  the guarded covariance, the width refusal, the rise test and the solution geometry
+  run at the optimum; an anchor run that did not fit is refused before it seeds the
+  others.
 
 What is genuinely different from the differential fitters, and why:
 
 - **Channels are never resampled onto a shared grid.** The quadrupole timestamps
   each mass separately; the model is evaluated at each channel's own stamps
   (model -> data, `jnp.interp`), so no inter-mass alignment is invented.
-- **The residual can carry several channels**, range-weighted as the reference
-  implementation weights them, because under a bed the CO outlet is a prediction
-  rather than the forcing. Which channels are fitted is an argument, not a
-  constant: the irreversible A/B arm fits CO2 only (one variable changed against
-  the differential baseline), the reference-reproduction arm and the joint fit CO and CO2.
+- **The residual can carry several channels**, range-weighted, because under a bed
+  the reactant outlet is a prediction rather than the forcing. Which channels are
+  fitted is the hashed `channels` parameter.
 - **The forward model is expensive** (seconds, not milliseconds), so multistart
-  counts are small and deterministic starts do the work. Every effort knob is
-  hashed by the tool layer exactly as for the differential path.
+  counts are small and deterministic starts do the work.
 """
 
 from __future__ import annotations
 
-import zlib
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from tcat_kinetics import axial as _ax
-from . import joint as _campaign
 from tcat_kinetics import data as _data
+from tcat_kinetics import inlet as _inlet
+from tcat_kinetics import integrate as _int
+from tcat_kinetics.data import FIT_CHANNELS
+from tcat_kinetics.thermo import closure_extend
 from . import derivcheck as _derivcheck
 from . import fit as _fit
-from tcat_kinetics import inlet as _inlet
-from tcat_kinetics import thermo as _thermo
-from tcat_kinetics.data import FIT_CHANNELS  # noqa: F401 -- moved down 2026-09-08; re-exported for callers
-from tcat_kinetics.thermo import (  # noqa: F401 -- the closure algebra is thermo's, not the fitter's;
-    _make_mf_extend, _pp_closure_extend, closure_extend,  # re-exported because callers reached the helpers here
-)
+from . import joint as _joint
+from . import parallel as _parallel
+from . import starts as _starts
+from . import threshold as _threshold
+
+
+def admissible(certificate) -> bool:
+    """The rule every path gates on: a finite certificate at or below the threshold."""
+    return bool(np.isfinite(certificate) and certificate <= _int.NEWTON_ADMISSIBLE)
+
+
+def certificate_at(prepared, k) -> float:
+    """The bed integrator's certificate at a full constant vector: the worst
+    implicit-solve residual (fixed step) or 0/inf (error-controlled), from ONE
+    integration that keeps only the outlet row."""
+    import jax.numpy as jnp
+
+    gated = getattr(prepared.outlet, "with_certificate", None)
+    if gated is not None:
+        _conc, worst = gated(jnp.asarray(k), prepared.inlet, prepared.theta0, prepared.c0)
+    else:                                     # a hand-built Prepared in a test
+        _gas, _theta, worst = prepared.integrate(jnp.asarray(k), prepared.inlet,
+                                                 prepared.theta0, prepared.c0)
+    return float(worst)
 
 
 
@@ -132,91 +151,54 @@ class Prepared:
 
 #: Axial integrator selection, by the tool's hashed `solver` parameter.
 #:
-#: `backward-euler-damped` is the default and the recommendation: Strang split,
-#: CN transport, node-local implicit surface solved by CONVERGED damped Newton
-#: (no in-loop projection; smooth trust limiter; the worst per-step residual is
-#: carried out of the scan as a certificate), IFT derivatives. The `-damped`
-#: suffix replaced `-ift` on 2026-08-29 because the PRIMAL changed: the old
-#: step returned the 4th projected Newton iterate, which is not a root of the
-#: residual the IFT tangent linearises -- the audited consequence was an AD
-#: Jacobian with ~3e-2 absolute error at saturated optima (soft columns
-#: 270-660% wrong) and a micro-discontinuous primal (FD growing like 1/h).
-#: Same rule as ever: fits under different step semantics are different
-#: computations, so the hashed name moved. The other two solvers inherit the
-#: same converged step and were renamed with it; they exist because they were
-#: built and MEASURED, and their envelopes are stated:
+#: `backward-euler-damped` is the default: Strang split, Crank-Nicolson transport,
+#: node-local implicit surface solved by CONVERGED damped Newton (no in-loop
+#: projection; smooth trust limiter; the worst per-step residual is carried out of
+#: the scan as a certificate), derivatives by the implicit function theorem. It is
+#: first order in the step, and its implicit solves have a measured non-solution
+#: region an optimiser can find, which is why the certificate GATES every start.
 #:
-#: `linear-cn-damped` steps gas transport AND reaction together as one linear CN
-#: solve (rates are affine in the gas at fixed coverages), removing the
-#: expansion term's STABILITY bound -- but CN advection is dispersive above
-#: Courant ~2, so its usable step is only ~2x the default's and the dense
-#: per-step solve eats the difference on this problem (within a few percent of
-#: range of the default at small steps; far worse once Courant exceeds ~4). Wins only where
-#: fronts are smoother than the grid resolves.
+#: `kvaerno5-diffrax` integrates the SAME semi-discrete equations with an
+#: error-controlled ESDIRK method (diffrax's Kvaerno5: L-stable, order 5, embedded
+#: error estimate, PID step control), forward-mode derivatives. It is the solver for
+#: numbers to quote: the fixed-step scheme's outlet error is a few percent of range
+#: at millisecond steps and first order (tcat-kinetics tests/test_axial_golden.py),
+#: while two tolerances of this one agree far more closely. Its certificate is 0 or
+#: +inf; rejected steps are reported apart. The tolerance is the hashed `rtol`.
+#: diffrax is optional (the `adaptive` extra of tcat-kinetics) and its absence is a
+#: named refusal.
 #:
-#: `qss-gas-damped` eliminates the gas entirely (the circx reduction with the
-#: roles swapped). MEASURED VERDICT ON PRBS DATA: too crude -- the bed's
-#: holdup reaches the record as a phase shift the reconstruction
-#: itself uses, and deleting it costs tens of percent of range,
-#: dt-independent. Kept as an honest null and for genuinely slowly-forced
-#: regimes; a fit made with it on PRBS data is fitting the wrong reactor.
-#: `collocation-simultaneous` (in `simultaneous.py`, not here -- it is not a
-#: marching scheme) transcribes the same semi-discrete equations into one NLP
-#: over states AND constants: radau collocation in time on graded elements,
-#: `axial.py`'s own spatial operators as constraint coefficients, pounce as
-#: the solver, warm-started from a shooting trajectory. It implements ONLY the
-#: conservative bed (convection='centred', outlet='convective') and refuses
-#: everything else: reproducing the reference model's discretisation is the
-#: marching solvers' job. Envelope: measured in tests/test_simultaneous.py.
-#: `kvaerno5-diffrax` (added 2026-09-03, `adaptive.py`) integrates the SAME
-#: semi-discrete equations with an error-controlled ESDIRK method (diffrax's
-#: Kvaerno5: L-stable, order 5, embedded error estimate, PID step control) and
-#: differentiates through it in forward mode. It exists because the reference
-#: MATLAB model's solver was error-controlled and ours was not: the fixed-step
-#: scheme's outlet error at the reference constants is a few percent of range at
-#: millisecond steps (first order, measured against this solver), while two
-#: tolerances of this one agree far more closely. MEASURED at 21 nodes: the
-#: forward solve and a full jacfwd are both faster than the Strang scheme at a
-#: 1 ms step; the derivative audit verifies the tangent at rtol 1e-6 (the one
-#: column it cannot certify is a null direction at the reference optimum). Its
-#: certificate slot carries the number of REJECTED steps, or +inf if the solve
-#: did not finish. The tolerance is the tool's hashed `rtol`. diffrax is an
-#: optional dependency (the `adaptive` extra of tcat-kinetics): the
-#: solver is registered but refuses with the install instruction when absent.
+#: `collocation-simultaneous` (EXPERIMENTAL; `simultaneous.py`) transcribes the
+#: same equations into one NLP over states and constants, conservative bed only.
+#:
+#: Two names are RESERVED and refused: `linear-cn-damped` and `qss-gas-damped`
+#: were measured envelopes (a linear CN step that disperses above Courant ~2, and a
+#: quasi-steady gas that deletes the bed's holdup) with no use a fit should make of
+#: them; their code is gone and the names stay so an artifact minted under them
+#: is still explained (`solvers.json`).
 ADAPTIVE_SOLVER = "kvaerno5-diffrax"
+DEFAULT_SOLVER = "backward-euler-damped"
+#: Default `rtol` of the error-controlled bed when the tool is given none.
+ADAPTIVE_DEFAULT_RTOL = 1e-8
+REMOVED_SOLVERS = {
+    "linear-cn-damped": "a linear Crank-Nicolson step that disperses above Courant ~2",
+    "qss-gas-damped": "a quasi-steady gas, a measured null on transient data",
+}
 
 
-# `inlet_knots` is accepted and deliberately NOT supplied. Declaring the inlet
-# table's breakpoints as diffrax `jump_ts` was the standing proposal for closing
-# the gap between this solver and the marching one inside a fitter; it does not
-# work, and the measurement is kept here so it is not retried. On a one-pulse
-# window at 21 nodes (jacfwd of the fit's own residual), the adaptive solver
-# cost a few tens of times the marching one with no knots; passing only the
-# real valve-switch times changed nothing measurable; and passing every grid
-# row was actively WORSE, because forcing a step at each of thousands of knots
-# is the opposite of adaptivity. The cost against marching is intrinsic here --
-# implicit stages on a 21-node system with forward-mode tangents -- and
-# tolerance barely moves it.
-# So this solver stays the accuracy reference and the arbiter of the fixed-step
-# scheme's non-solution attractor, not the fitter's default.
-def _compile_adaptive(mech, bed, grid, operators, *, velocity="psu-variable",
-                      rate_basis="per-catalyst-mass", rtol=1e-6, inlet_knots=None):
+def _compile_adaptive(mech, bed, grid, operators, *, velocity=_ax.DEFAULT_VELOCITY,
+                      rate_basis="per-catalyst-mass", rtol=ADAPTIVE_DEFAULT_RTOL):
     from tcat_kinetics import adaptive as _adaptive
 
-    try:                                             # diffrax is imported lazily inside
-        return _adaptive.compile_kvaerno5_integrator(
-            mech, bed, grid, operators, rtol=rtol, velocity=velocity,
-            rate_basis=rate_basis, inlet_knots=inlet_knots)
-    except ImportError as exc:
-        raise ValueError(
-            f"solver {ADAPTIVE_SOLVER!r} needs diffrax: "
-            "pip install 'tcat-kinetics[adaptive]'") from exc
+    # `inlet_knots` stays unset: declaring the inlet table's breakpoints as diffrax
+    # `jump_ts` was measured not to help inside a fitter (forcing a step at every
+    # knot is the opposite of adaptivity), so the controller finds the kinks itself.
+    return _adaptive.compile_kvaerno5_integrator(
+        mech, bed, grid, operators, rtol=rtol, velocity=velocity, rate_basis=rate_basis)
 
 
 AXIAL_SOLVERS = {
-    "backward-euler-damped": _ax.compile_axial_integrator,
-    "linear-cn-damped": _ax.compile_axial_lincn_integrator,
-    "qss-gas-damped": _ax.compile_axial_qss_integrator,
+    DEFAULT_SOLVER: _ax.compile_axial_integrator,
     ADAPTIVE_SOLVER: _compile_adaptive,
 }
 
@@ -260,6 +242,10 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
             f"start_time/end_time are not implemented under {_sim.SOLVER_NAME}: the "
             "transcription windows the record by its own window_s and buffer "
             "(simultaneous.BUFFER_S); use a marching solver for a scored window")
+    if solver in REMOVED_SOLVERS:
+        raise ValueError(
+            f"axial solver {solver!r} ({REMOVED_SOLVERS[solver]}) is reserved and no longer "
+            f"implemented; use {DEFAULT_SOLVER!r} or {ADAPTIVE_SOLVER!r}")
     if solver == _sim.SOLVER_NAME:
         # The transcription refuses unsupported reactor settings up front.
         _sim.check_supported(mech, reactor)
@@ -274,10 +260,13 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
             f"{sorted(AXIAL_SOLVERS) + [_sim.SOLVER_NAME]}"
         )
 
+    # A specification that names no outlet closure gets the conservative one
+    # (`axial.DEFAULT_OUTLET`); `psu` reproduces the reference's discretisation
+    # and has to be asked for.
     grid = _ax.AxialGrid(
         n_nodes=int(reactor.get("nodes", 21)),
         convection=reactor.get("convection", "upwind2"),
-        outlet=reactor.get("outlet", "psu"),
+        outlet=reactor.get("outlet", _ax.DEFAULT_OUTLET),
     )
     conditions = run.conditions
     total_flow = conditions["total_flow_m3_s"]
@@ -312,14 +301,10 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
         injector_fraction=float(injector_fracs[injector_species]),
         injector_species=injector_species,
     )
-    keywords = {"rate_basis": reactor.get("rate_basis", "per-catalyst-mass")}
-    if solver in ("backward-euler-damped", _sim.SOLVER_NAME, ADAPTIVE_SOLVER):
-        # The Strang and adaptive integrators carry the velocity mode; the
-        # linear-CN variant folds the expansion in as a lagged term, and
-        # quasi-steady gas is frozen-velocity by construction.
-        keywords["velocity"] = reactor.get("velocity", "psu-variable")
+    keywords = {"rate_basis": reactor.get("rate_basis", "per-catalyst-mass"),
+                "velocity": reactor.get("velocity", _ax.DEFAULT_VELOCITY)}
     if solver == ADAPTIVE_SOLVER:
-        keywords["rtol"] = 1e-6 if rtol is None else float(rtol)
+        keywords["rtol"] = ADAPTIVE_DEFAULT_RTOL if rtol is None else float(rtol)
     integrate, outlet = compiler(mech, run.bed, grid, operators, **keywords)
 
     stops = [stamps[-1] for name, (stamps, _v) in run.channels.items()]
@@ -559,78 +544,95 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     # Starts may be given full-length (the natural thing to write, and what a
     # warm start from an unpinned fit produces); they are cut down to the free
     # subspace here rather than at every call site.
-    starts = [np.asarray(s, dtype=float)[free_positions]
-              if len(np.asarray(s)) == n_k else np.asarray(s, dtype=float)
-              for s in (x0 or [])]
+    deterministic = [np.asarray(s, dtype=float)[free_positions]
+                     if len(np.asarray(s)) == n_k else np.asarray(s, dtype=float)
+                     for s in (x0 or [])]
     label = seed_label or f"{mech.spec_id}:{run.label}:{mode}"
-    rng = np.random.default_rng(zlib.crc32(label.encode()))
-    centre = starts[0] if starts else 0.5 * (free_bounds[:, 0] + free_bounds[:, 1])
-    while len(starts) < n_multistart:
-        jitter = rng.uniform(-0.5, 0.5, size=n_free)
-        starts.append(np.clip(np.asarray(centre) + jitter,
-                              free_bounds[:, 0], free_bounds[:, 1]))
-    starts = [np.clip(s, free_bounds[:, 0], free_bounds[:, 1]) for s in starts]
+    lower_f, upper_f = free_bounds[:, 0], free_bounds[:, 1]
+    starts = _starts.draw(lower_f, upper_f, n_multistart, label, deterministic=deterministic)
+    tally = _starts.Tally(tried=len(starts))
 
+    def certify(free):
+        """The integrator's certificate at a free vector: one integration."""
+        log10_full = extend(pack(free)) if extend else pack(free)
+        return certificate_at(prepared, 10.0 ** log10_full)
+
+    # THE CERTIFICATE GATES EVERY START, as on the gradientless path: an
+    # unconverged trajectory is free to fit the data better than any solution of
+    # the model, and the bed's fixed-step scheme has a measured non-solution
+    # region an optimiser finds. The winner is the minimum over ADMISSIBLE starts.
     best, failures = None, []
     for i, start in enumerate(starts):
         try:
             sol = optimize.least_squares(
                 residual_np, np.asarray(start, dtype=float),
-                jac=jac_np, bounds=(free_bounds[:, 0], free_bounds[:, 1]),
+                jac=jac_np, bounds=(lower_f, upper_f),
                 x_scale="jac", max_nfev=max_nfev)
-        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+        except _fit.SOLVE_FAILURES as exc:
             failures.append(f"start {i}: {type(exc).__name__}: {exc}")
+            tally.failed += 1
             continue
+        sol.cost = 0.5 * _parallel.sum_of_squares(sol.fun)
         if not np.isfinite(sol.cost):
             failures.append(f"start {i}: non-finite cost")
+            tally.failed += 1
             continue
-        if best is None or sol.cost < best.cost:
+        certificate = certify(sol.x)
+        if not admissible(certificate):
+            failures.append(f"start {i}: inadmissible (certificate {certificate:.3g})")
+            tally.refused += 1
+            continue
+        sol.stalled_at_start = _fit.stalled_at_start(sol, start)
+        sol.flat_at_start = _fit.flat_at_start(sol, start)
+        if _fit.prefer(sol, best):
             best = sol
     if best is None:
-        raise RuntimeError(
-            f"every start failed for {run.label}:\n" + "\n".join(failures))
+        tally.reasons = failures
+        raise _starts.refuse(f"{mech.spec_id} on {run.label} (bed)", tally)
 
     # Restart at the winner: least_squares' trust region shrinks on the way in
-    # and an xtol stop at a shrunken radius is a stall, not a minimum -- the
-    # measured cost of skipping this was a base fit sitting 5-18% above points
-    # a pinned re-optimisation found a fraction of a decade away (2026-08-29).
+    # and an xtol stop at a shrunken radius is a stall, not a minimum. Kept only
+    # when it is admissible AND no worse.
     declines = []
     polish = _fit.restart_at_winner(
-        residual_np, best.x, jac_np,
-        (free_bounds[:, 0], free_bounds[:, 1]),
+        residual_np, best.x, jac_np, (lower_f, upper_f),
         max(max_nfev // 2, 50), log=declines.append)
     if polish is not None and polish.cost <= best.cost:
-        best = polish
+        if admissible(certify(polish.x)):
+            polish.stalled_at_start, polish.flat_at_start = best.stalled_at_start, best.flat_at_start
+            best = polish
+        else:
+            declines.append("winner restart reached an inadmissible trajectory; kept the winner")
 
-    # Laplace covariance from the weighted residual's Jacobian; the weights are
-    # part of the objective, so s2 is in weighted units and the covariance is of
-    # the parameters, which carry no weight -- same recipe as fit.py: audited
-    # Jacobian, shared artifact guard (see derivcheck.py for the measured
-    # failures both defend against).
+    # Laplace covariance from the weighted residual's Jacobian, with the SAME
+    # guards as the gradientless path: the audited Jacobian, the guarded
+    # covariance, the width refusal, the rise test and the solution geometry.
     resid = best.fun
     dof = max(len(resid) - n_free, 1)
-    s2 = float(resid @ resid) / dof
+    s2 = _parallel.sum_of_squares(resid) / dof
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
                                        np.asarray(best.jac))
-    active = [i for i in range(n_free)
-              if min(abs(best.x[i] - free_bounds[i, 0]),
-                     abs(free_bounds[i, 1] - best.x[i])) < 1e-3]
+    active = _fit.at_bounds(best.x, lower_f, upper_f)
+    # `unusable_columns`, NOT `unverifiable_columns`: on `fd-fallback` the AD
+    # Jacobian is discarded, and the runaway columns of the FD one are the ones
+    # in the matrix being inverted.
+    refused_columns = list(audit.unusable_columns
+                           if audit.verdict != "unverifiable" else range(n_free))
     cov_reduced, stderr_reduced, artifact_reduced = _derivcheck.guarded_covariance(
-        audit.jacobian, s2, at_bounds=active,
-        # `unusable_columns`, NOT `unverifiable_columns`. The two agree except on
-        # `fd-fallback`, where the AD Jacobian has been DISCARDED: refusing a
-        # column there because the tangent nobody is using could not be
-        # certified over-refuses, and it silently skips the runaway columns that
-        # ARE in the matrix being inverted. Measured 2026-09-02 on a real run:
-        # the shipped wiring left under half the constants with a finite interval
-        # where this leaves nearly all, and its refusal set was decided by a ratio test that
-        # degenerates when AD and FD are simply unrelated -- which is the
-        # gradientless path's normal condition, not an edge case.
-        unusable_extra=audit.unusable_columns
-        if audit.verdict != "unverifiable" else range(n_free))
+        audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
     if artifact_reduced.any():
         cov_reduced[artifact_reduced, :] = 0.0
         cov_reduced[:, artifact_reduced] = 0.0
+    beyond_reduced, direction_half_widths = _derivcheck.beyond_linearization(
+        audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
+    unquadratic, direction_rises = _derivcheck.quadratic_validity(
+        residual_np, best.x, audit.jacobian, s2, at_bounds=active,
+        unusable_extra=refused_columns)
+    beyond_reduced = beyond_reduced | unquadratic
+    geometry = _derivcheck.solution_geometry(
+        audit.jacobian, s2, [mech.constant_names[i] for i in free_positions],
+        unusable_extra=refused_columns, at_bounds=active,
+        theta=np.asarray(best.x), lower=lower_f, upper=upper_f)
 
     # Scatter back to full length, so a pinned fit reports the same shape as an
     # unpinned one: a held constant carries its value with zero uncertainty --
@@ -641,26 +643,33 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     stderr_free[free_positions] = stderr_reduced
     artifact_columns = np.zeros(n_k, dtype=bool)
     artifact_columns[free_positions] = artifact_reduced
+    beyond = np.zeros(n_k + 1, dtype=bool)
+    beyond[free_positions] = beyond_reduced
 
     # Per-channel plain R2 -- never from the censored objective.
     traces = predict(pack(best.x))
-    per_channel_r2 = {}
+    per_channel_r2, plain_parts = {}, []
     for name in names:
-        stamps, values, _w, _m, _b = observed[name]
+        stamps, values, weight, _m, _b = observed[name]
         modelled = np.interp(stamps, prepared.times, np.asarray(traces[name]))
-        ss_res = float(((modelled - values) ** 2).sum())
-        ss_tot = float(((values - values.mean()) ** 2).sum())
+        ss_res = _parallel.sum_of_squares(modelled - values)
+        ss_tot = _parallel.sum_of_squares(values - values.mean())
         per_channel_r2[name] = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+        plain_parts.append(weight * (modelled - values))
+    plain = np.concatenate(plain_parts)
 
-    # The integrator's convergence certificate at the optimum.
+    # The integrator's certificate at the optimum, and (error-controlled solver)
+    # its rejected steps, which are cost and are reported apart.
     packed = pack(best.x)
-    log10_best_full = extend(packed) if extend else packed
-    _gas, _theta, newton_worst = prepared.integrate(
-        10.0 ** log10_best_full, prepared.inlet, prepared.theta0, prepared.c0)
+    k_best = 10.0 ** (extend(packed) if extend else packed)
+    newton_worst = certificate_at(prepared, k_best)
+    counter = getattr(prepared.outlet, "rejected_steps", None)
+    rejected = (float(counter(jnp.asarray(k_best), prepared.inlet, prepared.theta0, prepared.c0))
+                if counter is not None else None)
 
     # The bed-computed physical coupling, reported in the scale slot the result
     # shape reserves. Not fitted; its stderr is zero and says so.
-    physical_scale = _fit.physical_log10_scale(
+    physical_scale = _data.physical_log10_scale(
         run.bed.catalyst_mass_kg * 1e3,
         run.bed.site_density_mol_per_kg * 1e3,     # mol/kg -> umol/g
         run.conditions["total_flow_m3_s"] / _data.SCCM_TO_M3_S)
@@ -673,14 +682,8 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         correlation = cov_free / np.outer(scale_vec, scale_vec)
     np.fill_diagonal(correlation, 1.0)
 
-    plain_parts = []
-    for name in names:
-        stamps, values, weight, _m, _b = observed[name]
-        modelled = np.interp(stamps, prepared.times, np.asarray(traces[name]))
-        plain_parts.append(weight * (modelled - values))
-    plain = np.concatenate(plain_parts)
-
     pinned_names = {mech.constant_names[i]: held_at[i] for i in sorted(held_at)}
+    observed_r2 = per_channel_r2.get(names[-1])
     return _fit.FitResult(
         spec_id=mech.spec_id,
         label=run.label,
@@ -695,24 +698,39 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         constant_names=tuple(mech.constant_names),
         pinned_indices=sorted(held_at) + [n_k],
         pinned={**pinned_names, _fit.SCALE_PIN_NAME: physical_scale},
-        r_squared=per_channel_r2.get("CO2", next(iter(per_channel_r2.values()))),
+        # The LAST channel of the mode is the product the mode is named for
+        # (`data.FIT_CHANNELS`); every channel's R2 is in `message` and the report.
+        r_squared=observed_r2,
         n_points=len(resid),
-        residual_sum_of_squares=float(plain @ plain),
-        objective_sum_of_squares=float(resid @ resid),
+        residual_sum_of_squares=_parallel.sum_of_squares(plain),
+        objective_sum_of_squares=_parallel.sum_of_squares(resid),
         censoring=censoring,
-        # A held constant is not identifiable: its stderr is zero because it
-        # was never estimated. Reading that as a tight interval reports an
-        # assumption as a measurement.
-        identifiable=[bool(h < _fit.IDENTIFIABLE_HALF_WIDTH_DECADES)
-                      and i not in held_at
-                      for i, h in enumerate(half_width)],
+        # A held constant is not identifiable, nor is one whose interval the rise
+        # test or the width guard refused (`fit.identifiable_flags`).
+        identifiable=_fit.identifiable_flags(half_width, beyond[:n_k], held_at),
+        beyond_linearization=[bool(v) for v in beyond],
+        direction_half_widths=direction_half_widths,
+        direction_rises=direction_rises,
+        geometry=geometry,
         jacobian_source=audit.jacobian_source,
         derivative_audit=audit.as_dict(),
         newton_residual_max=float(newton_worst),
+        optimality=float(best.optimality),
         converged=bool(best.status > 0),
+        multistart_total=len(starts),
+        multistart_refused=tally.refused,
+        starts=tally.as_dict(),
+        scale_policy={"policy": "bed", "log10_scale": physical_scale,
+                      "note": "computed from the record's bed (catalyst mass, site density) "
+                              "and flows; the bed supplies the coupling, so it is not fitted"},
+        solver=prepared.solver,
+        channels=tuple(names),
+        rejected_steps=rejected,
+        descent=_fit.descent_record(best, max_nfev, stalled_at_start=bool(best.stalled_at_start),
+                                    flat_at_start=bool(best.flat_at_start)),
         message=(f"per-channel R2: "
                  + ", ".join(f"{n}={v:.4f}" for n, v in per_channel_r2.items())
-                 + (f"; {len(failures)} start(s) failed" if failures else "")
+                 + (f"; {len(failures)} start(s) failed or refused" if failures else "")
                  + ("; " + "; ".join(declines) if declines else "")
                  + f"; {len(starts)} start(s) tried"
                  + ((f"; curvature unusable for "
@@ -724,18 +742,14 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     )
 
 
-
-
-
-
 def fit_campaign_axial(mech, reactor, prepared_runs, *, mode="co-and-co2",
                        censoring="ignore", n_multistart=3, max_nfev=150,
                        seeds=None, pins=None, log=lambda s: None):
     """Every run, hottest-anchor + nearest-temperature warm-start chain.
 
-    `fit.fit_campaign`'s ordering, minus its scale-sharing mechanics: the bed
-    supplies the coupling at every temperature, so there is nothing to hold
-    fixed and the runs are coupled only through the warm starts.
+    `fit.fit_campaign`'s ordering and its anchor refusal, minus its scale-sharing
+    mechanics: the bed supplies the coupling at every temperature, so there is
+    nothing to hold fixed and the runs are coupled only through the warm starts.
 
     `pins` applies the SAME held set at every temperature. Holding different
     constants at different temperatures would make the per-run results
@@ -750,6 +764,9 @@ def fit_campaign_axial(mech, reactor, prepared_runs, *, mode="co-and-co2",
         mech, reactor, prepared_runs[anchor_index], mode=mode,
         censoring=censoring, n_multistart=n_multistart, max_nfev=max_nfev,
         x0=None if seeds is None else [seeds[anchor_index]], pins=pins)
+    # An anchor that did not fit seeds every other run: refused here as on the
+    # gradientless path (`fit.refuse_unusable_anchor`).
+    _fit.refuse_unusable_anchor(mech, prepared_runs[anchor_index].run, anchor)
     results = {anchor_index: anchor}
 
     order = sorted(range(len(prepared_runs)),
@@ -779,10 +796,12 @@ def fit_campaign_axial(mech, reactor, prepared_runs, *, mode="co-and-co2",
 def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
                     n_multistart=2, max_nfev=300, seed_label="joint-axial",
                     pins=None, log=lambda s: None):
-    """`campaign.fit_joint`'s shape with the axial forward model.
+    """`joint.fit_joint`'s shape with the bed as the forward model.
 
-    `model` is a `campaign.JointThermoModel` built by `campaign.build_from_spec`
-    over the SAME AxialRun list (only `temperature_K` is read from the runs).
+    `model` is a `thermo_model.JointThermoModel` built by `build_from_spec` over
+    the SAME AxialRun list (only `temperature_K` is read from the runs). Starts
+    follow `starts.draw` around `x0`; every start is gated on the certificate over
+    every run; the guards run at the optimum as on the gradientless joint path.
     The model's scale parameter is pinned: the residual never reads it, and the
     optimiser never sees it -- reporting carries it at zero with a note rather
     than dropping the slot, so the parameter names stay aligned with the
@@ -848,69 +867,91 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
     jac = jax.jit(jax.jacfwd(residual))
     jac_np = lambda v: np.asarray(jac(jnp.asarray(v)))
 
-    lower, upper = model.lower[free], model.upper[free]
-    starts = [np.asarray(x0)[free]]
-    rng = np.random.default_rng(zlib.crc32(seed_label.encode()))
-    while len(starts) < n_multistart:
-        starts.append(np.clip(
-            starts[0] + rng.uniform(-0.25, 0.25, size=n_free) * (upper - lower),
-            lower, upper))
+    def certify(theta_free):
+        """The worst certificate over every run's trajectory at a free vector."""
+        theta = unpack(jnp.asarray(theta_free))
+        worst = 0.0
+        for i, prepared in enumerate(prepared_runs):
+            k = 10.0 ** model.log10_constants(theta, prepared.run.temperature_K,
+                                              model.gas_terms[i])
+            worst = max(worst, certificate_at(prepared, k))
+        return worst
 
+    lower, upper = model.lower[free], model.upper[free]
+    starts = _starts.draw(lower, upper, n_multistart, seed_label,
+                          deterministic=[np.asarray(x0, dtype=float)[free]],
+                          half_width=_starts.joint_half_widths(np.asarray(model.names)[free]))
+    tally = _starts.Tally(tried=len(starts),
+                          half_width=_starts.joint_half_widths(np.asarray(model.names)[free]))
+
+    # Every start is GATED on the certificate over every run, and the winner is
+    # the minimum over admissible starts, as on every other path.
     best, start_costs, failures = None, [], []
     for i, start in enumerate(starts):
         try:
             sol = optimize.least_squares(residual_np, start, jac=jac_np,
                                          bounds=(lower, upper),
                                          x_scale="jac", max_nfev=max_nfev)
-        except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+        except _fit.SOLVE_FAILURES as exc:
             failures.append(f"start {i}: {type(exc).__name__}: {exc}")
+            tally.failed += 1
             continue
+        sol.cost = 0.5 * _parallel.sum_of_squares(sol.fun)
+        start_costs.append(float(sol.cost))
         if not np.isfinite(sol.cost):
             failures.append(f"start {i}: non-finite cost")
+            tally.failed += 1
             continue
-        start_costs.append(float(sol.cost))
-        log(f"start {i}: cost {sol.cost:.6g}, nfev {sol.nfev}")
+        certificate = certify(sol.x)
+        log(f"start {i}: cost {sol.cost:.6g}, nfev {sol.nfev}, certificate {certificate:.3g}")
+        if not admissible(certificate):
+            failures.append(f"start {i}: inadmissible (certificate {certificate:.3g})")
+            tally.refused += 1
+            continue
         if best is None or sol.cost < best.cost:
             best = sol
     if best is None:
-        raise RuntimeError("every joint start failed:\n" + "\n".join(failures))
+        tally.reasons = failures
+        raise _starts.refuse("the joint bed fit", tally)
 
-    # Restart at the winner (trust-region re-expansion; measured 5-18% RSS
-    # left on the table without it), then the audited covariance with the
-    # shared artifact guard -- see derivcheck.py for the measured failures.
+    # Restart at the winner (trust-region re-expansion), kept only if admissible.
+    n_restarts = 0
     polish = _fit.restart_at_winner(residual_np, best.x, jac_np,
                                     (lower, upper),
                                     max(max_nfev // 2, 50), log=log)
     if polish is not None and polish.cost <= best.cost:
-        best = polish
+        if admissible(certify(polish.x)):
+            best, n_restarts = polish, 1
+        else:
+            log("winner restart reached an inadmissible trajectory; kept the winner")
 
     finite_columns = np.isfinite(np.asarray(best.jac)).all(axis=0)
     resid = best.fun
     dof = max(len(resid) - n_free, 1)
-    s2 = float(resid @ resid) / dof
+    s2 = _parallel.sum_of_squares(resid) / dof
     joint_audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
                                              np.asarray(best.jac))
-    active_j = [i for i in range(n_free)
-                if min(abs(best.x[i] - lower[i]),
-                       abs(upper[i] - best.x[i])) < 1e-3]
+    active_j = _fit.at_bounds(best.x, lower, upper)
+    refused_columns = list(joint_audit.unusable_columns
+                           if joint_audit.verdict != "unverifiable" else range(n_free))
     cov_free, _stderr_free, unusable_free = _derivcheck.guarded_covariance(
-        joint_audit.jacobian, s2, at_bounds=active_j,
-        # `unusable_columns`, NOT `unverifiable_columns`. The two agree except on
-        # `fd-fallback`, where the AD Jacobian has been DISCARDED: refusing a
-        # column there because the tangent nobody is using could not be
-        # certified over-refuses, and it silently skips the runaway columns that
-        # ARE in the matrix being inverted. Measured 2026-09-02 on a real run:
-        # the shipped wiring left under half the constants with a finite interval
-        # where this leaves nearly all, and its refusal set was decided by a ratio test that
-        # degenerates when AD and FD are simply unrelated -- which is the
-        # gradientless path's normal condition, not an edge case.
-        unusable_extra=joint_audit.unusable_columns
-        if joint_audit.verdict != "unverifiable" else range(n_free))
+        joint_audit.jacobian, s2, at_bounds=active_j, unusable_extra=refused_columns)
     if unusable_free.any():
         cov_free[unusable_free, :] = 0.0
         cov_free[:, unusable_free] = 0.0
         for index in np.where(unusable_free)[0]:
             cov_free[index, index] = np.inf
+    # The guards the gradientless joint path runs, run here too.
+    beyond_free, direction_half_widths = _derivcheck.beyond_linearization(
+        joint_audit.jacobian, s2, at_bounds=active_j, unusable_extra=refused_columns)
+    unquadratic, direction_rises = _derivcheck.quadratic_validity(
+        residual_np, np.asarray(best.x), joint_audit.jacobian, s2, at_bounds=active_j,
+        unusable_extra=refused_columns)
+    beyond_free = beyond_free | unquadratic
+    geometry = _derivcheck.solution_geometry(
+        joint_audit.jacobian, s2, [model.names[i] for i in free],
+        unusable_extra=refused_columns, at_bounds=active_j,
+        theta=np.asarray(best.x), lower=lower, upper=upper)
 
     theta = np.zeros(model.n_params)
     for i, v in held_at.items():
@@ -918,35 +959,36 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
     theta[free] = best.x
     covariance = np.zeros((model.n_params, model.n_params))
     covariance[np.ix_(free, free)] = cov_free
+    beyond = np.zeros(model.n_params, dtype=bool)
+    beyond[free] = beyond_free
 
     # Per-run, per-channel plain R2.
     per_run_r2 = []
-    import jax.numpy as jnp2
     for i, prepared in enumerate(prepared_runs):
         k = 10.0 ** np.asarray(model.log10_constants(
-            jnp2.asarray(theta), prepared.run.temperature_K, model.gas_terms[i]))
+            jnp.asarray(theta), prepared.run.temperature_K, model.gas_terms[i]))
+        traces = _outlet_traces(prepared, jnp.asarray(k), names)
         entry = {"label": prepared.run.label,
                  "temperature_K": prepared.run.temperature_K}
         for name in names:
-            trace = np.asarray(prepared.outlet(jnp2.asarray(k), prepared.inlet,
-                                               prepared.theta0, prepared.c0, name))
             stamps, values, _w, _m, _b = observed[i][name]
-            modelled = np.interp(stamps, prepared.times, trace)
-            ss_res = float(((modelled - values) ** 2).sum())
-            ss_tot = float(((values - values.mean()) ** 2).sum())
+            modelled = np.interp(stamps, prepared.times, np.asarray(traces[name]))
+            ss_res = _parallel.sum_of_squares(modelled - values)
+            ss_tot = _parallel.sum_of_squares(values - values.mean())
             entry[name] = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
         per_run_r2.append(entry)
 
-    return _campaign.JointFitResult(
+    return _joint.JointFitResult(
         theta=theta,
         covariance=covariance,
         names=model.names,
+        pinned={model.names[i]: float(v) for i, v in sorted(held_at.items())},
         per_run_r2=per_run_r2,
-        rss=float(resid @ resid),
+        rss=_parallel.sum_of_squares(resid),
         n_points=len(resid),
         converged=bool(best.status > 0),
-        message=best.message + (f"; {len(failures)} start(s) failed"
-                                if failures else "")
+        message=str(best.message) + (f"; {len(failures)} start(s) failed or refused"
+                                     if failures else "")
                 + ((f"; curvature unusable for "
                     + ",".join(np.asarray(model.names)[free][unusable_free]))
                    if unusable_free.any() else ""),
@@ -955,20 +997,33 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
         jacobian_was_finite=bool(finite_columns.all()),
         jacobian_source=joint_audit.jacobian_source,
         derivative_audit=joint_audit.as_dict(),
+        beyond_linearization=[bool(v) for v in beyond],
+        direction_rises=direction_rises,
+        geometry=geometry,
+        direction_half_widths=direction_half_widths,
+        # The certificate at the reported optimum, over every run: the joint bed
+        # fit computed none before, so its report could not say whether its
+        # trajectories solved the model.
+        newton_residual_max=certify(best.x),
+        optimality=float(best.optimality),
+        n_restarts=n_restarts,
+        starts=tally.as_dict(),
+        descent=_fit.descent_record(best, max_nfev),
     )
 
 
 def measure_tau_axial(model, result, prepared_runs, *, mode="co-and-co2"):
-    """Integrated autocorrelation time of the joint fit's own residuals.
+    """Integrated autocorrelation time of the joint bed fit's own residuals.
 
-    `campaign.measure_tau` with the axial predictor and per-channel residuals on
-    each channel's own stamps. The channels are measured 57 ms apart, so their
-    autocorrelations are estimated separately rather than interleaved.
+    `joint.measure_tau` with the bed as predictor and per-channel residuals on each
+    channel's own stamps: the channels are stamped at different instants, so their
+    autocorrelations are estimated separately rather than interleaved. The same
+    estimator as every path (`threshold.median_tau`).
     """
     import jax.numpy as jnp
 
     names = FIT_CHANNELS[mode]
-    taus = []
+    residuals = []
     for i, prepared in enumerate(prepared_runs):
         k = 10.0 ** np.asarray(model.log10_constants(
             jnp.asarray(result.theta), prepared.run.temperature_K,
@@ -976,135 +1031,8 @@ def measure_tau_axial(model, result, prepared_runs, *, mode="co-and-co2"):
         # The SCORED stamps (`_observations`), so a windowed fit's tau is read off
         # the residual it was fitted to, not off the whole record.
         observed = _observations(prepared, names, "ignore")
+        traces = _outlet_traces(prepared, jnp.asarray(k), names)
         for name in names:
-            trace = np.asarray(prepared.outlet(jnp.asarray(k), prepared.inlet,
-                                               prepared.theta0, prepared.c0, name))
             stamps, values, _w, _m, _b = observed[name]
-            modelled = np.interp(stamps, prepared.times, trace)
-            residual = modelled - values
-            if not np.isfinite(residual).all():
-                continue
-            centred = residual - residual.mean()
-            denominator = float(centred @ centred)
-            if denominator <= 0:
-                continue
-            total = 1.0
-            for lag in range(1, len(residual) // 2):
-                c = float(centred[lag:] @ centred[:-lag]) / denominator
-                if c <= 0:
-                    break
-                total += 2 * c
-            taus.append(total)
-    return (float(np.median(taus)) if taus else 20.0), taus
-
-
-# --------------------------------------------------------------------------- #
-# Curvature at a point -- for re-deriving intervals without refitting
-# --------------------------------------------------------------------------- #
-
-def curvature_at(mech, reactor, prepared: Prepared, log10_free, *,
-                 mode="co-and-co2", censoring="ignore"):
-    """Laplace stderr of one run's constants at a given point, from scratch.
-
-    Exists because an interval is a property of the OBJECTIVE at the optimum,
-    not of the optimiser run that found it: when the derivative implementation
-    improves (the unrolled-Newton tangent was unstable at stiff corners; the
-    step now differentiates by the implicit function theorem), the committed
-    optima stand and only this needs re-evaluating. Returns
-    ``(stderr, covariance, jacobian_column_scale)`` over the free constants.
-    """
-    import jax
-    import jax.numpy as jnp
-
-    run = prepared.run
-    names = FIT_CHANNELS[mode]
-    observed = _observations(prepared, names, censoring)
-    n_k = mech.n_constants
-
-    extend = closure_extend(mech, run.temperature_K,
-                            run.conditions["pressure_Pa"])
-
-    times = jnp.asarray(prepared.times)
-
-    def residual(log10_k):
-        log10_full = extend(log10_k) if extend else log10_k
-        k = 10.0 ** log10_full
-        parts = []
-        traces = _outlet_traces(prepared, k, names)
-        for name in names:
-            stamps, values, weight, mask, bound = observed[name]
-            modelled = jnp.interp(jnp.asarray(stamps), times, traces[name])
-            plain = modelled - jnp.asarray(values)
-            if mask is not None and bound is not None:
-                one_sided = jnp.maximum(modelled - bound, 0.0)
-                plain = jnp.where(jnp.asarray(mask), one_sided, plain)
-            parts.append(weight * plain)
-        return jnp.concatenate(parts)
-
-    point = jnp.asarray(log10_free, dtype=float)
-    resid = np.asarray(residual(point))
-    jacobian = np.asarray(jax.jacfwd(residual)(point))
-    dof = max(len(resid) - n_k, 1)
-    s2 = float(resid @ resid) / dof
-    column_scale = np.abs(jacobian).max(axis=0)
-    covariance = s2 * np.linalg.pinv(jacobian.T @ jacobian)
-    stderr = np.sqrt(np.clip(np.diag(covariance), 0.0, np.inf))
-    return stderr, covariance, column_scale
-
-
-def joint_curvature_at(model, prepared_runs, theta, *, mode="co-and-co2"):
-    """Laplace stderr of the joint physical parameters at a given point."""
-    import jax
-    import jax.numpy as jnp
-
-    names = FIT_CHANNELS[mode]
-    observed = [_observations(p, names, "ignore") for p in prepared_runs]
-    *_, iscale = model.slices()
-    free = [i for i in range(model.n_params) if i != iscale]
-    free_idx = jnp.asarray(free)
-
-    def residual(theta_free):
-        full = jnp.zeros(model.n_params).at[free_idx].set(theta_free)
-        parts = []
-        for i, prepared in enumerate(prepared_runs):
-            k = 10.0 ** model.log10_constants(
-                full, prepared.run.temperature_K, model.gas_terms[i])
-            traces = _outlet_traces(prepared, k, names)
-            for name in names:
-                stamps, values, weight, _m, _b = observed[i][name]
-                modelled = jnp.interp(jnp.asarray(stamps),
-                                      jnp.asarray(prepared.times), traces[name])
-                parts.append(weight * (modelled - jnp.asarray(values)))
-        return jnp.concatenate(parts)
-
-    point = jnp.asarray(np.asarray(theta)[free], dtype=float)
-    resid = np.asarray(residual(point))
-    jacobian = np.asarray(jax.jacfwd(residual)(point))
-    dof = max(len(resid) - len(free), 1)
-    s2 = float(resid @ resid) / dof
-    covariance_free = s2 * np.linalg.pinv(jacobian.T @ jacobian)
-    stderr = np.zeros(model.n_params)
-    stderr[free] = np.sqrt(np.clip(np.diag(covariance_free), 0.0, np.inf))
-    return stderr, covariance_free, np.abs(jacobian).max(axis=0)
-
-
-def free_vector_from_named(mech, named: dict) -> np.ndarray:
-    """Free-constant vector in THIS mechanism's slot order, from values by name.
-
-    Exists because the positional trap has now bitten three times in one day:
-    the reference model's vectors order (..., k4, k_4, k5, k_5) while a closure mechanism's
-    slots end (k4, k5, k_5, k_4~closure), and a positionally-copied mapping
-    silently hands the desorption constant a closure's 1e-22. Names cannot be
-    mis-ordered. Raises on a missing or surplus name rather than defaulting.
-    """
-    missing = [n for n in mech.constant_names if n not in named]
-    if missing:
-        raise KeyError(f"missing constants for {mech.spec_id}: {missing}")
-    surplus = [n for n in named
-               if n not in mech.constant_names
-               and not any(d.startswith(n) for d in mech.derived_names)]
-    if surplus:
-        raise KeyError(
-            f"{surplus} are not free constants of {mech.spec_id} "
-            f"({list(mech.constant_names)}; derived: {list(mech.derived_names)})")
-    return np.asarray([float(named[n]) for n in mech.constant_names])
+            residuals.append(np.interp(stamps, prepared.times, np.asarray(traces[name])) - values)
+    return _threshold.median_tau(residuals)

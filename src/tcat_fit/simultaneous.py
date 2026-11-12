@@ -57,7 +57,6 @@ pattern as `discopt.mkm.transient_fit`.
 from __future__ import annotations
 
 import time
-import zlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -66,6 +65,8 @@ from tcat_kinetics import axial as _ax
 from tcat_kinetics import data as _data
 from tcat_kinetics import mechanism as _mech_mod
 from . import fit as _fit
+from . import parallel as _parallel
+from . import starts as _starts
 
 LN10 = float(np.log(10.0))
 
@@ -709,44 +710,53 @@ SOLVER_OPTIONS = {
 # name, which is what made the change legal: the options are constants of the name.)
 
 
+#: The worst constraint violation a returned point may carry and still be read as
+#: a trajectory: this solver's certificate threshold. Calibrated against the
+#: comparison's own reference: the MARCHING trajectory (the warm start) satisfies
+#: this transcription to ~3.5e-3, so 1e-4 is still well inside it.
+VIOLATION_ADMISSIBLE = 1e-4
+
+
+def max_violation(tr: "Transcription", x: dict) -> float:
+    """The worst constraint violation of a returned point, read off the model's
+    own rows: this solver's certificate, the analogue of the marching schemes'
+    worst Newton residual."""
+    from discopt._relax.nlp_evaluator import NLPEvaluator
+    from discopt.mkm.transient import _max_constraint_violation
+
+    x_flat = np.concatenate([
+        np.asarray(x[v.name], dtype=float).reshape(-1) for v in tr.model._variables])
+    return float(_max_constraint_violation(NLPEvaluator(tr.model), x_flat))
+
+
 def solve(tr: Transcription, fills: dict, *, solver_options: dict | None = None):
-    """Solve the NLP through the direct pounce dispatch. Returns (status, x).
+    """Solve the NLP through the direct pounce dispatch. Returns (status, x, violation).
 
     `Model.solve` is bypassed deliberately: it routes a nonconvex model into
     spatial branch-and-bound, whose dense McCormick relaxation is unbuildable
     at this size. `_solve_feasibility` (discopt.mkm.transient) is the
     documented direct path (discopt#324) and reclassifies pounce's
     stalled-at-machine-precision status honestly.
+
+    The violation is computed for EVERY returned point, whatever the status, and
+    returned with it. It used to be written to a module global on the rejected
+    branch only, so an accepted winner reported None -- or the value another
+    start, or another temperature, had left behind.
     """
     from discopt.mkm.transient import _solve_feasibility
 
     options = {**SOLVER_OPTIONS, **(solver_options or {})}
     result = _solve_feasibility(tr.model, nlp_solver="pounce",
                                 solver_options=options, fills=fills)
+    violation = max_violation(tr, result.x)
     if result.status not in ("optimal", "feasible"):
-        # A budget-capped run (iteration_limit) still returns its best
-        # iterate, exactly as scipy's max_nfev does on the shooting path --
-        # but only a FEASIBLE iterate is a trajectory at all. Verify against
-        # the constraints rather than trusting the label either way.
-        from discopt._relax.nlp_evaluator import NLPEvaluator
-        from discopt.mkm.transient import _max_constraint_violation
-
-        x_flat = np.concatenate([
-            np.asarray(result.x[v.name], dtype=float).reshape(-1)
-            for v in tr.model._variables])
-        violation = _max_constraint_violation(NLPEvaluator(tr.model), x_flat)
-        # Threshold calibrated against the comparison's own reference: the
-        # MARCHING trajectory (the warm start, and rung 2's validation truth)
-        # satisfies this transcription to ~3.5e-3, so demanding 1e-5 of a
-        # budget iterate while accepting 3.5e-3 from the reference was
-        # backwards. 1e-4 is still ~35x tighter than the trajectory every
-        # comparison here is made against.
-        if violation < 1e-4:
-            return f"feasible-at-budget({result.status})", result.x
-        # Errors name the number: a rejected iterate says HOW infeasible.
-        _LAST_VIOLATION["value"] = float(violation)
-        return (f"{result.status}(violation={violation:.3e})", result.x)
-    return result.status, result.x
+        # A budget-capped run still returns its best iterate, exactly as scipy's
+        # max_nfev does on the shooting path -- but only a FEASIBLE iterate is a
+        # trajectory at all.
+        if violation < VIOLATION_ADMISSIBLE:
+            return f"feasible-at-budget({result.status})", result.x, violation
+        return f"{result.status}(violation={violation:.3e})", result.x, violation
+    return result.status, result.x, violation
 
 
 def state_values_at(tr: Transcription, x: dict, name: str,
@@ -880,7 +890,7 @@ def covariance_from_kkt(tr: Transcription, x: dict, observed: dict,
 
     jacobian = np.asarray(dr_dx[:, free_idx] @ S)        # (n_meas, n_k)
     dof = max(n_meas - n_k, 1)
-    s2 = float(residuals @ residuals) / dof
+    s2 = _parallel.sum_of_squares(residuals) / dof
     # The shooting path's curvature-artifact guard, verbatim (axial_fit.py):
     # unusable columns report an INFINITE stderr rather than a collapsed one.
     column_scale = np.abs(jacobian).max(axis=0)
@@ -897,14 +907,6 @@ def covariance_from_kkt(tr: Transcription, x: dict, observed: dict,
         for index in np.where(artifact_columns)[0]:
             cov[index, index] = np.inf
     return residuals, jacobian, cov
-
-
-#: The worst constraint violation of the most recent solve. This solver's
-#: analogue of the marching schemes' worst Newton residual: both answer "is the
-#: returned point actually a solution of the equations", and reporting it in the
-#: same slot is what lets the two routes be compared under one admissibility
-#: rule instead of two.
-_LAST_VIOLATION = {"value": None}
 
 
 #: How tightly a held constant is boxed. Not zero width: pounce is an interior
@@ -1003,16 +1005,12 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
             "the simultaneous path"
         )
 
-    starts = [np.asarray(v, dtype=float) for v in (x0 or [])]
     label = seed_label or f"{mech.spec_id}:{run.label}:{mode}:{SOLVER_NAME}"
-    rng = np.random.default_rng(zlib.crc32(label.encode()))
-    centre = starts[0] if starts else 0.5 * (bounds[:, 0] + bounds[:, 1])
-    while len(starts) < n_multistart:
-        jitter = rng.uniform(-0.5, 0.5, size=n_k)
-        starts.append(np.clip(np.asarray(centre) + jitter,
-                              bounds[:, 0], bounds[:, 1]))
+    starts = _starts.draw(bounds[:, 0], bounds[:, 1], n_multistart, label,
+                          deterministic=[np.asarray(v, dtype=float) for v in (x0 or [])])
+    tally = _starts.Tally(tried=len(starts))
 
-    velocity = reactor.get("velocity", "psu-variable")
+    velocity = reactor.get("velocity", _ax.DEFAULT_VELOCITY)
     rate_basis = reactor.get("rate_basis", "per-catalyst-mass")
 
     best = None   # (cost, x_dict, tr, observed_responses, start_index, wall)
@@ -1031,57 +1029,55 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
             # An L-BFGS interior-point iteration is far cheaper than a shooting
             # residual evaluation (one KKT solve vs a full trajectory), so the
             # shared max_nfev budget buys ten iterations per nfev here.
-            status, x = solve(tr, fills,
-                              solver_options={"max_iter": 10 * int(max_nfev)})
+            status, x, violation = solve(tr, fills,
+                                         solver_options={"max_iter": 10 * int(max_nfev)})
         except Exception as exc:  # noqa: BLE001 - a start may fail, the fit may not
             failures.append(f"start {i}: {type(exc).__name__}: {exc}")
+            tally.failed += 1
             continue
-        accepted = (status in ("optimal", "feasible")
-                    or status.startswith("feasible-at-budget"))
-        if not accepted:
-            failures.append(f"start {i}: solver status {status}")
+        # THE CERTIFICATE GATES the start, whatever the solver's status says.
+        if not (np.isfinite(violation) and violation < VIOLATION_ADMISSIBLE):
+            failures.append(f"start {i}: solver status {status}, violation {violation:.3g}")
+            tally.refused += 1
             continue
-        cost = 0.0
-        finite = True
+        parts = []
         for name, (stamps, values, weight, _m, _b) in observed.items():
             modelled = state_values_at(tr, x, tr.gas_states[name], stamps,
                                        tr.n_unknown_nodes - 1) / tr.c_total
-            part = weight * (modelled - values)
-            if not np.isfinite(part).all():
-                finite = False
-                break
-            cost += float(part @ part)
-        if not finite:
+            parts.append(weight * (modelled - values))
+        if not all(np.isfinite(part).all() for part in parts):
             failures.append(f"start {i}: non-finite prediction")
+            tally.failed += 1
             continue
+        cost = _parallel.sum_of_squares(np.concatenate(parts))
         # An interior-point method, unlike least_squares, can END worse than
         # it STARTED; a budget-capped iterate must beat its own warm start or
         # it is not a fit at all. The fills are the start's trajectory, so
         # its cost is the marching prediction's.
-        start_cost = 0.0
+        start_parts = []
         for name, (stamps, values, weight, _m, _b) in observed.items():
             column = list(tr.gas_states).index(name)
             modelled = np.interp(stamps, prepared.times,
                                  gas[:, -1, column]) / tr.c_total
-            part = weight * (modelled - values)
-            start_cost += float(part @ part)
+            start_parts.append(weight * (modelled - values))
+        start_cost = _parallel.sum_of_squares(np.concatenate(start_parts))
         if cost > start_cost:
             failures.append(
                 f"start {i}: solver ended ABOVE its own warm start "
                 f"(cost {cost:.4g} > {start_cost:.4g}); unconverged -- "
-                "raise max_nfev")
+                "raise --max-nfev")
+            tally.failed += 1
             continue
         wall = time.perf_counter() - began
         log(f"start {i}: status {status}, cost {cost:.6g} "
-            f"(warm start {start_cost:.6g}), {wall:.0f}s")
+            f"(warm start {start_cost:.6g}), violation {violation:.3g}, {wall:.0f}s")
         if best is None or cost < best[0]:
-            best = (cost, x, tr, i, wall, status)
+            best = (cost, x, tr, i, wall, status, violation)
     if best is None:
-        raise RuntimeError(
-            f"every start failed for {run.label} under {SOLVER_NAME}:\n"
-            + "\n".join(failures))
+        tally.reasons = failures
+        raise _starts.refuse(f"{run.label} under {SOLVER_NAME}", tally)
 
-    cost, x, tr, best_start, wall, best_status = best
+    cost, x, tr, best_start, wall, best_status, best_violation = best
     log10_best = np.asarray(x["log10_k"], dtype=float).reshape(-1)
 
     residuals, jacobian, cov_free = covariance_from_kkt(tr, x, observed, n_k,
@@ -1097,20 +1093,19 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
     for name, (stamps, values, weight, _m, _b) in observed.items():
         modelled = state_values_at(tr, x, tr.gas_states[name], stamps,
                                    tr.n_unknown_nodes - 1) / tr.c_total
-        ss_res = float(((modelled - values) ** 2).sum())
-        ss_tot = float(((values - values.mean()) ** 2).sum())
+        ss_res = _parallel.sum_of_squares(modelled - values)
+        ss_tot = _parallel.sum_of_squares(values - values.mean())
         per_channel_r2[name] = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
         plain_parts.append(weight * (modelled - values))
     plain = np.concatenate(plain_parts)
 
-    physical_scale = _fit.physical_log10_scale(
+    physical_scale = _data.physical_log10_scale(
         run.bed.catalyst_mass_kg * 1e3,
         run.bed.site_density_mol_per_kg * 1e3,
         run.conditions["total_flow_m3_s"] / _data.SCCM_TO_M3_S)
 
     full_cov = np.zeros((n_k + 1, n_k + 1))
     full_cov[:n_k, :n_k] = np.where(np.isfinite(cov_free), cov_free, 0.0)
-    half_width = 1.96 * stderr_free
     with np.errstate(divide="ignore", invalid="ignore"):
         scale_vec = np.sqrt(np.clip(np.diag(np.where(np.isfinite(cov_free),
                                                      cov_free, 0.0)),
@@ -1124,19 +1119,17 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
     # identical: both report a narrow interval. One is a measurement, the other
     # is an active constraint. Flagged here rather than left to the reader,
     # because the narrow one is the flattering one.
-    at_bounds = [j for j in free_idx
-                 if min(abs(log10_best[j] - bounds[j, 0]),
-                        abs(log10_best[j] - bounds[j, 1])) < 1e-4]
+    at_bounds = [free_idx[j] for j in _fit.at_bounds(log10_best[free_idx], bounds[free_idx, 0],
+                                                     bounds[free_idx, 1])]
     for j in at_bounds:
         stderr_free[j] = np.inf
 
     held_positions = sorted(held_at)
-    # A held slot carries zero variance, and zero width would read as a perfect
-    # measurement in the exact flag identified constants are counted in. `fit.fit_run` shipped that
-    # bug once; it is not shipping here.
-    identifiable = [bool(h < _fit.IDENTIFIABLE_HALF_WIDTH_DECADES)
-                    and j not in held_at and j not in at_bounds
-                    for j, h in enumerate(half_width)]
+    # The KKT covariance carries no rise test, so `beyond_linearization` here is
+    # the width refusal alone: a constant at a bound or with an unusable column.
+    # A held slot carries zero variance and is never identifiable.
+    beyond = [bool(not np.isfinite(stderr_free[j])) for j in range(n_k)] + [False]
+    identifiable = _fit.identifiable_flags(1.96 * stderr_free, beyond[:n_k], held_at)
 
     unusable = ~np.isfinite(stderr_free)
     return _fit.FitResult(
@@ -1152,17 +1145,23 @@ def fit_run_simultaneous(mech, reactor, prepared, *, mode="co-and-co2",
         covariance=full_cov,
         constant_names=tuple(mech.constant_names),
         pinned_indices=[n_k] + held_positions,
-        r_squared=per_channel_r2.get("CO2", next(iter(per_channel_r2.values()))),
+        r_squared=per_channel_r2[names[-1]],
         n_points=len(residuals),
-        residual_sum_of_squares=float(plain @ plain),
-        objective_sum_of_squares=float(residuals @ residuals),
+        residual_sum_of_squares=_parallel.sum_of_squares(plain),
+        objective_sum_of_squares=_parallel.sum_of_squares(residuals),
         censoring=censoring,
         identifiable=identifiable,
+        beyond_linearization=beyond,
         converged=best_status in ("optimal", "feasible"),
-        # The certificate slot, filled with this solver's own measure of
-        # "did it actually solve the equations" so one admissibility rule
-        # covers both routes.
-        newton_residual_max=_LAST_VIOLATION["value"],
+        # The certificate slot, filled with this solver's own measure of "did it
+        # actually solve the equations" -- the WINNER's, computed on its own point.
+        newton_residual_max=float(best_violation),
+        multistart_total=len(starts),
+        multistart_refused=tally.refused,
+        starts=tally.as_dict(),
+        scale_policy={"policy": "bed", "log10_scale": physical_scale},
+        solver=SOLVER_NAME,
+        channels=tuple(names),
         message=(f"per-channel R2: "
                  + ", ".join(f"{n}={v:.4f}" for n, v in per_channel_r2.items())
                  + f"; {SOLVER_NAME}: {best_status}, {len(tr.boundaries) - 1} elements, "
