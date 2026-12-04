@@ -1,4 +1,4 @@
-"""The jitter probe (contract 0.7.0, `jitter_probe`; tcat-campaign-coox#28).
+"""The jitter probe (contract 0.7.0, `jitter_probe`).
 
 Is an optimum's geometry a property of the data or of the last bit? k guarded
 descents from a 1e-10 nudge, compared on rank, held bounds and a verdict; any

@@ -331,8 +331,8 @@ def test_a_sweep_that_stops_moving_is_flagged_rather_than_believed():
     above it zero by construction, and the criterion then prefers the largest
     such k for a reason that has nothing to do with the data.
 
-    Measured 2026-08-31 on the TST bed sweep: eight consecutive additions
-    returned rss 1.43612 to six figures while the fitter's own derivative audit
+    Seen on a measured bed sweep: eight consecutive additions
+    returned the same rss to six figures while the fitter's own derivative audit
     reported `none` at each one -- a stalled search on unusable tangents, which
     the objective alone cannot tell apart from "no information here".
     """
@@ -344,7 +344,7 @@ def test_a_sweep_that_stops_moving_is_flagged_rather_than_believed():
     ranking = est.rank_parameters(jac, names)
 
     # Improves to k=3, then stops dead -- the shape of a stalled optimiser.
-    plateau = 1.43612
+    plateau = 1.4
 
     def fit_k(estimated):
         k = len(estimated)

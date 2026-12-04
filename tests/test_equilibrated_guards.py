@@ -4,7 +4,7 @@ A reduced mechanism (tcat-reduce's output) carries `K{i}` where its parent had
 `k{i}` and `k_{i}`; the anchor path seeds it from the parent's ratio so the
 child re-enters the fitter warm. The simultaneous transcription and the joint
 model have no slot for a multiplier and refuse by name, because under JAX
-``k[None]`` broadcasts instead of raising (fragile 45).
+``k[None]`` broadcasts instead of raising.
 """
 
 from __future__ import annotations
@@ -49,18 +49,6 @@ def test_the_f_form_threshold_for_d_removed_parameters_reduces_to_the_profile_th
         threshold.f_form_threshold(n_eff, p, n_removed=0)
 
 
-def test_the_campaign_still_reads_the_threshold_off_its_profile_module():
-    """The move is pure motion: `tcat_coox.profile` re-exports the three names."""
-    # The submodule, not the package: in CI a sibling checkout leaves an empty
-    # `tcat_coox` namespace importable, and skipping on the package name lets
-    # the test run and fail on an import instead of skipping.
-    pf = pytest.importorskip("tcat_coox.profile")
-
-    assert pf.f_form_threshold is threshold.f_form_threshold
-    assert pf.effective_n is threshold.effective_n
-    assert pf.integrated_autocorrelation is threshold.integrated_autocorrelation
-
-
 def test_the_anchor_seeds_a_K_slot_from_the_parents_forward_and_reverse_by_name():
     pytest.importorskip("jax")
     from tcat_fit.cli import _embedded_seeds
@@ -79,16 +67,16 @@ def test_the_anchor_seeds_a_K_slot_from_the_parents_forward_and_reverse_by_name(
 
     mech = _child(2)                                   # K3 replaces k3, k_3
     names = ["k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "k_4", "k5", "k_5"]
-    values = [6.6, 2.3, 4.0, 0.9, 3.9, 5.4, 3.6, 2.4, 3.0, 1.0]
+    values = [6.0, 2.0, 4.0, 1.0, 3.5, 5.0, 3.0, 2.0, 3.0, 1.0]     # invented
     anchor = {"runs": [{"temperature_K": 459.15, "constants": names,
-                        "log10_k": values, "log10_scale": -3.8}]}
+                        "log10_k": values, "log10_scale": -4.0}]}
     ctx = Ctx()
-    seeds = _embedded_seeds(ctx, mech, [Run("b29-186", 459.15)], anchor)
+    seeds = _embedded_seeds(ctx, mech, [Run("run-186c", 459.15)], anchor)
     assert len(seeds) == 1
     seed = dict(zip(mech.constant_names, seeds[0][:-1]))
-    assert seed["K3"] == pytest.approx(3.9 - 5.4)
-    assert seed["k1"] == 6.6 and seed["k_5"] == 1.0
-    assert seeds[0][-1] == -3.8
+    assert seed["K3"] == pytest.approx(3.5 - 5.0)
+    assert seed["k1"] == 6.0 and seed["k_5"] == 1.0
+    assert seeds[0][-1] == -4.0
     assert any("seeded K3" in line for line in ctx.lines)
     # k3 and k_3 are reported as ignored, not silently dropped.
     assert any("k3" in line and "ignored" in line for line in ctx.lines)
@@ -159,10 +147,10 @@ def test_the_anchor_seeds_a_lumped_product_constant_from_its_recorded_lineage():
 
     anchor = {"runs": [{"temperature_K": 459.15,
                         "constants": ["k1", "k_1", "k2", "k_2", "k3", "k_3", "K4", "k5"],
-                        "log10_k": [3.4, 0.6, -0.3, -3.0, 0.2, 5.0, -1.7, 7.5], "log10_scale": -3.8}]}
-    seeds = _embedded_seeds(Ctx(), mech, [Run("b29-186", 459.15)], anchor)
+                        "log10_k": [3.0, 1.0, -0.5, -3.0, 0.5, 5.0, -1.5, 7.0], "log10_scale": -4.0}]}
+    seeds = _embedded_seeds(Ctx(), mech, [Run("run-186c", 459.15)], anchor)
     seed = dict(zip(mech.constant_names, seeds[0][:-1]))
-    assert seed["k4"] == pytest.approx(-1.7 + 7.5) and seed["k3"] == 0.2
+    assert seed["k4"] == pytest.approx(-1.5 + 7.0) and seed["k3"] == 0.5
 
 
 def test_the_joint_warm_start_from_a_parent_copies_by_lineage_and_regresses_a_briggs_haldane_pair():

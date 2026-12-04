@@ -1,31 +1,26 @@
-"""Fit the five-step mechanism to a measured CO2 transient.
+"""Fit a microkinetic mechanism to measured transients, one run at a time.
 
-Follows the approach in `TransientCatalysis/examples`, with the same
-justifications:
+The gradientless (differential-reactor) path. The mechanism is the model-spec
+artifact the caller passes; nothing here knows how many steps it has.
 
-- **The measured CO and O2 traces drive the ODE directly.** Nothing is idealised
-  to a square wave. In the reference notebook, idealising capped the fit at
-  R^2 ~ 0.5, because the real valve switch is not a step and the bed's dispersion
-  smears it further.
-- **Only the CO2 channel is fitted**, related to the per-site rate by one shared,
-  temperature-independent scale factor. That factor is sites-per-total-flow; it
-  has not been measured for this catalyst, so it is estimated rather than
-  assumed.
+- **The measured feed channels drive the ODE directly.** Nothing is idealised to a
+  square wave: a real valve switch is not a step, and the bed's dispersion smears
+  it further.
+- **Only the product channel is fitted**, related to the per-site rate by one
+  shared, temperature-independent scale factor: sites per total molar flow. Its
+  box is centred on the value the record states when it states one
+  (`data.scale_box`), and a campaign may hold it there instead (`scale`).
 - **Parameters are fitted in log10 space.** They span decades, and a linear-space
-  optimiser spends its whole budget on the largest one. This is also why the
-  hub's `lh-two-site` registry entry insists an implementation declare
-  `parameter_transform`.
-- **The multistart seed is derived with `zlib.crc32`, never `hash()`.** Python
-  salts string hashes per process, so `hash()` gives a different multistart --
-  and a different local optimum -- on every run. The reference notebook hit
-  exactly that: R^2 0.813 with one seed against 0.900 with another.
+  optimiser spends its whole budget on the largest one.
+- **Starts follow one rule** (`starts`): deterministic starts, then draws within a
+  declared half-width of the centre, crc32-seeded (never `hash()`, which Python
+  salts per process, so a fit would not reproduce).
+- **A certificate gates every start**: the winner is the minimum over ADMISSIBLE
+  starts only, and a fit with none is refused.
 """
 
 
 from __future__ import annotations
-
-
-import zlib
 
 
 from dataclasses import dataclass, field
@@ -43,38 +38,151 @@ import numpy as np
 from scipy import optimize, stats
 
 
+from tcat_kinetics import data as _data
 from tcat_kinetics import integrate as _int
 from tcat_kinetics import thermo as _thermo
-from tcat_kinetics.data import (  # noqa: F401 -- re-exported: callers still reach these as fit.X
-    CENSORING_TREATMENTS, DEFAULT_LOG10_BOUNDS, LOG10_SCALE_BOUNDS, SCALE_PIN_NAME, Run,
-    _make_residual, constant_bounds, resample,
-)
+from tcat_kinetics.data import SCALE_PIN_NAME, _make_residual, constant_bounds
 from . import derivcheck as _derivcheck
 from . import parallel as _parallel
+from . import starts as _starts
 
 
+#: A parameter within this of a box edge (in its own coordinates: decades for a
+#: log10 constant) is AT ITS BOUND: its column is conditioned on, not estimated.
+#: One tolerance for every path.
+AT_BOUND_TOLERANCE = 1e-3
 
-
-
-
-def physical_log10_scale(catalyst_mass_g, site_density_umol_per_g, total_flow_sccm):
-    """log10 of sites-per-molar-flow, from quantities the manifest records.
-
-    This is what the fitted scale factor should come out near. A large
-    disagreement is a real finding rather than a fit problem: the reference
-    analysis on a different catalyst found a factor of 3.5 between the fitted
-    site count and CO chemisorption, and left it unresolved.
-    """
-    n_sites = catalyst_mass_g * site_density_umol_per_g * 1e-6
-    n_dot = total_flow_sccm / 22414.0 / 60.0
-    if n_sites <= 0 or n_dot <= 0:
-        raise ValueError("catalyst mass, site density, and flow must all be positive")
-    return float(np.log10(n_sites / n_dot))
-
-
-#: A confidence interval wider than this many decades means the datum did not
-#: determine the constant. The reference analysis uses the same criterion.
+#: A 95% half-width wider than this many decades means the data did not determine
+#: the constant.
 IDENTIFIABLE_HALF_WIDTH_DECADES = 0.5
+
+#: The identifiability criterion every path reports, by name.
+IDENTIFIABILITY_CRITERION = (
+    f"estimated (not held), 95% half-width below {IDENTIFIABLE_HALF_WIDTH_DECADES} decades "
+    "in log10 space, and not beyond_linearization (the local quadratic the interval "
+    "stands on describes the residual along that parameter)")
+
+
+def identifiable_flags(half_width, beyond, held) -> list[bool]:
+    """THE identifiability rule: estimated, narrow, and inside the quadratic's validity.
+
+    A narrow interval the rise test refused (`derivcheck.quadratic_validity`) is a
+    linearisation the residual does not support; counting it identifiable claimed
+    exactly the precision the guard exists to withhold.
+    """
+    return [bool(h < IDENTIFIABLE_HALF_WIDTH_DECADES) and not bool(b) and i not in held
+            for i, (h, b) in enumerate(zip(half_width, beyond))]
+
+
+def scale_identifiable(result) -> bool:
+    """The scale's flag by the constants' rule (`identifiable_flags`): fitted, narrow,
+    and inside the quadratic's validity. A held scale is never identifiable."""
+    beyond = list(result.beyond_linearization or [])
+    n_k = len(result.log10_k)
+    scale_beyond = bool(beyond[n_k]) if len(beyond) == n_k + 1 else False
+    stderr = float(result.log10_scale_stderr)
+    return (bool(result.scale_was_free) and np.isfinite(stderr)
+            and bool(1.96 * stderr < IDENTIFIABLE_HALF_WIDTH_DECADES) and not scale_beyond)
+
+
+def held_scale_prior(anchor) -> dict:
+    """The uncertainty a run that HOLDS `anchor`'s fitted scale must carry for it.
+
+    A run fitted at a held scale reports intervals conditional on that value. When
+    the value is an assumption the caller stated (`scale=physical`, a number) that
+    conditionality is the documented contract of every interval here. When it is
+    another fit's ESTIMATE it is not: the constants that only the scale separates
+    from the data (a constant whose effect on the observable is a product with the
+    scale) inherit the anchor's uncertainty in it, and quoting them conditionally
+    reports a precision the campaign never had -- measured on a synthetic campaign,
+    a constant called identifiable at a hundredth of a decade on every held run sat
+    most of a decade from the truth, exactly the distance the anchor's undetermined
+    scale had landed from the true one.
+
+    So the held value carries a variance: the anchor's own when the anchor
+    IDENTIFIED its scale (`scale_identifiable`), otherwise the variance of a uniform
+    distribution over the box the anchor searched (`fitted_scale_box`) -- the anchor
+    established no more than that the scale is in its box, and a uniform box is the
+    proper, maximum-entropy statement of exactly that.
+    """
+    identified = scale_identifiable(anchor)
+    if identified:
+        variance = float(anchor.log10_scale_stderr) ** 2
+        source = "the anchor run's fitted interval"
+    else:
+        lower, upper = _data.fitted_scale_box(anchor.scale_policy)
+        variance = (float(upper) - float(lower)) ** 2 / 12.0
+        source = (f"the anchor run did not identify its scale, so the variance of a uniform "
+                  f"distribution over the box it searched [{float(lower):.3f}, {float(upper):.3f}]")
+    return {"from_run": anchor.label, "anchor_scale_identifiable": bool(identified),
+            "variance": variance, "variance_source": source}
+
+
+def marginal_over_held_scale(jacobian, scale_column, s2, variance, *, unusable_extra=(),
+                             at_bounds=()):
+    """Stderr of the free parameters with a held scale's own variance propagated.
+
+    The Gaussian marginal over a scale whose value is known only to N(held, variance):
+    the scale is returned to the problem as a free column with one prior row,
+    sqrt(s2 / variance) on that column, and the same `guarded_covariance` every path
+    uses reads the result -- so a constant degenerate with the scale inherits the
+    scale's variance and nothing else changes. `variance` inf is the scale free;
+    zero would be the conditional answer and is refused (pass no prior instead).
+    Returns ``(stderr, sensitivity)`` over the FREE parameters (the scale's own entry
+    dropped): the marginal stderr, and d(estimate)/d(log10 scale) at the optimum --
+    how far each estimate moves when the held value moves by a decade (-1 for a
+    constant the observable carries as a product with the scale). The second is what
+    names the combination such a constant stands for (`k2 * scale` on the example),
+    and times the held value's error it is that constant's error.
+    """
+    if not variance > 0.0:
+        raise ValueError(f"held-scale variance must be positive, got {variance!r}")
+    jacobian = np.asarray(jacobian, dtype=float)
+    augmented = np.column_stack([jacobian, np.asarray(scale_column, dtype=float)])
+    prior = np.zeros(augmented.shape[1])
+    prior[-1] = np.sqrt(s2 / variance) if np.isfinite(variance) else 0.0
+    _cov, stderr, _undetermined = _derivcheck.guarded_covariance(
+        np.vstack([augmented, prior]), s2, unusable_extra=unusable_extra, at_bounds=at_bounds)
+    # Gauss-Newton implicit-function sensitivity on the columns the guard kept:
+    # d theta / d s = -(J^T J)^+ J^T j_s, with (J^T J)^+ = cov / s2 on the live directions.
+    conditional, _se, _u = _derivcheck.guarded_covariance(
+        jacobian, s2, unusable_extra=unusable_extra, at_bounds=at_bounds)
+    sensitivity = -(conditional / s2) @ (jacobian.T @ np.asarray(scale_column, dtype=float))
+    return stderr[:-1], sensitivity
+
+
+def apply_held_scale_prior(result, prior, marginal, free_positions, held,
+                           beyond_full) -> None:
+    """Re-read a held-scale run's identifiability on the MARGINAL widths, in place.
+
+    `marginal` is `marginal_over_held_scale`'s (stderr, sensitivity) over the free
+    positions. `identifiable` becomes the rule on the half-widths with the held scale's
+    variance propagated; a constant that passes conditionally and fails marginally is recorded
+    in `conditional_on` as resting on `log10_scale`, which is the reason a reader
+    needs. `log10_k_stderr` and `covariance` stay CONDITIONAL (they are the curvature
+    at the held value, and the Arrhenius slopes, which a common scale offset does not
+    move, are weighted by them); the marginal widths are in `held_scale`."""
+    n_k = len(result.log10_k)
+    stderr_free, sensitivity_free = marginal
+    stderr = np.zeros(n_k + 1)
+    stderr[list(free_positions)] = stderr_free
+    sensitivity = np.zeros(n_k + 1)
+    sensitivity[list(free_positions)] = sensitivity_free
+    conditional = list(result.identifiable)
+    flags = identifiable_flags(1.96 * stderr[:n_k], beyond_full[:n_k], held)
+    names = list(result.constant_names)
+    result.identifiable = flags
+    result.conditional_on = {names[i]: [SCALE_PIN_NAME] for i in range(n_k)
+                             if conditional[i] and not flags[i]}
+    result.held_scale = {**prior, "log10_k_stderr_marginal": [float(v) for v in stderr[:n_k]],
+                         "scale_sensitivity": [float(v) for v in sensitivity[:n_k]],
+                         "identifiable_conditional": [bool(v) for v in conditional]}
+
+
+def at_bounds(x, lower, upper) -> list[int]:
+    """Positions within `AT_BOUND_TOLERANCE` of a box edge."""
+    return [i for i in range(len(x))
+            if min(abs(x[i] - lower[i]), abs(upper[i] - x[i])) < AT_BOUND_TOLERANCE]
 
 
 #: The failures a solve in this package is allowed to have. `least_squares`
@@ -136,7 +244,7 @@ def stalled_at_start(sol, start) -> bool:
 
     On a flat region least_squares meets gtol at its first evaluation and reports
     success, so neither `converged` nor the certificate can tell this from an
-    optimum (tcat-fit#29: a raw seeded draw won the anchor at R^2 -0.39)."""
+    optimum (tcat-fit#29: a raw seeded draw won the anchor at a negative R^2)."""
     nfev = getattr(sol, "nfev", None)
     return (nfev is not None and nfev <= 1) or np.array_equal(np.asarray(sol.x), np.asarray(start))
 
@@ -153,9 +261,9 @@ def flat_at_start(sol, start) -> bool:
     """A start that stalled because the model is flat there, not because it is optimal.
 
     Stalling alone is the WRONG test: a seed at an optimum (an embedding warm start,
-    notebook 05's reversible parent from its irreversible guess) meets gtol at its
+    a reversible parent seeded from its irreversible guess) meets gtol at its
     first evaluation too, and refusing it is a false positive that stopped a
-    notebook of record (2026-11-02). Flatness is what tcat-fit#29's dead starts had
+    study's run of record (2026-11-02). Flatness is what tcat-fit#29's dead starts had
     and an optimum never has."""
     if not stalled_at_start(sol, start):
         return False
@@ -187,8 +295,8 @@ def descent_record(sol, max_nfev, method="least_squares", **extra) -> dict:
     """How the descent that produced a reported optimum stopped.
 
     Without it a budget-terminated fit and a converged one are indistinguishable
-    in an artifact (tcat-campaign-coox#28: the 50-evaluation scoring descent of a
-    reduction ladder decided a verdict, and nothing recorded that it had run out).
+    in an artifact (the 50-evaluation scoring descent of a
+    reduction ladder once decided a verdict, and nothing recorded that it had run out).
     `budget_exhausted` is the status saying the solver stopped on its budget rather
     than on a tolerance; `stop` names which. Reporting only: nothing here is hashed.
     """
@@ -340,7 +448,7 @@ class FitResult:
     newton_residual_max: float = None
     #: scipy's first-order optimality (scaled gradient infinity norm) at the
     #: returned point. A reduction child that refits BELOW its parent's residual
-    #: says the parent stopped short (notebook 5, ratios 0.53-0.92); this is the
+    #: says the parent stopped short (seen at ratios well below one); this is the
     #: number that says so before a child has to.
     optimality: float = None
     #: How many multistarts the admissibility gate refused, of how many ran.
@@ -349,6 +457,33 @@ class FitResult:
     #: shaped the answer and left no trace in the artifact.
     multistart_total: int = 0
     multistart_refused: int = 0
+    #: Every start's fate and the sampling rule (`starts.Tally.as_dict`).
+    starts: dict = field(default_factory=dict)
+    #: How the site-count scale was treated: the policy, the record's physical value
+    #: (or the fields it lacked), the box searched or the value held.
+    scale_policy: dict = field(default_factory=dict)
+    #: Constants whose determination is CONDITIONAL on a held parameter that carries
+    #: uncertainty of its own (today: the anchor's fitted scale), by name -> the held
+    #: parameters it rests on. Each is identifiable at the held value and not once
+    #: that value's variance is propagated, so it is NOT counted identifiable.
+    conditional_on: dict = field(default_factory=dict)
+    #: On a run that held another fit's scale: where the value came from, the
+    #: variance propagated for it and why, the marginal stderr per constant, the
+    #: conditional flags, and each constant's sensitivity to the held value
+    #: (`held_scale_prior`, `apply_held_scale_prior`). Empty when
+    #: the scale was fitted here or held as a stated assumption.
+    held_scale: dict = field(default_factory=dict)
+    #: The integrator that ran (its hashed name), read from the call, not stamped.
+    solver: str = None
+    #: The measured channels the objective scored, read from the run.
+    channels: tuple = ()
+    #: The gas the gradientless objective compares the predicted rate against (the
+    #: run's `observed_species`), read from the run; None where the objective is the
+    #: bed's several outlet channels (`channels` says which).
+    observed_species: str = None
+    #: Error-controlled solvers only: the steps the controller rejected at the
+    #: optimum. Cost, not failure; the certificate is `newton_residual_max`.
+    rejected_steps: float = None
     #: Closure-derived constants, one dict per derived slot (see
     #: thermo.derived_constants_report). Computed, not fitted -- and reported
     #: with BOTH uncertainty contributions, the fit's and the tables', because
@@ -411,6 +546,16 @@ class FitResult:
             "optimality": (float(self.optimality) if self.optimality is not None else None),
             "multistart_total": int(self.multistart_total),
             "multistart_refused": int(self.multistart_refused),
+            "starts": dict(self.starts),
+            "scale_policy": dict(self.scale_policy),
+            "conditional_on": {str(k): list(v) for k, v in self.conditional_on.items()},
+            **({"held_scale": dict(self.held_scale)} if self.held_scale else {}),
+            "solver": self.solver,
+            "channels": list(self.channels),
+            **({"observed_species": self.observed_species}
+               if self.observed_species is not None else {}),
+            **({"rejected_steps": float(self.rejected_steps)}
+               if self.rejected_steps is not None else {}),
             "descent": dict(self.descent),
             "message": self.message,
         }
@@ -439,8 +584,14 @@ def _run_problem(mech, run, censoring, solver, held_values, free_positions):
     def jac_np(free):
         return np.asarray(jac_fn(pack(free)))[:, free_positions]
 
+    def column_np(full, position):
+        """d residual / d parameter `position` at the full vector, one forward pass."""
+        tangent = jnp.zeros(len(held_values)).at[position].set(1.0)
+        _r, out = jax.jvp(residual_fn, (jnp.asarray(full, dtype=float),), (tangent,))
+        return np.asarray(out)
+
     return SimpleNamespace(predict=predict, residual_fn=residual_fn, newton_worst=newton_worst,
-                           pack=pack, residual_np=residual_np, jac_np=jac_np)
+                           pack=pack, residual_np=residual_np, jac_np=jac_np, column_np=column_np)
 
 
 def _descend_start(problem, unit):
@@ -465,7 +616,7 @@ def _descend_start(problem, unit):
 
 def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
             x0=None, max_nfev=400, pins=None, censoring="ignore", solver=None,
-            guards=True, simultaneous_options=None):
+            guards=True, simultaneous_options=None, scale_bounds=None, held_scale=None):
     """Fit one mechanism to one run. Returns a FitResult.
 
     ``solver="collocation-simultaneous"`` routes the whole call to the
@@ -484,7 +635,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     `fix_log10_scale` holds the scale factor at a value fitted elsewhere -- used
     to fit an anchor temperature first and then refit the others with the shared
     factor held, which is what makes the constants comparable across
-    temperatures.
+    temperatures. A free scale is searched in `scale_bounds`, by default
+    `data.scale_box(run.physical_log10_scale)`: centred on the value the record
+    states, the fixed default box when it states none.
 
     `pins` holds a parameter at a stated log10 value, keyed by CONSTANT NAME
     (or `SCALE_PIN_NAME`, or a position -- see `resolve_pins`). It exists for
@@ -498,12 +651,15 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     the held set belongs to this fit, and the artifact records which parameters
     were held so the conditionality travels with the numbers.
 
-    NOTE for the tool integration: these fits are driven from pipeline and
-    notebook scripts, not from the hashed CLI. A pin changes the fitted
-    quantity, so when `tools.py` grows a pins parameter it must be HASHED like
-    any other -- see fragile point 2. Until then the FitResult carries
-    `pinned` by name and value, which keeps the provenance visible even though
-    it is not yet in the artifact id.
+    `held_scale` (a `held_scale_prior` dict) says the held `fix_log10_scale` is
+    another fit's ESTIMATE with a variance, not an assumption: identifiability is
+    then read on the marginal widths with that variance propagated
+    (`apply_held_scale_prior`). Ignored when the scale is free or guards are off.
+
+    `pins` is a library argument, not a tool parameter: the CLI holds nothing but
+    the scale (`scale`). A pin changes the fitted quantity, so if the tool ever
+    takes pins it must HASH them; the FitResult carries `pinned` by name and value
+    either way.
     """
     # The simultaneous name is compared as a string on purpose: `simultaneous`
     # imports this module, so importing it here at the top would be circular,
@@ -514,18 +670,22 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         return _sd.fit_run_simultaneous_differential(
             mech, run, seed_label=seed_label, n_multistart=n_multistart,
             fix_log10_scale=fix_log10_scale, x0=x0, max_nfev=max_nfev, pins=pins,
-            censoring=censoring, guards=guards, **(simultaneous_options or {}))
+            censoring=censoring, guards=guards, held_scale=held_scale,
+            **(simultaneous_options or {}))
     if simultaneous_options:
         raise ValueError(
             f"simultaneous_options {sorted(simultaneous_options)} were passed under the "
             f"marching solver {solver or _int.DEFAULT_SOLVER!r}, which would ignore them; a "
-            "hashed knob must be READ (fragile 47)")
+            "hashed knob must be READ")
     n_k = mech.n_constants
+    solver = solver or _int.DEFAULT_SOLVER
 
     free_scale = fix_log10_scale is None
     kb = constant_bounds(mech)
-    lo = np.concatenate([kb[:, 0], [LOG10_SCALE_BOUNDS[0]]])
-    hi = np.concatenate([kb[:, 1], [LOG10_SCALE_BOUNDS[1]]])
+    physical = getattr(run, "physical_log10_scale", None)
+    box = tuple(scale_bounds) if scale_bounds is not None else _data.scale_box(physical)
+    lo = np.concatenate([kb[:, 0], [box[0]]])
+    hi = np.concatenate([kb[:, 1], [box[1]]])
 
     pins = resolve_pins(mech, pins, scale_position=n_k)
     if not free_scale:
@@ -543,29 +703,22 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     n_free = len(free_positions)
     bounds = (lo[free_positions], hi[free_positions])
 
-    # crc32, not hash(): Python salts str hashes per process, so hash() would
-    # give a different multistart -- and a different local optimum -- on every
-    # run. Reproducibility of a fit is not negotiable.
-    #
     # The mechanism's id is part of the seed, so two mechanisms fitted to one run
-    # explore different starts. Sharing them would couple the comparison to an
+    # explore different starts: sharing them would couple the comparison to an
     # arbitrary common draw.
     seed_text = seed_label or f"{mech.spec_id}:{run.label}"
-    rng = np.random.default_rng(zlib.crc32(seed_text.encode()))
-
-    starts = []
+    deterministic = []
     if x0 is not None:
         # One vector or a list of them: every deterministic start is tried
-        # before any random one, and the best result across all of them wins.
-        x0_list = [x0] if np.ndim(x0) == 1 else list(x0)
-        for entry in x0_list:
+        # before any drawn one, and the best result across all of them wins.
+        for entry in ([x0] if np.ndim(x0) == 1 else list(x0)):
             seed_vector = np.asarray(entry, dtype=float)
             if len(seed_vector) == n_k + 1:
                 seed_vector = seed_vector[free_positions]
-            starts.append(np.clip(seed_vector[:n_free], lo[free_positions],
-                                  hi[free_positions]))
-    while len(starts) < n_multistart:
-        starts.append(rng.uniform(lo[free_positions], hi[free_positions]))
+            deterministic.append(seed_vector[:n_free])
+    starts = _starts.draw(lo[free_positions], hi[free_positions], n_multistart, seed_text,
+                          deterministic=deterministic)
+    tally = _starts.Tally(tried=len(starts))
 
     best = None
     failures = []
@@ -584,6 +737,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
             # different reason is a bug, and swallowing both identically lets
             # the second masquerade as the first.
             failures.append(f"start {i}: {payload}")
+            tally.failed += 1
             continue
         sol, certificate = payload
         # The cost a winner is chosen by: exactly rounded, so it does not depend
@@ -591,21 +745,22 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         sol.cost = 0.5 * _parallel.sum_of_squares(sol.fun)
         if not np.isfinite(sol.cost):
             failures.append(f"start {i}: non-finite cost")
+            tally.failed += 1
             continue
         # THE CONVERGENCE CERTIFICATE IS A GATE, NOT A FOOTNOTE.
         #
         # An unconverged trajectory is not a solution of the equations, and it
         # is FREE TO FIT THE DATA BETTER than any solution can -- so an
         # optimiser that is not told otherwise will hunt for one. Measured
-        # 2026-09-04 on B29 at the reported per-temperature optima under the
-        # 6x6 budget: worst residuals of 9.06 / 3.8e-2 / 1.33 / 8.45 at
-        # 186-210 C against a 1e-6 threshold, and at 186 C the unconverged
-        # point's RSS sat 11.8% BELOW the converged one at the same constants.
+        # 2026-09-04 at the per-temperature optima of a real campaign under the
+        # 6x6 budget: worst residuals orders of magnitude above the 1e-6
+        # threshold, with an unconverged point's RSS sitting well BELOW the
+        # converged one at the same constants.
         # The certificate was computed and recorded at the winner and gated
-        # nothing, which is how four of five published temperatures came to
+        # nothing, which is how most of the reported temperatures came to
         # rest on trajectories that do not solve the model.
         #
-        # The axial/PSU chain has taken the minimum over ADMISSIBLE starts
+        # The axial chain has taken the minimum over ADMISSIBLE starts
         # since 2026-09-03 (`certificate_is_admissible`); this is the same rule
         # on the path that lacked it.
         if not np.isfinite(certificate) or certificate > _int.NEWTON_ADMISSIBLE:
@@ -615,6 +770,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
                 "trajectory is not a solution of the model and its lower cost "
                 "is not evidence about the constants")
             inadmissible.append((certificate, sol))
+            tally.refused += 1
             continue
         sol.stalled_at_start = stalled_at_start(sol, start)
         sol.flat_at_start = flat_at_start(sol, start)
@@ -624,23 +780,20 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
             best = sol
 
     if best is None:
-        if inadmissible:
-            # Named separately: "every start failed to integrate" and "every
-            # start converged to a non-solution" need different fixes, and
-            # reporting them identically sends the reader to the wrong one.
-            worst = min(c for c, _s in inadmissible)
-            raise RuntimeError(
-                f"{mech.spec_id} on {run.label}: all {len(starts)} multistarts "
-                f"reached INADMISSIBLE trajectories -- the best worst-residual "
-                f"was {worst:.3g} against a {_int.NEWTON_ADMISSIBLE:g} "
-                "threshold. The implicit solve is not converging at these "
-                "constants; raise the solver's Newton budget rather than the "
-                "tolerance.\n  " + "\n  ".join(failures))
-        raise RuntimeError(
-            f"{mech.spec_id} on {run.label}: all {len(starts)} multistarts failed:\n  "
-            + "\n  ".join(failures)
-        )
+        # "Every start failed to integrate" and "every start converged to a
+        # non-solution" need different fixes; the refusal names which.
+        tally.reasons = failures
+        raise _starts.refuse(f"{mech.spec_id} on {run.label}", tally)
 
+    scale_policy = {
+        "policy": "fitted" if n_k not in pins else "held",
+        "physical_log10_scale": physical,
+        **({"record_missing": list(getattr(run, "scale_missing", ()))} if physical is None else {}),
+        **({"bounds": [float(box[0]), float(box[1])],
+            "centred_on": "physical" if (scale_bounds is None and physical is not None)
+            else ("given" if scale_bounds is not None else "default box")}
+           if n_k not in pins else {"held_at": float(pins[n_k])}),
+    }
     resid = best.fun
     n, p_count = len(resid), len(best.x)
     dof = max(n - p_count, 1)
@@ -655,6 +808,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         unguarded = _unguarded_result(mech, run, best, starts, inadmissible, pins, slot_names,
                                       pack, _predict, newton_worst, resid, n_k, free_positions,
                                       censoring)
+        unguarded.starts, unguarded.scale_policy, unguarded.solver = tally.as_dict(), scale_policy, solver
+        unguarded.channels = (run.observed_species,)
+        unguarded.observed_species = run.observed_species
         unguarded.descent = descent_record(best, max_nfev, stalled_at_start=bool(best.stalled_at_start),
                                            flat_at_start=bool(best.flat_at_start),
                                            multistart_stalled=int(n_stalled),
@@ -665,8 +821,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     audit = _derivcheck.audit_jacobian(residual_np, np.asarray(best.x),
                                        np.asarray(best.jac), evaluate=evaluate)
     lo_f, hi_f = lo[free_positions], hi[free_positions]
-    active = [i for i in range(p_count)
-              if min(abs(best.x[i] - lo_f[i]), abs(hi_f[i] - best.x[i])) < 1e-3]
+    active = at_bounds(best.x, lo_f, hi_f)
     refused_columns = list(audit.unusable_columns
                            if audit.verdict != "unverifiable" else range(p_count))
     cov, stderr, _undetermined = _derivcheck.guarded_covariance(
@@ -675,9 +830,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         # `fd-fallback`, where the AD Jacobian has been DISCARDED: refusing a
         # column there because the tangent nobody is using could not be
         # certified over-refuses, and it silently skips the runaway columns that
-        # ARE in the matrix being inverted. Measured 2026-09-02 on B29 186 C:
-        # the shipped wiring left 4 of 9 constants with a finite interval where
-        # this leaves 8, and its refusal set was decided by a ratio test that
+        # ARE in the matrix being inverted. Measured 2026-09-02 on a real run:
+        # the shipped wiring left under half the constants with a finite interval
+        # where this leaves nearly all, and its refusal set was decided by a ratio test that
         # degenerates when AD and FD are simply unrelated -- which is the
         # gradientless path's normal condition, not an edge case.
         unusable_extra=refused_columns)
@@ -715,7 +870,7 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
     # custom_root, measured 2026-09-29), so the exact Hessian of the objective
     # is one more pass, and derivcheck.curvature_certificate reads it against
     # the Gauss-Newton one the covariance is built from. Recorded, not gated:
-    # the first B29 re-run measures it.
+    # the first re-run on real data measures it.
     curvature = _curvature_report(residual_fn, pack, best.x, audit.jacobian, s2,
                                   slot_names_free, refused_columns, active)
 
@@ -778,10 +933,9 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         message=str(best.message),
         # A held parameter is never identifiable: its stderr is zero because it
         # was not estimated, and reading that zero as a tight interval reports
-        # an assumption as a measurement -- which is precisely the claim the
-        # M9 milestone is counted in.
-        identifiable=[bool(h < IDENTIFIABLE_HALF_WIDTH_DECADES) and i not in pins
-                      for i, h in enumerate(half_width)],
+        # an assumption as a measurement -- in precisely the flag a count of
+        # identified constants is read from. Nor is one the rise test refused.
+        identifiable=identifiable_flags(half_width, full_beyond[:n_k], pins),
         jacobian_source=audit.jacobian_source,
         derivative_audit={**audit.as_dict(), "curvature": curvature},
         beyond_linearization=[bool(v) for v in full_beyond],
@@ -792,11 +946,23 @@ def fit_run(mech, run, *, seed_label=None, n_multistart=6, fix_log10_scale=None,
         optimality=float(best.optimality),
         multistart_total=len(starts),
         multistart_refused=len(inadmissible),
+        starts=tally.as_dict(),
+        scale_policy=scale_policy,
+        solver=solver,
+        channels=(run.observed_species,),
+        observed_species=run.observed_species,
         descent=descent_record(best, max_nfev, stalled_at_start=bool(best.stalled_at_start),
                                            flat_at_start=bool(best.flat_at_start),
                                            multistart_stalled=int(n_stalled),
                                            multistart_flat=int(n_flat)),
     )
+    if held_scale is not None and n_k in pins:
+        # The scale column is AD whatever the audit's verdict: the scale multiplies
+        # the predicted rate, so its column is the prediction times ln 10, exactly.
+        marginal = marginal_over_held_scale(
+            audit.jacobian, problem.column_np(pack(best.x), n_k), s2, held_scale["variance"],
+            unusable_extra=refused_columns, at_bounds=active)
+        apply_held_scale_prior(result, held_scale, marginal, free_positions, pins, full_beyond)
     if mech.derived_names:
         result.derived_constants = _thermo.derived_constants_report(mech, result)
     return result
@@ -857,8 +1023,8 @@ def refuse_unusable_anchor(mech, run, anchor) -> None:
 
     The anchor's log10_scale is held on every other run and its constants seed
     their warm starts, so a dead anchor sets the whole campaign quietly
-    (tcat-fit#29: a stalled anchor at R^2 -0.39 pinned its scale onto four runs
-    that all reported `converged`). R^2 <= 0 is no better than the mean of the
+    (tcat-fit#29: a stalled anchor at a negative R^2 pinned its scale onto the
+    other runs, which all reported `converged`). R^2 <= 0 is no better than the mean of the
     data, which no anchor can be allowed to be; a FLAT winner means every
     admissible start sat where the model does not respond. A winner that stalled
     at an optimum (a seeded anchor) is not refused: that was the false positive of
@@ -877,12 +1043,58 @@ def refuse_unusable_anchor(mech, run, anchor) -> None:
             "anchor (`seeds`, a warm-start fit), raise multistart, or choose another anchor.")
 
 
+#: The site-count scale policies a campaign may ask for (`fit_campaign(scale=...)`);
+#: a number is the third form, a log10 value held on every run.
+SCALE_POLICIES = ("fitted", "physical")
+
+
+def resolve_scale(scale) -> tuple[str, float | None]:
+    """``("fitted", None)``, ``("physical", None)`` or ``("value", log10)`` from the
+    `scale` parameter; a ValueError naming the field otherwise."""
+    if scale is None or scale == "fitted":
+        return "fitted", None
+    if scale == "physical":
+        return "physical", None
+    try:
+        value = float(scale)
+    except (TypeError, ValueError):
+        raise ValueError(f"scale must be 'fitted', 'physical' or a log10 value, got {scale!r}") from None
+    if not np.isfinite(value):
+        raise ValueError(f"scale must be finite, got {scale!r}")
+    return "value", value
+
+
+def held_scales(runs, scale) -> list | None:
+    """Per run, the log10 scale a `physical` or numeric policy HOLDS, or None under
+    `fitted`. `physical` is refused for a run whose record lacks a quantity, naming it."""
+    policy, value = resolve_scale(scale)
+    if policy == "fitted":
+        return None
+    if policy == "value":
+        return [value] * len(runs)
+    out = []
+    for run in runs:
+        physical = getattr(run, "physical_log10_scale", None)
+        if physical is None:
+            raise ValueError(
+                f"scale=physical needs the physical site-count scale of {run.label}, and its "
+                f"record does not state {list(getattr(run, 'scale_missing', ())) or 'it'}")
+        out.append(float(physical))
+    return out
+
+
 def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
                  censoring="ignore", seeds=None, solver=None, guards=True,
-                 simultaneous_options=None):
+                 simultaneous_options=None, scale="fitted"):
     """Fit one mechanism to every run, sharing one site-count scale factor.
 
-    The anchor run is fitted with the scale free; the others are then refitted
+    `scale` is the policy (`resolve_scale`): `fitted` (the default) fits it at the
+    anchor in a box centred on the record's physical value where the record states
+    one; `physical` holds every run at its own record's physical value; a number
+    holds every run at that log10 value. Under a held policy the runs are fitted
+    independently of the anchor's scale and `shared_log10_scale` is the anchor's.
+
+    Under `fitted` the anchor run is fitted with the scale free; the others are then refitted
     with it held and warm-started from the nearest already-fitted temperature.
     Warm-starting matters: a cold multistart at every temperature produces
     constants that jump around for optimiser reasons rather than physical ones,
@@ -904,13 +1116,21 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
         # fit, so it is where the shared scale factor is best determined.
         anchor_index = int(np.argmax([r.temperature_K for r in runs]))
 
+    held = held_scales(runs, scale)
+    policy, _value = resolve_scale(scale)
+
+    def _held(i):
+        return None if held is None else held[i]
+
     anchor = fit_run(mech, runs[anchor_index],
                      x0=None if seeds is None else [seeds[anchor_index]],
-                     n_multistart=n_multistart,
+                     n_multistart=n_multistart, fix_log10_scale=_held(anchor_index),
                      max_nfev=max_nfev, censoring=censoring, solver=solver, guards=guards,
                      simultaneous_options=simultaneous_options)
+    anchor.scale_policy = {**(getattr(anchor, "scale_policy", None) or {}), "policy": policy}
     refuse_unusable_anchor(mech, runs[anchor_index], anchor)
     results = {anchor_index: anchor}
+    anchor_prior = held_scale_prior(anchor) if (held is None and guards) else None
 
     order = sorted(range(len(runs)),
                    key=lambda i: abs(runs[i].temperature_K - runs[anchor_index].temperature_K))
@@ -919,55 +1139,23 @@ def fit_campaign(mech, runs, *, anchor_index=None, n_multistart=6, max_nfev=400,
             continue
         done = list(results)
         nearest = min(done, key=lambda j: abs(runs[j].temperature_K - runs[i].temperature_K))
-        warm = np.concatenate([results[nearest].log10_k, [anchor.log10_scale]])
+        fixed = anchor.log10_scale if held is None else held[i]
+        warm = np.concatenate([results[nearest].log10_k, [fixed]])
         x0 = [warm] if seeds is None else [warm, seeds[i]]
         results[i] = fit_run(
-            mech, runs[i], x0=x0, fix_log10_scale=anchor.log10_scale,
+            mech, runs[i], x0=x0, fix_log10_scale=fixed,
             n_multistart=max(2, n_multistart // 2), max_nfev=max_nfev,
             censoring=censoring, solver=solver, guards=guards,
             simultaneous_options=simultaneous_options,
+            # The anchor's scale is an ESTIMATE; a stated one (physical, a value) is
+            # an assumption and carries none.
+            held_scale=anchor_prior,
         )
+        results[i].scale_policy = {
+            **(getattr(results[i], "scale_policy", None) or {}), "policy": policy,
+            **({"held_from": "the anchor run's fitted scale"} if held is None else {})}
 
     return [results[i] for i in range(len(runs))], anchor.log10_scale
-
-
-def compare(results_by_spec):
-    """Rank fitted mechanisms against each other on the same data.
-
-    Comparison is the point of making mechanisms artifacts, so it is a first-class
-    function rather than something each caller reimplements.
-
-    Reported per mechanism: pooled R^2, total residual sum of squares, free
-    parameter count, and both AIC and BIC. The information criteria matter here
-    because a mechanism with more free constants will essentially always fit
-    better, and reporting R^2 alone would make "add another reversible step" look
-    like progress every time.
-    """
-    rows = []
-    for spec_id, results in results_by_spec.items():
-        if not results:
-            continue
-        n = sum(r.n_points for r in results)
-        rss = sum(r.residual_sum_of_squares for r in results)
-        n_params = len(results[0].log10_k) + 1
-        pooled_r2 = float(np.mean([r.r_squared for r in results]))
-        aic = n * np.log(max(rss, 1e-300) / n) + 2 * n_params
-        bic = n * np.log(max(rss, 1e-300) / n) + n_params * np.log(n)
-        rows.append({
-            "spec_id": spec_id,
-            "n_free_parameters": n_params,
-            "mean_r_squared": pooled_r2,
-            "n_points": n,
-            "aic": float(aic),
-            "bic": float(bic),
-            "identifiable_at_anchor": int(sum(
-                max(results, key=lambda r: r.temperature_K).identifiable
-            )),
-        })
-    rows.sort(key=lambda row: row["bic"])
-    for rank, row in enumerate(rows, start=1):
-        row["rank_by_bic"] = rank
-    return rows
 
 
 def arrhenius(results, constant_index):
@@ -1018,126 +1206,3 @@ def arrhenius(results, constant_index):
         "n_temperatures": len(rows),
         "nonzero_at_95": bool(abs(ea) > t_crit * ea_se),
     }
-
-
-#: Values `estimability` may take on a fit. Absence means `none`, which is the
-#: behaviour every fit had before 2026-09-03 -- so nothing already minted
-#: changes meaning. `magnitude-break` is Yao's prior-free cutoff on the
-#: orthogonalisation ranking; the MSE subset criterion is deliberately NOT
-#: offered here, because it needs an honest PRIOR and this campaign has one only
-#: at 186 C (see `pipeline/offline_chain.py`), and taking nominals from the
-#: fitted optimum makes its bias term identically zero.
-ESTIMABILITY_RULES = ("none", "magnitude-break")
-
-
-def rank_at(mech, run, at, *, censoring="ignore"):
-    """Rank this run's constants by orthogonalised sensitivity, at its optimum.
-
-    The ranking is taken on the AUDITED Jacobian, never the raw one. A ranking
-    is an ordering of sensitivity columns, and a Jacobian that is wrong in its
-    soft directions -- which is exactly where the tail of a ranking lives --
-    would order the parameters by the derivative's error rather than by the
-    data's information.
-
-    Returns ``(audit, RankResult)``. The scale slot is included: whether the
-    CO2 record can move the site count off what was weighed out is one of the
-    questions worth asking, not a foregone conclusion.
-    """
-    from . import estimability as _es
-
-    _predict, residual_fn, _newton = _make_residual(mech, run, censoring)
-    # `at` is either a full parameter vector or anything carrying `log10_k` and
-    # `log10_scale` -- a FitResult, or a report.json run block read back out of
-    # the store. Taking the vector directly is what lets a notebook rank a fit
-    # it loaded rather than one it holds in memory.
-    if hasattr(at, "log10_k"):
-        theta = np.concatenate([np.asarray(at.log10_k, dtype=float),
-                                [float(at.log10_scale)]])
-    elif isinstance(at, dict):
-        theta = np.concatenate([np.asarray(at["log10_k"], dtype=float),
-                                [float(at["log10_scale"])]])
-    else:
-        theta = np.asarray(at, dtype=float)
-    if len(theta) != mech.n_constants + 1:
-        raise ValueError(
-            f"{run.label}: ranking needs {mech.n_constants + 1} values "
-            f"(constants plus the scale), got {len(theta)}")
-    residual_np = lambda v: np.asarray(residual_fn(jnp.asarray(v)))
-    jac_fn = jax.jit(jax.jacfwd(residual_fn))
-    audit = _derivcheck.audit_jacobian(residual_np, theta,
-                                       np.asarray(jac_fn(jnp.asarray(theta))))
-    names = list(mech.constant_names) + [SCALE_PIN_NAME]
-    return audit, _es.rank_parameters(audit.jacobian, names)
-
-
-def fit_run_estimable(mech, run, *, rule="magnitude-break", censoring="ignore",
-                      log=None, x0=None, **kwargs):
-    """Fit, ask what this run can actually estimate, then refit only that.
-
-    Three steps, and the middle one is the point: fit everything, rank the
-    constants on the audited Jacobian at that optimum, and cut the ranking where
-    it falls off. The constants below the cut are HELD -- removed from the
-    optimisation vector -- and refitted around.
-
-    **What the held constants are held AT, and why it is not a prior.** They are
-    held at the full fit's own values. That is not a Bayesian prior and is not
-    claimed to be one; it is the standard estimability practice of holding a
-    parameter the data cannot move at its current best guess. It is safe HERE
-    precisely because the rule is `magnitude-break`, which reads only the
-    ranking and needs no nominals -- the trap recorded in CLAUDE.md, where
-    nominals taken from the optimum make the MSE criterion's bias term
-    identically zero and answer k=1 every time, applies to `select_subset` and
-    is why that rule is not offered.
-
-    A held constant is reported with zero stderr and `identifiable=False`, so it
-    can never be counted as an identification: that distinction is the one M9 is
-    stated in.
-
-    Returns ``(FitResult, decision)``.
-    """
-    from . import estimability as _es
-
-    if rule not in ESTIMABILITY_RULES:
-        raise ValueError(f"estimability rule must be one of {ESTIMABILITY_RULES}, "
-                         f"got {rule!r}")
-    say = log or (lambda _s: None)
-    # `x0` seeds the FULL fit only. The refit is always started at whatever
-    # optimum that reached -- passing a start for it would let the subspace fit
-    # begin somewhere the full fit never was, and then a lower RSS would be the
-    # optimiser talking rather than the subset.
-    full = fit_run(mech, run, censoring=censoring, x0=x0, **kwargs)
-    if rule == "none":
-        return full, {"rule": "none"}
-
-    audit, ranking = rank_at(mech, run, full, censoring=censoring)
-    broken = _es.magnitude_break(ranking)
-    k = broken["k_cutoff"]
-    estimated = list(ranking.ranked_names[:k])
-    names = list(mech.constant_names) + [SCALE_PIN_NAME]
-    values = np.concatenate([np.asarray(full.log10_k, dtype=float),
-                             [float(full.log10_scale)]])
-    held = {n: float(values[names.index(n)]) for n in names if n not in estimated}
-    say(f"{run.label}: ranking {ranking.ranked_names}; cut at k={k} "
-        f"(gap {broken['k_gap']}, ratio {broken['gap_ratio']:.1f}x); "
-        f"holding {sorted(held)}")
-
-    # Started at the full fit's optimum: the held constants are already there,
-    # so this is a refit in a subspace through the point the full fit reached,
-    # never a cold search that could land somewhere unrelated and make the
-    # subset look worse than it is.
-    fix_scale = held.pop(SCALE_PIN_NAME, None)
-    refit = fit_run(mech, run, censoring=censoring, pins=held,
-                    fix_log10_scale=fix_scale, x0=[values], **kwargs)
-    decision = {
-        "rule": rule,
-        "ranking": ranking.as_dict(),
-        "magnitude_break": broken,
-        "estimated": estimated,
-        "held": sorted(set(names) - set(estimated)),
-        "jacobian_source": audit.jacobian_source,
-        "r_squared_full": float(full.r_squared),
-        "r_squared_subset": float(refit.r_squared),
-    }
-    return refit, decision
-
-

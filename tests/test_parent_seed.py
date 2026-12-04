@@ -2,7 +2,7 @@
 
 A rung that stops `parent-not-optimal` writes `parent-seed.json` in the shape of a
 fit report's anchor; tcat-fit reads it with the anchor's own code, so the parent
-refit's provenance cites the rung (tcat-campaign-coox#28; PI, 2026-10-12).
+refit's provenance cites the rung (2026-10-12).
 """
 
 from __future__ import annotations

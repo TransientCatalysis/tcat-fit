@@ -8,8 +8,7 @@ dicts `integrate._compile_kinetic_part` reads, term for term -- into one NLP in
 which every collocation value of every coverage and the rate constants are
 solved together. There is no inner integration, and the algebra of a reduction
 -- an equilibrium relation, a rational rate law -- is more constraint rows
-rather than a different integrator. That is what `SIMULTANEOUS-HANDOFF.md`
-asks for.
+rather than a different integrator.
 
 THREE LAYERS, so that the solver is a choice and not the definition:
 
@@ -30,18 +29,18 @@ solution) and the covariance never read a backend's own evaluator.
 
 WHAT HOLDS AT EVERY POINT. Closed constants are affine expressions of the free
 ones; the vacancy is `1 - sum theta` (or `exp(z)` with `z` an algebraic, for a
-lumped step, fragile 52); an equilibrated step's rate is an algebraic pinned by
-its relation at every collocation point (fragile 51). The system is SQUARE in
+lumped step); an equilibrated step's rate is an algebraic pinned by
+its relation at every collocation point. The system is SQUARE in
 the free trajectory variables, which the implicit-function covariance relies
 on. Gas `y(t)` is data at the collocation points (the linear interpolant of the
 run's grid), and the observable is `scale * production` at each measurement's
 own stamp through per-element Lagrange blocks.
 
 THE CERTIFICATE IS WRITTEN ON EVERY SOLVE, by the reference evaluator, and it
-GATES the multistart (min over admissible starts, fragile 35/47; refusals
-counted, 48). A marching re-verification at the optimum is reported beside it.
+GATES the multistart (min over admissible starts; refusals
+counted). A marching re-verification at the optimum is reported beside it.
 
-WHAT WAS MEASURED (2026-09-29, `LESSONS.md`), because it decides the defaults:
+WHAT WAS MEASURED (2026-09-29), because it decides the defaults:
 on the 201-point synthetic run (1.1k variables) Ipopt with its sparse exact
 Hessian and MUMPS reaches the shooting fit's basin floor in ~1 s from most
 starts, where pounce's limited-memory interior point crawls (2000 iterations,
@@ -56,17 +55,16 @@ from data its own model generated: on an abrupt square wave the backward-Euler
 observation differs from the collocation prediction by ~18% of the peak at
 every front, and fitting that biases k_2 by half a decade.
 
-Rules this file answers to: fragile 2 (every knob hashed and READ), 3 (no
-print), 16/23 (a covariance off the columns the guard kept; an active bound is
-an infinite interval), 19 (every interval conditional), 21 (warm fills from a
-marching trajectory), 22 (`SOLVER_OPTIONS` is a constant of the name), 45
-(check vector lengths where a slot is read), 48 (decisions leave a trace).
+Rules this file answers to: every knob hashed and READ; no print; a covariance
+off the columns the guard kept, with an active bound an infinite interval; every
+interval conditional; warm fills from a marching trajectory; `SOLVER_OPTIONS` a
+constant of the name; vector lengths checked where a slot is read; decisions
+leave a trace.
 """
 
 from __future__ import annotations
 
 import time
-import zlib
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -79,6 +77,8 @@ from tcat_kinetics import thermo as _thermo
 from . import collocation as _col
 from . import derivcheck as _derivcheck
 from . import fit as _fit
+from . import parallel as _parallel
+from . import starts as _starts
 from .simultaneous import (  # noqa: F401 -- shared by import, never copied
     DEFAULT_ELEMENT_S, DEFAULT_NCP, LN10, PIN_HALF_WIDTH, SOLVER_NAME, SOLVER_OPTIONS,
     _flat_offsets, _require_discopt, solve,
@@ -128,7 +128,7 @@ CERTIFICATE_ADMISSIBLE = _int.NEWTON_ADMISSIBLE
 #: a fit whose Jacobian is the implicit-function tangent of the collocation
 #: system. Not one of the marching audit's verdicts: finite differences of an
 #: NLP optimum measure the solver's tolerance at 0.01-0.03 decade steps, the
-#: 1/h artefact of fragile 42, so the applicable audit is the two-guards
+#: 1/h artefact of differencing a tolerance, so the applicable audit is the two-guards
 #: equality (`_check_two_guards`) and the IFT's own consistency at the solved
 #: point. `tcat-reduce._load_evidence` accepts any value but None/"none".
 JACOBIAN_SOURCE = "kkt-ift"
@@ -147,9 +147,9 @@ def check_supported(mech, censoring: str = "ignore") -> None:
     if censoring != "ignore":
         raise ValueError(
             f"censoring={censoring!r} puts a kink (max(0, model - bound)) in a "
-            f"smooth NLP; the {SOLVER_NAME} solver refuses it. On this data the "
-            "one-sided treatment is bit-identical to ignore (the measured null in "
-            "CLAUDE.md task 4); use the shooting solvers where it is not.")
+            f"smooth NLP; the {SOLVER_NAME} solver refuses it. Where the bound is "
+            "zero and the model never goes below it, the one-sided treatment is "
+            "identical to ignore; use the shooting solvers where it is not.")
     lumped = any(s["rate_sites"] < 0 for s in mech.steps)
     if mech.equilibrated_steps and lumped:
         # The same refusal `integrate.compile_integrator` makes, in its words.
@@ -209,11 +209,11 @@ def step_factors(step, theta, vac_pow, y_at, gas_index):
     multiplies by `k[forward_index]` / `k[reverse_index]`, and the ones
     `compile_dae_rhs.constraint` compares through `K`. `vac_pow(p)` is the
     vacancy to the power p: `theta_v ** p` on the mass-action path and
-    `exp(p * z)` when the vacancy is carried as `z = ln theta_v` (fragile 52),
+    `exp(p * z)` when the vacancy is carried as `z = ln theta_v`,
     so a NEGATIVE `rate_sites` never divides.
 
     Returned separately from the constants so a later reparameterisation
-    (`eps_i r_i = K_i Pf - Pr`, handoff Stage 3) composes from the same
+    (`eps_i r_i = K_i Pf - Pr`) composes from the same
     factors this transcription is validated on.
     """
     pf = None
@@ -424,7 +424,7 @@ def transcribe(mech, run, *, k_lin, scale_expr, model, boundaries, ncp=DEFAULT_N
                        element_boundaries=boundaries)
     dae = DAEBuilder(model, cs)
 
-    # Fragile 51: branch on the equilibrated steps FIRST, before any slot read.
+    # Branch on the equilibrated steps FIRST, before any slot read.
     eq_positions = tuple(mech.equilibrated_steps)
     lumped = any(s["rate_sites"] < 0 for s in mech.steps)
     if eq_positions:
@@ -857,7 +857,8 @@ class DiscoptBackend:
 
     def solve(self, x0: np.ndarray, *, max_iter: int):
         began = time.perf_counter()
-        status, x = solve(self.tr, self._to_fills(x0), solver_options={"max_iter": int(max_iter)})
+        status, x, _violation = solve(self.tr, self._to_fills(x0),
+                                      solver_options={"max_iter": int(max_iter)})
         return status, self._from_x(x), {"wall_s": time.perf_counter() - began, "status": status}
 
     def objective(self, x: np.ndarray) -> float:
@@ -941,7 +942,7 @@ def prepare(mech, run, *, element_s: float = DEFAULT_ELEMENT_S, ncp: int = DEFAU
     The window is the run's grid span clipped to `window_s` (hashed whenever
     passed; fewer data is a different computation). Stamps inside the split
     first element are dropped and COUNTED: the polynomial there is the
-    boundary layer, and on B29 the first stamp sits at t0.
+    boundary layer, and a real record's first stamp can sit at t0.
     """
     grid_t = np.asarray(run.grid_t, dtype=float)
     t0 = float(grid_t[0])
@@ -993,7 +994,7 @@ def _check_two_guards(ref: _col.ReferenceEvaluator, backend, x: np.ndarray) -> f
     """
     theirs = backend.objective(x) * ref.plan.objective_scale ** 2
     r = ref.residual(x)
-    ours = float(r @ r)
+    ours = _parallel.sum_of_squares(r)
     if not np.isclose(theirs, ours, rtol=1e-9, atol=1e-30):
         raise RuntimeError(
             f"{ref.mech.spec_id} on {ref.run.label}: the {backend.name} lowering's objective "
@@ -1013,6 +1014,7 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
                                       nlp_backend: str = DEFAULT_BACKEND,
                                       ipopt_executable: str | None = None,
                                       linear_solver: str | None = None,
+                                      held_scale=None,
                                       log=lambda s: None):
     """Fit one mechanism to one run by simultaneous transcription.
 
@@ -1028,7 +1030,7 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
     if nlp_backend not in BACKENDS:
         raise ValueError(f"unknown nlp_backend {nlp_backend!r}; expected one of {BACKENDS}")
     # backward Euler, whatever the fitting default: the fills are measured for its
-    # trajectory (fragile 21) and the warm-start march is not what is fitted
+    # trajectory and the warm-start march is not what is fitted
     solver = solver or _int.BACKWARD_EULER_SOLVER
     if solver not in _int.NEWTON_BUDGETS:
         raise ValueError(f"unknown marching solver {solver!r} for the warm start; expected "
@@ -1052,12 +1054,12 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
     n_meas = len(plan.stamps)
     grid_t = np.asarray(run.grid_t, dtype=float)
 
-    # Starts: every deterministic vector first, then uniform draws over the
-    # free box -- `fit.fit_run`'s rule. crc32, never hash(): reproducible.
+    # Starts: `starts.draw`, the rule of every path. The scale's box is centred on
+    # the record's physical value where it states one (`data.scale_box`).
     seed_text = seed_label or f"{mech.spec_id}:{run.label}:{SOLVER_NAME}"
-    rng = np.random.default_rng(zlib.crc32(seed_text.encode()))
-    lo = np.concatenate([kb[:, 0], [_data.LOG10_SCALE_BOUNDS[0]]])
-    hi = np.concatenate([kb[:, 1], [_data.LOG10_SCALE_BOUNDS[1]]])
+    box = _data.scale_box(getattr(run, "physical_log10_scale", None))
+    lo = np.concatenate([kb[:, 0], [box[0]]])
+    hi = np.concatenate([kb[:, 1], [box[1]]])
     free_positions = list(free_k_idx) + ([n_k] if scale_free else [])
 
     def full_vector(free_values):
@@ -1068,22 +1070,23 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
         full[free_positions] = free_values
         return full
 
-    starts = []
+    deterministic = []
     if x0 is not None:
         x0_list = [x0] if np.ndim(x0) == 1 else list(x0)
         for entry in x0_list:
             vec = np.asarray(entry, dtype=float)
             if len(vec) == n_k:
                 default_scale = fix_log10_scale if fix_log10_scale is not None \
-                    else 0.5 * sum(_data.LOG10_SCALE_BOUNDS)
+                    else 0.5 * (box[0] + box[1])
                 vec = np.concatenate([vec, [default_scale]])
             if len(vec) != n_k + 1:
-                # Fragile 45: a short vector must never read another slot.
+                # A short vector must never read another slot (JAX clamps the index).
                 raise ValueError(f"a start vector needs {n_k + 1} values ({n_k} constants "
                                  f"then log10_scale), got {len(vec)}")
-            starts.append(np.clip(vec[free_positions], lo[free_positions], hi[free_positions]))
-    while len(starts) < n_multistart:
-        starts.append(rng.uniform(lo[free_positions], hi[free_positions]))
+            deterministic.append(vec[free_positions])
+    starts = _starts.draw(lo[free_positions], hi[free_positions], n_multistart, seed_text,
+                          deterministic=deterministic)
+    tally = _starts.Tally(tried=len(starts))
 
     def build(log10_free, log10_scale, *, feasibility=False):
         m = march(mech, run, log10_free, solver=solver, fine_startup_s=prep.fine_startup_s)
@@ -1107,39 +1110,44 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
             backend, m, x_fill = build(log10_free, log10_scale)
         except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
             failures.append(f"start {i}: {type(exc).__name__}: {exc}")
+            tally.failed += 1
             continue
         if not np.isfinite(m.traj).all():
             failures.append(f"start {i}: the marching warm start is not finite")
+            tally.failed += 1
             continue
         start_pred = 10.0 ** log10_scale * np.interp(plan.stamps, grid_t, m.production)
-        start_cost = float(((start_pred - observed) ** 2).sum())
+        start_cost = _parallel.sum_of_squares(start_pred - observed)
         fill_violation = ref.violation(x_fill)
         try:
             status, x, info = backend.solve(x_fill, max_iter=10 * int(max_nfev))
         except Exception as exc:  # noqa: BLE001 - a start may fail, the fit may not
             failures.append(f"start {i}: {type(exc).__name__}: {exc}")
+            tally.failed += 1
             continue
         violation = ref.violation(x)
         # THE CERTIFICATE IS A GATE, computed by us on our rows. A budget-capped
         # or infeasible iterate is not a trajectory, and its lower cost is not
-        # evidence about the constants (fragile 35, 47). Counted (48).
+        # evidence about the constants. Counted.
         if not np.isfinite(violation) or violation > CERTIFICATE_ADMISSIBLE:
             n_refused += 1
+            tally.refused += 1
             failures.append(f"start {i}: inadmissible -- constraint violation {violation:.3g} "
-                            f"exceeds {CERTIFICATE_ADMISSIBLE:g} (solver status {status}); "
-                            "raise max_nfev")
+                            f"exceeds {CERTIFICATE_ADMISSIBLE:g} (solver status {status})")
             continue
         pred = ref.prediction(x)
         if not np.isfinite(pred).all():
             failures.append(f"start {i}: non-finite prediction")
+            tally.failed += 1
             continue
-        cost = float(((pred - observed) ** 2).sum())
+        cost = _parallel.sum_of_squares(pred - observed)
         # An interior point method, unlike least_squares, can END worse than it
         # STARTED; the fills are the start's trajectory, so its cost is the
         # marching prediction's.
         if cost > start_cost * (1.0 + 1e-9):
             failures.append(f"start {i}: solver ended ABOVE its own warm start "
-                            f"(cost {cost:.4g} > {start_cost:.4g}); unconverged -- raise max_nfev")
+                            f"(cost {cost:.4g} > {start_cost:.4g}); unconverged -- raise --max-nfev")
+            tally.failed += 1
             continue
         wall = time.perf_counter() - began
         log(f"start {i}: {nlp_backend} status {status}, cost {cost:.6g} (warm start "
@@ -1149,13 +1157,9 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
                         status=str(status), violation=violation, fill_violation=fill_violation,
                         solve_wall=info.get("wall_s"))
     if best is None:
-        if n_refused == len(starts):
-            raise RuntimeError(
-                f"{mech.spec_id} on {run.label}: all {len(starts)} starts reached INADMISSIBLE "
-                f"iterates under {SOLVER_NAME}/{nlp_backend} (constraint violation above "
-                f"{CERTIFICATE_ADMISSIBLE:g}); raise max_nfev.\n  " + "\n  ".join(failures))
-        raise RuntimeError(f"{mech.spec_id} on {run.label}: all {len(starts)} starts failed "
-                           f"under {SOLVER_NAME}/{nlp_backend}:\n  " + "\n  ".join(failures))
+        tally.reasons = failures
+        raise _starts.refuse(f"{mech.spec_id} on {run.label} under {SOLVER_NAME}/{nlp_backend}",
+                             tally)
 
     x = best["x"]
     _theta, _aux, log10_best, scale_best = ref.unpack(x)
@@ -1163,13 +1167,18 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
     sse = _check_two_guards(ref, best["backend"], x)
     verify = march(mech, run, log10_best, solver=solver)
     gap = march_gap(ref, x, verify)
-    ss_tot = float(((observed - observed.mean()) ** 2).sum())
+    ss_tot = _parallel.sum_of_squares(observed - observed.mean())
     r2 = 1.0 - sse / ss_tot if ss_tot > 0 else float("nan")
     full_values = np.concatenate([log10_best, [scale_best]])
     pins_out = dict(held_at)
     if fix_log10_scale is not None:
         pins_out[n_k] = float(fix_log10_scale)
     converged = best["status"] in ("optimal", "feasible")
+    physical = getattr(run, "physical_log10_scale", None)
+    scale_policy = ({"policy": "fitted", "physical_log10_scale": physical,
+                     "bounds": [float(box[0]), float(box[1])]} if scale_free
+                    else {"policy": "held", "physical_log10_scale": physical,
+                          "held_at": float(fix_log10_scale)})
     audit = {
         "verdict": JACOBIAN_SOURCE,
         "nlp_backend": nlp_backend,
@@ -1217,17 +1226,19 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
             geometry={"free": [], "refused_by_guard": [], "null_columns": [],
                       "flat_directions": [], "note": "guards skipped: a scoring fit, no intervals"},
             newton_residual_max=float(best["violation"]),
-            multistart_total=len(starts), multistart_refused=n_refused)
+            multistart_total=len(starts), multistart_refused=n_refused,
+            starts=tally.as_dict(), solver=SOLVER_NAME, scale_policy=scale_policy,
+            channels=(run.observed_species,),
+            observed_species=run.observed_species)
 
     residuals, jacobian = ref.response_jacobian(x, free_k_idx, scale_free)
     names = [mech.constant_names[j] for j in free_k_idx] + (["log10_scale"] if scale_free else [])
     p_count = jacobian.shape[1]
     dof = max(n_meas - p_count, 1)
-    s2 = float(residuals @ residuals) / dof
+    s2 = _parallel.sum_of_squares(residuals) / dof
     theta_free = full_values[free_positions]
     lo_f, hi_f = lo[free_positions], hi[free_positions]
-    active = [j for j in range(p_count)
-              if min(abs(theta_free[j] - lo_f[j]), abs(hi_f[j] - theta_free[j])) < 1e-3]
+    active = _fit.at_bounds(theta_free, lo_f, hi_f)
     column_scale = np.abs(np.where(np.isfinite(jacobian), jacobian, np.inf)).max(axis=0)
     unusable = [j for j in range(p_count)
                 if not np.isfinite(jacobian[:, j]).all() or column_scale[j] > 1e100]
@@ -1274,9 +1285,8 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
     full_beyond[free_positions] = beyond
     half_width = 1.96 * full_stderr[:n_k]
     at_bounds_full = {free_positions[j] for j in active}
-    identifiable = [bool(h < _fit.IDENTIFIABLE_HALF_WIDTH_DECADES)
-                    and j not in pins_out and j not in at_bounds_full
-                    for j, h in enumerate(half_width)]
+    identifiable = _fit.identifiable_flags(half_width, full_beyond[:n_k],
+                                           set(pins_out) | at_bounds_full)
 
     result = _fit.FitResult(
         spec_id=mech.spec_id, label=run.label, temperature_K=run.temperature_K,
@@ -1291,7 +1301,19 @@ def fit_run_simultaneous_differential(mech, run, *, seed_label=None, n_multistar
         beyond_linearization=[bool(v) for v in full_beyond],
         direction_half_widths=direction_half_widths, direction_rises=direction_rises,
         geometry=geometry, newton_residual_max=float(best["violation"]),
-        multistart_total=len(starts), multistart_refused=n_refused)
+        multistart_total=len(starts), multistart_refused=n_refused,
+        starts=tally.as_dict(), solver=SOLVER_NAME, scale_policy=scale_policy,
+            channels=(run.observed_species,),
+            observed_species=run.observed_species)
+    if held_scale is not None and not scale_free:
+        # the same propagation as the marching path (`fit.apply_held_scale_prior`):
+        # the scale's IFT column, from the transcription with the scale free
+        _r, with_scale = ref.response_jacobian(x, free_k_idx, True)
+        marginal = _fit.marginal_over_held_scale(
+            jacobian, with_scale[:, -1], s2, held_scale["variance"],
+            unusable_extra=unusable, at_bounds=active)
+        _fit.apply_held_scale_prior(result, held_scale, marginal, free_positions,
+                                    set(pins_out) | at_bounds_full, full_beyond)
     if mech.derived_names:
         result.derived_constants = _thermo.derived_constants_report(mech, result)
     return result

@@ -133,9 +133,9 @@ def test_the_determined_combinations_are_reported_with_their_widths():
 def test_a_held_parameter_is_removed_from_the_parameter_space():
     """Zeroing a held column is NOT the same as removing it: the column stays
     in the factorisation, and a near-null one drags the whole inverse with it.
-    Measured on the pinned B29 fit -- a held constant whose column norm was
-    1e-3 against ~4 for the others inflated a free parameter's interval 104x
-    and the condition number 19x."""
+    Measured on a pinned fit -- a held constant whose column norm was thousands
+    of times smaller than the others' inflated a free parameter's interval a
+    hundredfold and the condition number more than tenfold."""
     rng = np.random.default_rng(5)
     good = rng.normal(size=(40, 3))
     # The held column is nearly PARALLEL to one of the free ones, which is
@@ -328,8 +328,8 @@ def test_guarded_covariance_takes_no_half_width_argument():
     this module exists to catch: a number reaching the report without having
     been checked. It promised that a direction wider than three decades would be
     reported `inf`, and the code refused only the numerically null ones -- which
-    is how a 95% "interval" 249.88 decades wide was minted and printed in
-    notebook 1's clamp-treatment table (found 2026-09-02).
+    is how a 95% "interval" hundreds of decades wide was minted and printed in
+    a clamp-treatment comparison table (found 2026-09-02).
 
     Deleting it is the fix, not implementing it: `determined_directions` is
     where `DETERMINED_HALF_WIDTH_DECADES` belongs, and the covariance's own
@@ -364,9 +364,9 @@ def test_no_minting_path_refuses_columns_on_the_discarded_tangent():
     runaway column that IS in the matrix being inverted, which `unusable_columns`
     catches and this does not).
 
-    This has now been wrong twice. Measured 2026-09-02, B29 186 C, the shipped
-    wiring left 4 of 9 constants with a finite interval where `unusable_columns`
-    leaves 8 -- and its refusal set was decided by `gap_fine > 2 * gap_coarse`,
+    This has now been wrong twice. Measured 2026-09-02 on a real run, the shipped
+    wiring left under half the constants with a finite interval where
+    `unusable_columns` leaves nearly all -- and its refusal set was decided by `gap_fine > 2 * gap_coarse`,
     a ratio that degenerates to noise once AD and FD are simply unrelated, which
     is the gradientless path's normal condition. That is why two fits with
     bit-identical constants and bit-identical R^2 came back with different error
@@ -398,7 +398,7 @@ def test_the_mask_and_the_variances_describe_the_same_free_set():
     `guarded_covariance` and `beyond_linearization` each decide which columns are
     in play. If those decisions could differ, the mask would qualify a different
     free set than the numbers it applies to -- the same class of defect as
-    reading a covariance off columns the guard refused (fragile 23b), and just as
+    reading a covariance off columns the guard refused, and just as
     invisible. They share `_excluded_columns` for exactly this reason; this pins
     that they agree on a case where columns are dropped for BOTH available
     reasons at once.

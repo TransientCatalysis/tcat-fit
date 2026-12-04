@@ -71,7 +71,7 @@ def _joint_model():
                  gas=_smooth_gas())
             for T, s in ((459.15, 1), (464.15, 2), (473.15, 3))]
     model = build_from_spec(mech, runs)
-    # The data come from the model that is fitted (fragile 53), at its own default
+    # The data come from the model that is fitted, at its own default
     # start: every point an optimiser visits near it is then a solution, so these
     # tests read what a joint fit RECORDS rather than where a cold start wanders
     # (from the per-T mechanism's data the first steps reached a 1.3e-6

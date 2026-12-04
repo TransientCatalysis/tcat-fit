@@ -1,16 +1,15 @@
 """The likelihood-ratio threshold at the EFFECTIVE sample size, F-form.
 
-Moved here from `tcat_coox.profile` on 2026-09-28, unchanged, because a tool
-spoke (`tcat-reduce`) needs it and a tool may not import a campaign. The
-campaign re-imports these three names, so its tests keep running on them.
+Moved here from a campaign's profile module on 2026-09-28, unchanged, because a tool
+spoke (`tcat-reduce`) needs it and a tool may not import a campaign.
 
 Two facts every caller relies on. The noise level is ESTIMATED, so the cutoff is
 the F-form ``1 + d F(d, n_eff - p) / (n_eff - p)``, not the known-sigma
 Delta-chi2. And the sample size is the EFFECTIVE one, n / tau with tau the
 integrated autocorrelation time of the residual: PRBS residuals are
-autocorrelated (tau ~ 12 on the B29 CO2 channel), and counting every sample as
-independent evidence makes the naive cutoff read 25-30 % too tight on a windowed
-fit and approaches sqrt(tau) ~ 3.5 too tight on a CO2-dominated record.
+autocorrelated (tau of order ten samples on a measured CO2 channel), and counting
+every sample as independent evidence makes the naive cutoff read tens of percent
+too tight on a windowed fit and approach sqrt(tau) too tight on a CO2-dominated record.
 
 `n_removed` generalises the profile's one-parameter cutoff to a REDUCTION that
 removes d parameters at once: the F-form's numerator degrees of freedom. At
@@ -19,25 +18,47 @@ d = 1 it is the profile threshold exactly (tested).
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from scipy import stats
 
 
 def integrated_autocorrelation(residual) -> float:
     """Initial-positive-sequence estimate of the integrated autocorrelation
-    time. 1.0 for white residuals; ~12 on the B29 CO2 channel."""
+    time. 1.0 for white residuals; of order ten on a measured PRBS CO2 channel.
+
+    THE one estimator: every path's tau (the per-temperature gate, the joint fits'
+    tau-inflated errors, the bed's scoring summary) reads this function. Its sums
+    are exactly rounded (`math.fsum`), never BLAS dot products, whose last bit
+    depends on the buffer's alignment: two processes computing one tau must agree.
+    A non-finite residual has no autocorrelation time and returns NaN.
+    """
     residual = np.asarray(residual, dtype=float)
-    centred = residual - residual.mean()
-    denom = float(centred @ centred)
+    if not np.isfinite(residual).all():
+        return float("nan")
+    centred = residual - math.fsum(residual) / max(len(residual), 1)
+    denom = math.fsum(centred * centred)
     if denom <= 0:
         return 1.0
     total = 1.0
     for lag in range(1, len(residual) // 2):
-        c = float(centred[lag:] @ centred[:-lag]) / denom
+        c = math.fsum(centred[lag:] * centred[:-lag]) / denom
         if c <= 0:
             break
         total += 2 * c
     return total
+
+
+#: The tau a joint fit reports when no run's residual yields one.
+TAU_WHEN_UNMEASURED = 20.0
+
+
+def median_tau(residuals) -> tuple[float, list[float]]:
+    """``(median tau, per-segment taus)`` over residual segments, skipping a
+    non-finite one; `TAU_WHEN_UNMEASURED` when none yields a tau."""
+    taus = [t for t in (integrated_autocorrelation(r) for r in residuals) if np.isfinite(t)]
+    return (float(np.median(taus)) if taus else TAU_WHEN_UNMEASURED), taus
 
 
 def effective_n(residual_segments) -> float:

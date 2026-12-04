@@ -1,7 +1,7 @@
 """tcat-fit#29: a start that never moved must not win, and a dead anchor must not set a campaign.
 
-The reported case: on b27 at 240 C the winning vector was EXACTLY a seeded draw
-(nfev 1, gtol, `converged: true`, R^2 -0.39), and fit_campaign pinned its scale
+The reported case: on a measured run the winning vector was EXACTLY a seeded draw
+(nfev 1, gtol, `converged: true`, a negative R^2), and fit_campaign pinned its scale
 onto every other run.
 """
 
@@ -52,7 +52,10 @@ def test_a_stall_still_wins_when_every_start_stalled():
 
 def _anchor(r2, flat, stalled=None):
     stalled = flat if stalled is None else stalled
-    return SimpleNamespace(r_squared=r2, log10_scale=-3.0, log10_k=np.zeros(2),
+    return SimpleNamespace(r_squared=r2, log10_scale=-3.0, log10_k=np.zeros(2), label="r513.0",
+                           # the scale fields the other runs' held-scale prior is read from
+                           scale_was_free=True, log10_scale_stderr=0.05,
+                           beyond_linearization=[False, False, False], scale_policy={},
                            descent={"stalled_at_start": stalled, "flat_at_start": flat,
                                     "nfev": 1 if stalled else 40, "stop": "gtol"})
 
@@ -70,7 +73,7 @@ def _campaign(monkeypatch, anchor):
     return calls, lambda: fit.fit_campaign(mech, runs, n_multistart=2)
 
 
-@pytest.mark.parametrize("r2,stalled,why", [(-0.3931, False, "no better than the data's mean"),
+@pytest.mark.parametrize("r2,stalled,why", [(-0.4, False, "no better than the data's mean"),
                                             (0.9, True, "never moved")])
 def test_fit_campaign_refuses_an_unusable_anchor_before_sharing_its_scale(monkeypatch, r2, stalled, why):
     calls, run = _campaign(monkeypatch, _anchor(r2, stalled))
@@ -97,7 +100,7 @@ def test_a_stall_on_a_flat_model_is_flat():
 
 
 def test_a_warm_start_that_stops_at_its_optimum_is_not_flat():
-    """Notebook 05, 2026-11-02: an embedding seed meets gtol at once and is the right answer."""
+    """2026-11-02: an embedding seed meets gtol at once and is the right answer."""
     assert fit.stalled_at_start(_stall([[0.3, 1e-4], [0.1, 0], [0.2, 1e-5]]), [1.0, 2.0])
     assert not fit.flat_at_start(_stall([[0.3, 1e-4], [0.1, 0], [0.2, 1e-5]]), [1.0, 2.0])
 

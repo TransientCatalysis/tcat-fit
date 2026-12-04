@@ -21,7 +21,7 @@ The variable LAYOUT is this module's: every adsorbate's (nfe, ncp+1) block,
 then every algebraic's (nfe, ncp) block, then `log10_k` (n_k), then
 `log10_scale` (1). A backend maps its own variables onto it (`Layout`).
 
-The rows, in coverage units (fragile 51's normalisation and 52's log vacancy):
+The rows, in coverage units (the equilibrated row's normalisation and the log vacancy):
 
     sum_k A[j,k] theta[e,k,a] - h_e * f_a(theta[e,j,:], aux[e,j-1,:], y[e,j-1,:], k) = 0
     (K Pf - Pr) / (1 + K) = 0                    per equilibrated step, per point
@@ -35,6 +35,8 @@ fixed, and the square-system check counts rows against free variables.
 """
 
 from __future__ import annotations
+
+import math
 
 from dataclasses import dataclass, field
 
@@ -374,7 +376,7 @@ class ReferenceEvaluator:
 
     def objective(self, x) -> float:
         r = self.residual(x) / self.plan.objective_scale
-        return float(r @ r)
+        return math.fsum(r * r)               # exactly rounded: never a BLAS reduction
 
     def rows(self, x) -> np.ndarray:
         """Every transcribed row at `x`: element blocks, continuity, initial."""

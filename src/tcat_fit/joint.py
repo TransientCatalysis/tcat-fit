@@ -1,67 +1,46 @@
-"""Joint multi-temperature fitting on the thermodynamic parameterisation: warm starts, tau, the fit itself and its audited covariance.
+"""Joint multi-temperature fitting on a thermodynamic parameterisation: warm starts,
+tau, the fit itself and its audited covariance.
 
-Split out of tcat_coox/campaign.py on 2026-09-08; that module's docstring is kept below for the record.
+The per-temperature scheme fits each run's rate constants independently, and two
+failures follow from that on transient data: the fitted constants hop between ridge
+basins across temperature, so an Arrhenius regression through them is unusable, and
+the equilibrium constants they imply can translate into adsorption thermochemistry
+with POSITIVE entropies, which is impossible. Neither is a property of the data;
+both come from giving the optimiser many loosely coupled parameters where the
+physics has far fewer.
 
----
+So a specification whose `thermodynamics` block names a joint parameterisation is
+fitted across every temperature at once, under the physical structure:
 
-Multi-temperature fitting with thermodynamics as the parameterisation.
-
-The per-temperature scheme fits each run's rate constants independently, and
-two measured failures follow from that (2026-08-25, this campaign): the fitted
-constants hop between ridge basins across temperature, so an Arrhenius
-regression through them is unusable -- and the equilibrium constants they imply
-translate into adsorption thermochemistry with POSITIVE entropies, which is
-impossible. Neither is a property of the data; both are properties of giving
-the optimiser 41 loosely coupled parameters where the physics has ~19.
-
-This module fits the whole campaign JOINTLY under the physical structure:
-
-  - forward constants follow Arrhenius:  log10 k_f(T) = log10A - Ea/(RT ln10)
+  - forward constants follow Arrhenius (log10 k_f(T) = log10A - Ea/(RT ln10)) or,
+    under `tst-detailed-balance`, a transition-state form with (dH#, dS#);
   - every reverse constant follows detailed balance from fitted adsorption
-    thermochemistry:  dG_ads,a(T) = dH_a - T dS_a  per adsorbate, relative to
-    a declared GAS PARENT (CO* from CO, O* from 1/2 O2, ...), with dS bounded
-    NON-POSITIVE because adsorption always loses entropy.
+    thermochemistry: dG_ads,a(T) = dH_a - T dS_a per adsorbate, relative to a
+    declared GAS PARENT, with dS bounded NON-POSITIVE because adsorption always
+    loses entropy.
 
-With per-adsorbate parents the gas tables cancel out of every pure adsorption
-step and enter only where a step interconverts species with different parents
--- for CO oxidation, exactly once, as the overall reaction dG(T). So the fitted
-quantities are directly the adsorption enthalpies and entropies, anchored to
-gas thermochemistry, and temperature dependence is a fitted property with an
-interval rather than a regression through basin-hopping point estimates.
-
-Design lives here too, because under this parameterisation TEMPERATURE is a
-design variable: dH and dS are resolved by the slope of dG against T, so where
-in T the next run goes matters more than its waveform -- a question the
-per-temperature scheme could not even pose, since it had no model of a rate
-constant at an unvisited temperature.
-
-STATUS: prototype, in-process. Fits here do not mint store artifacts; promoting
-this parameterisation into a `tcat-fit` model-spec variant (free_parameters in
-(log10A, Ea, dH, dS) with physical bounds) is a specification change on the
-September meeting agenda, deliberately cheap because mechanisms are data.
+With per-adsorbate parents the gas tables cancel out of every pure adsorption step
+and enter only where a step interconverts species with different parents, so the
+fitted quantities are directly the adsorption enthalpies and entropies, anchored to
+gas thermochemistry. `tcat-fit` mints these fits like any other (the
+`thermodynamics` block of input 0 selects this path); the model itself lives in
+`tcat_kinetics.thermo_model`.
 """
 
 from __future__ import annotations
 
 import re
-import zlib
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from tcat_kinetics import integrate as _int
-from tcat_kinetics import mechanism as _mech_mod
-from tcat_kinetics import thermo, waveform
-from tcat_kinetics.data import LOG10_SCALE_BOUNDS
-from tcat_kinetics.thermo_model import (  # noqa: F401 -- model-level constants, one definition
-    ACTIVATION_BOUNDS, DEFAULT_BOUNDS, JOINT_PARAMETERISATIONS, LN10, LOG10_PR,
-)
-from tcat_kinetics.thermo_model import (  # noqa: F401 -- re-exported for callers that imported them from campaign
-    JointThermoModel, _effective_gas, _validate_parents, at_observed, build, build_from_spec,
-    spec_thermodynamics,
-)
+from tcat_kinetics import thermo
+from tcat_kinetics.thermo_model import LN10, LOG10_PR, at_observed, build
 from . import derivcheck as _derivcheck
 from . import fit as _fit
+from . import starts as _starts
+from . import threshold as _threshold
 
 
 
@@ -83,13 +62,13 @@ def warm_start_for(model, fitted_log10k: dict, temperature_K: float, **kwargs):
     failure `warm_start`'s own docstring describes, arrived at from the other
     direction.
 
-    Both call sites in `tools.py` called `warm_start` unconditionally until
+    Both call sites in the tool called `warm_start` unconditionally until
     2026-09-03, so every TST fit the tool minted was seeded from a corner and
-    recovered, if at all, only through the random multistarts. Measured: the
-    five-step LH TST fit came back at mean R2 0.925 with four starts while the
-    four-step Eley-Rideal one reached 0.085, and eight starts took the latter to
-    0.929 -- an eleven-fold spread in residual that was the START, not the
-    mechanism. Routing through this function is what makes the deterministic
+    recovered, if at all, only through the random multistarts. Measured: one
+    mechanism's TST fit came back at a good mean R2 with four starts while
+    another's barely fitted at all, and eight starts took the latter level
+    with the former -- a many-fold spread in residual that was the START, not
+    the mechanism. Routing through this function is what makes the deterministic
     start deterministic again.
     """
     if model.parameterisation == "tst-detailed-balance":
@@ -105,7 +84,7 @@ def warm_start_for(model, fitted_log10k: dict, temperature_K: float, **kwargs):
 
 def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
                ea_kJ: float = 60.0, assumed_dS=None, fallback_dG_J=-10e3,
-               log10_scale: float = -3.5) -> np.ndarray:
+               log10_scale: float | None = None) -> np.ndarray:
     """A start anchored in ONE per-temperature fit's basin.
 
     An Arrhenius regression THROUGH the per-temperature constants is the wrong
@@ -128,7 +107,7 @@ def warm_start(model, fitted_log10k: dict, temperature_K: float, *,
     ia, ie, ih, is_, iscale = model.slices()
 
     theta = np.zeros(model.n_params)
-    theta[iscale] = log10_scale
+    theta[iscale] = scale_centre(model) if log10_scale is None else log10_scale
     theta[ie] = ea_kJ
     log10A = theta[ia]
     kinetic = [mech.steps[i] for i in model.kinetic_positions] if model.kinetic_positions else mech.steps
@@ -278,43 +257,6 @@ def _clip_embedding(model, theta):
     return np.clip(np.asarray(theta, dtype=float), model.lower, model.upper)
 
 
-def natural_scales(model, temperature_K: float) -> np.ndarray:
-    """Per-parameter step that moves a rate constant by ONE DECADE.
-
-    The joint parameter vector is not in one unit -- decades, kJ/mol and
-    J/mol/K sit side by side -- and three tools downstream assume it is:
-
-    * `estimability.rank_parameters` compares column norms, and its own
-      docstring names this case as the one needing `scales`;
-    * `derivcheck.audit_jacobian` probes with an ABSOLUTE finite-difference step
-      documented as being in the parameter's own log10 units, so 0.01 applied to
-      an entropy in J/mol/K is a 5e-4-decade nudge, far below the integrator's
-      noise -- measured, that made every column of a joint fit "unverifiable"
-      and suppressed every interval;
-    * `derivcheck.determined_directions` takes an SVD across the parameters and
-      labels the result in decades, which is meaningless if they are not
-      commensurate.
-
-    Scaling by this vector makes them commensurate on a physical basis rather
-    than an arbitrary one: one unit of scaled parameter is one decade of rate
-    constant at `temperature_K`, for every parameter. Prior widths would also
-    work but are a convention; this is a measurement.
-    """
-    ia, ie, ih, is_, iscale = model.slices()
-    r_ln10 = model.mech.gas_constant * LN10           # J/mol/K per decade
-    rt_ln10_kJ = r_ln10 * temperature_K / 1000.0      # kJ/mol per decade
-    scales = np.ones(model.n_params)
-    if model.parameterisation == "tst-detailed-balance":
-        scales[ia] = r_ln10          # dS# (J/mol/K)
-    else:
-        scales[ia] = 1.0             # log10A (decades)
-    scales[ie] = rt_ln10_kJ          # Ea or dH# (kJ/mol)
-    scales[ih] = rt_ln10_kJ          # dH_ads (kJ/mol)
-    scales[is_] = r_ln10             # dS_ads (J/mol/K)
-    scales[iscale] = 1.0             # log10_scale (decades)
-    return scales
-
-
 #: How far below its transition-state anchor an UNSEEN constant is seeded when
 #: the anchor fit left it above the anchor (decades). Its value is flat in the
 #: fit either way; half a decade keeps the seed interior to dS# <= 0.
@@ -323,7 +265,7 @@ UNSEEN_ANCHOR_MARGIN = 0.5
 
 def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
                    barrier_fraction: float = 0.5,
-                   log10_scale: float = -3.5, unseen=()) -> np.ndarray:
+                   log10_scale: float | None = None, unseen=()) -> np.ndarray:
     """`warm_start` for the TST parameterisation, matching the same anchor.
 
     The adsorbate ladder is reused verbatim from `warm_start` (via an Arrhenius
@@ -374,13 +316,13 @@ def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
     theta = np.zeros(model.n_params)
     theta[ih] = borrowed[ih]
     theta[is_] = borrowed[is_]
-    theta[iscale] = log10_scale
+    theta[iscale] = scale_centre(model) if log10_scale is None else log10_scale
 
     # A constant the anchor fit could NOT see (its column refused by the guard, or
     # not identifiable -- `cli._unmeasured`) carries no information about its value, so where it sits above its anchor
-    # it is seeded just below it rather than refused. Measured 2026-09-30: the
-    # 186 C per-temperature fit left k5 (CO2 desorption) on its box ceiling at
-    # 10^13.0, 0.02 decades above kT/h. A constant the data DID see above its
+    # it is seeded just below it rather than refused. Measured 2026-09-30: a
+    # per-temperature fit left an unmeasured desorption constant on its box
+    # ceiling, a hair above kT/h. A constant the data DID see above its
     # anchor is still refused below -- that is the finding this function exists
     # to surface.
     fitted_log10k = dict(fitted_log10k)
@@ -407,7 +349,15 @@ def warm_start_tst(model, fitted_log10k: dict, temperature_K: float, *,
     return np.clip(theta, model.lower + margin, model.upper - margin)
 
 
-def default_start(model, *, log10_scale: float = -3.5) -> np.ndarray:
+def scale_centre(model) -> float:
+    """The joint scale's start when nothing better is known: the midpoint of its box,
+    which `thermo_model.build_from_spec` centres on the records' physical value when
+    they state one (`starts` module: the same rule as every path)."""
+    *_, iscale = model.slices()
+    return float(0.5 * (model.lower[iscale] + model.upper[iscale]))
+
+
+def default_start(model, *, log10_scale: float | None = None) -> np.ndarray:
     """A deterministic neutral start when no per-temperature anchor exists.
 
     Moderate Ea, literature-shaped adsorption entropies, enthalpies at the
@@ -420,64 +370,9 @@ def default_start(model, *, log10_scale: float = -3.5) -> np.ndarray:
     theta[ie] = 60.0
     theta[ih] = -100.0
     theta[is_] = -120.0
-    theta[iscale] = log10_scale
+    theta[iscale] = scale_centre(model) if log10_scale is None else log10_scale
     margin = np.minimum(0.5, 0.02 * (model.upper - model.lower))
     return np.clip(theta, model.lower + margin, model.upper - margin)
-
-
-def rank_joint(model, result):
-    """Rank the JOINT fit's parameters by orthogonalised sensitivity.
-
-    The per-temperature ranking answers "what can this run estimate", and it
-    gives a different answer at every temperature -- which is a real result
-    about the experiment, not noise, but it leaves no single set of constants to
-    report. The joint fit has ONE parameter vector for the whole campaign, so
-    the question has one answer, and every run's residual contributes to it.
-
-    Ranked on the AUDITED Jacobian at the optimum, for the reason `fit.rank_at`
-    gives: a ranking is an ordering of sensitivity columns, so a Jacobian wrong
-    in its soft directions would order the parameters by the derivative's error.
-
-    No `censoring` argument, deliberately: the joint residual has no censoring
-    branch, so accepting one would be a knob wired to nothing.
-
-    Returns ``(audit, RankResult)``.
-    """
-    import jax
-    import jax.numpy as jnp
-
-    from . import estimability as _es
-
-    integrate, production = model.integrator()
-    clean = _int.clean_surface(model.mech)
-    ys = [jnp.asarray(r.y) for r in model.runs]
-    obs = [jnp.asarray(r.observed) for r in model.runs]
-    _, _, _, _, iscale = model.slices()
-
-    def certificate(theta):
-        worst = 0.0
-        for i, run in enumerate(model.runs):
-            k = 10.0 ** model.log10_constants(theta, run.temperature_K, model.gas_terms[i])
-            _traj, w = integrate(k, ys[i], run.dt, clean)
-            worst = max(worst, float(w))
-        return worst
-
-    def residual(theta):
-        parts = []
-        scale = 10.0 ** theta[iscale]
-        for i, run in enumerate(model.runs):
-            k = 10.0 ** model.log10_constants(theta, run.temperature_K,
-                                              model.gas_terms[i])
-            parts.append(at_observed(
-                run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
-        return jnp.concatenate(parts)
-
-    theta = np.asarray(result.theta, dtype=float)
-    residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))
-    jac_fn = jax.jit(jax.jacfwd(residual))
-    audit = _derivcheck.audit_jacobian(residual_np, theta,
-                                       np.asarray(jac_fn(jnp.asarray(theta))))
-    return audit, _es.rank_parameters(audit.jacobian, list(model.names))
 
 
 def measure_tau(model, result) -> tuple[float, list[float]]:
@@ -486,33 +381,21 @@ def measure_tau(model, result) -> tuple[float, list[float]]:
     Least squares counts every sample as independent evidence; the residual
     visibly is not. Honest intervals are sqrt(tau) wider, and tau is MEASURED
     per campaign rather than asserted, because it is a property of the data.
-    Runs whose re-integration is non-finite are excluded rather than allowed
-    to poison the median with a NaN.
+    One estimator for every path (`threshold.median_tau`); a run whose
+    re-integration is non-finite is skipped rather than allowed to poison the
+    median with a NaN.
     """
     _integrate, production = model.integrator()
     clean = _int.clean_surface(model.mech)
     _, _, _, _, iscale = model.slices()
-    taus = []
+    residuals = []
     for i, run in enumerate(model.runs):
         k = 10.0 ** np.asarray(model.log10_constants(
             result.theta, run.temperature_K, model.gas_terms[i]))
         pred = at_observed(run, 10.0 ** result.theta[iscale] * np.asarray(
-            production(k, run.y, run.dt, clean, "CO2")))
-        if not np.isfinite(pred).all():
-            continue
-        residual = pred - np.asarray(run.observed)
-        centred = residual - residual.mean()
-        denominator = float(centred @ centred)
-        if denominator <= 0:
-            continue
-        total = 1.0
-        for lag in range(1, len(residual) // 2):
-            c = float(centred[lag:] @ centred[:-lag]) / denominator
-            if c <= 0:
-                break
-            total += 2 * c
-        taus.append(total)
-    return (float(np.median(taus)) if taus else 20.0), taus
+            production(k, run.y, run.dt, clean, run.observed_species)))
+        residuals.append(np.asarray(pred) - np.asarray(run.observed))
+    return _threshold.median_tau(residuals)
 
 
 @dataclass
@@ -553,7 +436,7 @@ class JointFitResult:
     #: The integrator's convergence certificate at the optimum: the worst
     #: backward-Euler residual over EVERY run's trajectory. Until 2026-09-29 the
     #: joint path carried none, so a joint child could be accepted on a
-    #: trajectory that solved nothing (fragile 47 on this path).
+    #: trajectory that solved nothing.
     newton_residual_max: float = None
     #: scipy's first-order optimality at the returned point (the scaled
     #: gradient's infinity norm), and how many winner restarts it took to stop
@@ -571,6 +454,8 @@ class JointFitResult:
     #: (`fit.descent_record`): the winning start's least_squares, its trust-constr
     #: polish, or the last restart that improved it (`restart_round`).
     descent: dict = field(default_factory=dict)
+    #: Every start's fate and the sampling rule (`starts.Tally.as_dict`).
+    starts: dict = field(default_factory=dict)
 
     def stderr(self, tau: float = 1.0) -> np.ndarray:
         """Marginal errors, inflated by the residual autocorrelation time.
@@ -647,11 +532,11 @@ def _constrained_least_squares(residual_np, jac_np, x0, lower, upper, A, b, max_
     # parameter to the centre of its box, and reported R2 -1 as converged.
     z0 = np.clip((np.asarray(x0, dtype=float) - lower) / w, 0.0, 1.0)
     r0 = residual_np(to_x(z0))
-    norm = max(0.5 * float(r0 @ r0), 1e-300) if np.isfinite(r0).all() else 1.0
+    norm = max(0.5 * _fit._parallel.sum_of_squares(r0), 1e-300) if np.isfinite(r0).all() else 1.0
 
     def fun(z):
         r = evaluate(z)
-        return 0.5 * float(r @ r) / norm if np.isfinite(r).all() else 1e30
+        return 0.5 * _fit._parallel.sum_of_squares(r) / norm if np.isfinite(r).all() else 1e30
 
     def grad(z):
         r = evaluate(z)
@@ -721,13 +606,13 @@ def _joint_problem(model, full0, free_positions):
             k = 10.0 ** model.log10_constants(theta, run.temperature_K,
                                               model.gas_terms[i])
             parts.append(at_observed(
-                run, scale * production(k, ys[i], run.dt, clean, "CO2")) - obs[i])
+                run, scale * production(k, ys[i], run.dt, clean, run.observed_species)) - obs[i])
         return jnp.concatenate(parts)
 
     # The residual AND the certificate from ONE integration per run. Until
     # 2026-10-17 `residual_np` integrated every run for the residual and again
-    # through `integrate` for the certificate: half of every evaluation
-    # (WALLTIME-FLOOR-2026-10-16.md). `production(..., with_certificate=True)` is
+    # through `integrate` for the certificate: half of every evaluation.
+    # `production(..., with_certificate=True)` is
     # proven bit-identical to both calls on every compile path
     # (tcat-kinetics tests/test_production_certificate.py), so the same
     # arithmetic as `full_residual` + `certificate`, in the same order.
@@ -738,7 +623,7 @@ def _joint_problem(model, full0, free_positions):
         for i, run in enumerate(model.runs):
             k = 10.0 ** model.log10_constants(theta, run.temperature_K,
                                               model.gas_terms[i])
-            trace, w = production(k, ys[i], run.dt, clean, "CO2", with_certificate=True)
+            trace, w = production(k, ys[i], run.dt, clean, run.observed_species, with_certificate=True)
             parts.append(at_observed(run, scale * trace) - obs[i])
             worst = max(worst, float(w))
         return jnp.concatenate(parts), worst
@@ -846,7 +731,7 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     for the tool's start FAMILIES: `cli._fit_joint` descends each family and
     guards only the one it keeps, where it used to guard both and discard the
     loser's audit, covariance, rise test and geometry (measured 2026-10-16 on
-    notebook 03's joint TST fit: one guard pass is ~85 s of 1462 s, and the
+    a joint TST fit: one guard pass is several percent of the walltime, and the
     losing family's was one of four). The jitter probe's descents stay guarded,
     because the guards' OUTPUTS -- rank, held set, verdicts -- are what it
     compares.
@@ -856,8 +741,8 @@ def fit_joint(model, x0, *, n_multistart=2, max_nfev=600,
     with every interval ABSENT (infinite stderr, `jacobian_source` "skipped").
     For scoring a reduction candidate by its residual, where the winner is
     refitted with the guards on before anything reads an interval: measured
-    on the per-temperature path, the guards are what makes a fit cost 84 s a
-    temperature (handoff section 3, PI 2026-09-28).
+    on the per-temperature path, the guards are most of what a fit costs
+    (2026-09-28).
 
     `pins` maps parameter NAME to a held value, and holding is implemented by
     REMOVAL from the optimisation vector rather than by narrowing its bounds --
@@ -883,12 +768,10 @@ def descend_joint(model, x0, *, n_multistart=2, max_nfev=600,
 
     ``polish=False`` is the ``guards=False`` scoring path, which has never
     restarted at its winner; it stays that way so a reduction's scores do not
-    move. Raises RuntimeError when no start reaches an admissible point, exactly
-    as `fit_joint` always has.
+    move. Raises `starts.NoAdmissibleStart` (a RuntimeError) when no start
+    reaches an admissible point.
     """
-    import jax
     import jax.numpy as jnp
-    from scipy import optimize
 
     held = dict(pins or {})
     unknown = sorted(set(held) - set(model.names))
@@ -905,17 +788,13 @@ def descend_joint(model, x0, *, n_multistart=2, max_nfev=600,
     problem = _joint_problem(*problem_args)
     certificate, pack, residual = problem.certificate, problem.pack, problem.residual
     residual_np, jac_np = problem.residual_np, problem.jac_np
-    rejected_steps, start_point, feasible = problem.rejected, problem.start_point, problem.feasible
-    _, _, _, _, iscale = model.slices()
+    rejected_steps = problem.rejected
 
     lower, upper = model.lower[free_positions], model.upper[free_positions]
-    n_free = len(free_positions)
-    rng = np.random.default_rng(zlib.crc32(seed_label.encode()))
-    scale_jitter = 0.05 * (upper - lower)
-    starts = [full0[free_positions]]
-    while len(starts) < n_multistart:
-        starts.append(np.clip(starts[0] + rng.normal(0, 1, n_free)
-                              * scale_jitter, lower, upper))
+    widths = _starts.joint_half_widths([model.names[i] for i in free_positions])
+    starts = _starts.draw(lower, upper, n_multistart, seed_label,
+                          deterministic=[full0[free_positions]], half_width=widths)
+    tally = _starts.Tally(tried=len(starts), half_width=widths)
     constraints = problem.constraints
     if constraints is not None:
         # every start is projected onto the feasible set (see `_joint_problem`)
@@ -937,6 +816,7 @@ def descend_joint(model, x0, *, n_multistart=2, max_nfev=600,
         if kind == "error":
             costs.append(float("nan"))
             errors.append(f"start {i}: {payload}")
+            tally.failed += 1
             continue
         sol, method, cert = payload
         # The cost a winner is chosen by, and the one reported: exactly rounded,
@@ -944,25 +824,25 @@ def descend_joint(model, x0, *, n_multistart=2, max_nfev=600,
         sol.cost = 0.5 * _fit._parallel.sum_of_squares(sol.fun)
         costs.append(float(sol.cost))
         if not np.isfinite(sol.cost):
+            errors.append(f"start {i}: non-finite cost")
+            tally.failed += 1
             continue
         if not admissible(cert):
             refused.append((cert, i))
+            errors.append(f"start {i}: INADMISSIBLE (certificate {cert:.3g} against "
+                          f"{_int.NEWTON_ADMISSIBLE:g})")
+            tally.refused += 1
             continue
         if best is None or sol.cost < best.cost:
             best = sol
             descent = _fit.descent_record(sol, max_nfev, method, start=i)
     if best is None:
-        if refused:
-            raise RuntimeError(
-                f"all {len(starts)} joint-fit starts reached INADMISSIBLE trajectories (worst "
-                f"Newton residual at best {min(c for c, _i in refused):.3g} against "
-                f"{_int.NEWTON_ADMISSIBLE:g}): they are not solutions of the model, and their "
-                "cost is not evidence about the parameters")
-        raise RuntimeError(f"all {len(starts)} joint-fit starts failed:\n  " + "\n  ".join(errors))
+        tally.reasons = errors
+        raise _starts.refuse("the joint fit", tally)
 
     state = JointDescent(
         model=model, best=best, costs=costs, n_starts=len(starts), refused=refused,
-        descent=descent, rejected_steps=rejected_steps, held=held,
+        descent=descent, rejected_steps=rejected_steps, held=held, tally=tally,
         free_positions=free_positions, lower=lower, upper=upper, constraints=constraints,
         residual=residual, residual_np=residual_np, pack=pack, certificate=certificate,
         problem=problem, problem_args=problem_args)
@@ -971,9 +851,9 @@ def descend_joint(model, x0, *, n_multistart=2, max_nfev=600,
 
     # Restart at the winner (trust-region re-expansion; the same measured
     # 5-18% under-convergence as the axial fitters) -- and AGAIN while it
-    # keeps paying. One restart was the rule until 2026-09-29, and notebook 5
-    # measured its cost: the 19-parameter joint parent's children refitted to
-    # 0.53 of its residual, i.e. the parent had stopped far short of its own
+    # keeps paying. One restart was the rule until 2026-09-29, and a reduction
+    # study measured its cost: a joint parent's children refitted to about
+    # half of its residual, i.e. the parent had stopped far short of its own
     # basin floor and every rung's ratio was read against a number that was
     # not the floor. A restart loop is the cheap half of the cure; the number
     # of rounds and the final first-order optimality are recorded so a reader
@@ -1030,6 +910,7 @@ class JointDescent:
     certificate: object = field(repr=False)
     declines: list = field(default_factory=list)
     n_restarts: int = 0
+    tally: object = None        #: `starts.Tally` of the descents
     #: `_joint_problem(*problem_args)` and its arguments: what a worker rebuilds
     #: so the guards' evaluations can run in the pool (`parallel.evaluator`).
     problem: object = field(default=None, repr=False)
@@ -1070,6 +951,7 @@ class JointDescent:
             newton_residual_max=self.certificate(jnp.asarray(theta_full)),
             optimality=float(best.optimality),
             n_starts_tried=self.n_starts, start_costs=self.costs, rejected_steps=self.rejected_steps[0],
+            starts=self.tally.as_dict() if self.tally is not None else {},
             jacobian_was_finite=self.jacobian_was_finite,
             jacobian_source="skipped", derivative_audit={"verdict": "skipped"},
             beyond_linearization=[True] * model.n_params, direction_rises=[],
@@ -1100,9 +982,7 @@ class JointDescent:
         # project since this covariance block was added has gone through the axial
         # fitter, so the first call that reached it was the differential twin, weeks
         # later.
-        active = [i for i in range(len(best.x))
-                  if min(abs(best.x[i] - lower[i]),
-                         abs(upper[i] - best.x[i])) < 1e-3]
+        active = _fit.at_bounds(best.x, lower, upper)
         # `unusable_columns`, not `unverifiable_columns`: on `fd-fallback` the
         # Jacobian in use IS the finite-difference one, so a column whose own
         # secants disagree between the two steps has to go too (derivcheck rule 23).
@@ -1114,7 +994,7 @@ class JointDescent:
         beyond_free, direction_half_widths = _derivcheck.beyond_linearization(
             audit.jacobian, s2, at_bounds=active, unusable_extra=refused_columns)
         # And the narrow-and-wrong half, which the width guard structurally cannot
-        # see -- see derivcheck.quadratic_validity and CLAUDE.md fragile 43.
+        # see -- see derivcheck.quadratic_validity.
         unquadratic, direction_rises = _derivcheck.quadratic_validity(
             self.residual_np, np.asarray(best.x), audit.jacobian, s2, at_bounds=active,
             unusable_extra=refused_columns, evaluate=evaluate)
@@ -1162,6 +1042,7 @@ class JointDescent:
             converged=bool(best.success),
             message="; ".join([str(best.message)] + self.declines),
             n_starts_tried=self.n_starts, start_costs=self.costs, rejected_steps=self.rejected_steps[0],
+            starts=self.tally.as_dict() if self.tally is not None else {},
             jacobian_was_finite=jac_finite,
             jacobian_source=audit.jacobian_source,
             derivative_audit={**audit.as_dict(), "curvature": curvature},

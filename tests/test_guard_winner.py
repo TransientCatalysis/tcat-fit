@@ -3,7 +3,7 @@
 The joint tool runs two start families. It used to call `fit_joint` for each,
 which guarded each family's best point -- audit, covariance, rise test,
 geometry -- and then kept one, discarding the other's guards. Measured on
-notebook 03's joint TST fit: one guard pass is ~85 s of 1462 s, and the loser's
+a joint TST fit: one guard pass is several percent of the walltime, and the loser's
 was one of four. Now the tool descends every family and guards the one it keeps.
 
 The descent is unchanged, so what gets guarded is bit for bit what `fit_joint`

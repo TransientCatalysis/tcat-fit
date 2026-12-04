@@ -2,8 +2,8 @@
 
 A fit's multistart descents, its jitter-probe descents and a profile's
 direction chains are independent of each other, and until 2026-10-12 they ran
-one after another: the notebook-03/04 record run on genesis-agent spent 7.0 h
-of compute at a load average of 1.1 on 8 cores (tcat-campaign-coox#34).
+one after another: a study's record run spent hours of compute at a load
+average near one on a multi-core machine.
 
 `map_units` runs them in worker processes and gives back the results in UNIT
 ORDER, never completion order, so every reduction the caller already does

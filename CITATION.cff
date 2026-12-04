@@ -4,8 +4,8 @@ title: "tcat-fit: fit a specified microkinetic model to concentration traces and
 abstract: >-
   Implements the declared tool `tcat-fit`: gradientless and axially-dispersed reactor treatments, joint thermodynamically-consistent fits, the derivative audit, estimability, the convergence-certificate gate.
 type: software
-version: 0.1.0
-date-released: "2026-09-09"
+version: 0.2.0
+date-released: "2026-11-12"
 license: MIT
 repository-code: "https://github.com/TransientCatalysis/tcat-fit"
 keywords:

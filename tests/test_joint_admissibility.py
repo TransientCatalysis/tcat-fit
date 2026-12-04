@@ -1,4 +1,4 @@
-"""The joint fitter takes its minimum over ADMISSIBLE starts only (fragile 47).
+"""The joint fitter takes its minimum over ADMISSIBLE starts only.
 
 Until 2026-09-30 it took the minimum over every start: a joint O* child walked
 to a trajectory whose worst Newton residual was 1.3e3 and whose RSS sat 12%
@@ -118,8 +118,8 @@ def test_the_reverse_barrier_rows_are_the_forward_barrier_minus_the_reaction_ent
 
 def test_an_unidentified_anchor_constant_is_unmeasured_whether_or_not_the_guard_refused_it():
     """The warm start caps an UNMEASURED constant at its TST anchor and refuses a measured
-    one above it. Which check flagged it must not matter: k5 at 191 C on the anchored B29
-    fits was unidentified but not refused, and the joint fit refused to start."""
+    one above it. Which check flagged it must not matter: on a set of anchored fits one
+    constant was unidentified but not refused, and the joint fit refused to start."""
     from tcat_fit.cli import _unmeasured
 
     run = {"constants": ["k1", "k4", "k5"], "identifiable": [True, False, False],

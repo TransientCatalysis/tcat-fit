@@ -4,12 +4,11 @@ tcat-reduce#13: a gate on an axial fit needs the RSS and n_eff of the same
 window the gradientless gate uses. The bed integrates from a clean bed
 `data.PULSE_BUFFER_S` before the window and scores only the stamps inside it;
 the inlet is reconstructed over the whole record FIRST and then cut, because
-the tracer shift needs the upstream signal (tcat-campaign-coox
-test_a_window_sliced_after_reconstruction_reproduces_the_whole_record).
+the tracer shift needs the upstream signal.
 
-The run here is synthetic -- PSU's B29 bed geometry and flows with a square-wave
-pulse train -- so the tests run in CI, where the private data spoke is absent.
-They test the plumbing; the campaign's real-data tests test the physics.
+The run here is synthetic -- an INVENTED lab-scale bed (round numbers, no real rig's
+geometry or flows) with a square-wave pulse train -- so the tests run in CI, with no measured data.
+They test the plumbing; a campaign's real-data tests test the physics.
 """
 
 from __future__ import annotations
@@ -32,9 +31,9 @@ SPEC = _EXAMPLES / "model-spec-co-ox-axial-irreversible.json"
 pytestmark = pytest.mark.skipif(not SPEC.exists(), reason="spec examples not generated")
 
 #: Constants whose trajectory CONVERGES on this coarse grid (6 nodes, 8 ms,
-#: Courant 0.70): worst Newton residual 1.6e-15, CO2 outlet up to 2.8e-4.
-#: The campaign's pinned-constant seed, two decades higher, leaves a residual of
-#: 23 on this synthetic run, and two non-solutions agreeing would prove nothing.
+#: Courant below one): Newton residual at machine precision, a CO2 outlet that moves.
+#: Constants two decades higher do not converge on this synthetic run, and two
+#: non-solutions agreeing would prove nothing.
 SEED = np.array([4.00, 1.00, 2.00, -1.00, 2.00, 3.00, 1.90, 3.00])
 START, END = 18.0, 34.0
 
@@ -47,37 +46,38 @@ def _mech_and_reactor():
 
 
 def _synthetic_run():
-    """PSU's B29 bed and flows, with three CO pulses on the MS's staggered clocks."""
+    """An invented bed and flows (round numbers, not a real rig's), with three CO pulses
+    on a quadrupole's staggered clocks."""
     sccm = data_mod.SCCM_TO_M3_S
-    carrier, injector = 100.0 * sccm, 7.526880304815154 * sccm
+    carrier, injector = 100.0 * sccm, 7.5 * sccm
     on = lambda t: ((t % 10.0) >= 5.0) & (t >= 10.0)          # pulses from 15 s
     share = injector / (carrier + injector)
     channels = {}
     for i, (name, low, high) in enumerate((
-            ("CO", 0.0, 0.5 * share), ("O2", 0.2 * (1 - share), 0.2 * (1 - share) * 0.98),
+            ("CO", 0.0, 0.4 * share), ("O2", 0.2 * (1 - share), 0.2 * (1 - share) * 0.98),
             ("CO2", 1e-5, 2e-4))):
-        stamps = np.arange(0.05 + 0.0568 * i, 40.0, 0.2838)
+        stamps = np.arange(0.05 + 0.06 * i, 40.0, 0.3)
         channels[name] = (stamps, np.where(on(stamps), high, low))
     # The tracer: the carrier's Ar plus the injector's while the valve is open.
-    stamps = np.arange(0.05 + 0.0568 * 3, 40.0, 0.2838)
-    channels["Ar"] = (stamps, 0.0035 + np.where(on(stamps), 0.05 * share, 0.0))
+    stamps = np.arange(0.05 + 0.06 * 3, 40.0, 0.3)
+    channels["Ar"] = (stamps, 0.004 + np.where(on(stamps), 0.04 * share, 0.0))
     return af.AxialRun(
-        label="synthetic-b29",
-        temperature_K=459.15,
-        bed=ax.Bed(length_m=0.01, diameter_m=0.0039, void_fraction=0.853488,
-                   particle_diameter_m=90.5692e-6, catalyst_mass_kg=2.2e-6,
-                   site_density_mol_per_kg=6.4e-3),
+        label="synthetic-bed",
+        temperature_K=460.0,
+        bed=ax.Bed(length_m=0.01, diameter_m=0.004, void_fraction=0.85,
+                   particle_diameter_m=1.0e-4, catalyst_mass_kg=2.0e-6,
+                   site_density_mol_per_kg=5.0e-3),
         channels=channels,
         censored={},
         conditions={
-            "pressure_Pa": 107400.0,
+            "pressure_Pa": 1.0e5,
             "carrier_m3_s": carrier,
             "injector_m3_s": injector,
             "total_flow_m3_s": carrier + injector,
-            "injector_mol_frac": {"CO": 0.5, "Ar": 0.05},
+            "injector_mol_frac": {"CO": 0.4, "Ar": 0.04},
             "carrier": "He",
             "carrier_mol_frac": {"O2": 0.2},
-            "feed_mol_frac": {"O2": 0.2, "Ar": 0.0035},
+            "feed_mol_frac": {"O2": 0.2, "Ar": 0.004},
         },
     )
 
@@ -141,9 +141,9 @@ def test_after_the_buffer_the_windowed_bed_is_the_whole_record_bed(pair):
         windowed, jnp.asarray(k), ("CO2",))["CO2"]))
     span = float(np.ptp(full))
     assert span > 1e-5, "the CO2 trace does not move; the comparison would be vacuous"
-    # Measured 2026-10-14: 0.39% of span at the first scored stamp, shrinking
-    # ~0.77x per stamp (a ~1.1 s surface relaxation at these slow constants) to
-    # 1e-13 by the window's end. The 5 s buffer is a constant of what the window
+    # Measured on this synthetic run: about 0.4% of span at the first scored stamp,
+    # shrinking ~0.75x per stamp (a ~1 s surface relaxation at these slow constants)
+    # to below 1e-9 by the window's end. The 5 s buffer is a constant of what the window
     # MEANS (data.window), so what survives it is reported, not tuned away; a
     # CLOCK error would not decay, and would show at the pulse edges instead.
     gap = np.abs(full - cut) / span
@@ -154,10 +154,13 @@ def test_after_the_buffer_the_windowed_bed_is_the_whole_record_bed(pair):
 
 def test_a_windowed_fit_scores_the_window_and_reports_what_it_scored(pair):
     """The fitter is RUN on a windowed preparation (budget-starved: plumbing),
-    and the scoring summary's counts are the residual the fit used."""
+    and the scoring summary's counts are the residual the fit used. One evaluation
+    from the certified seed, because every start is gated on the certificate: two
+    evaluations used to walk this coarse grid onto a non-solution and report it."""
     mech, reactor, _whole, windowed = pair
     result = af.fit_run_axial(mech, reactor, windowed, mode="co-and-co2",
-                              n_multistart=1, max_nfev=2, x0=[SEED])
+                              n_multistart=1, max_nfev=1, x0=[SEED])
+    assert result.newton_residual_max <= 1e-6
     summary = af.scoring_summary(
         windowed, af.per_run_constants(mech, windowed.run, result.log10_k),
         ("CO", "CO2"))
@@ -178,7 +181,7 @@ def test_a_window_that_is_empty_or_reversed_is_refused():
 
 def test_the_simultaneous_transcription_refuses_the_window():
     """It windows by its own window_s; accepting start_time there would hash a
-    parameter the computation does not read (fragile 47)."""
+    parameter the computation does not read."""
     from tcat_fit import simultaneous as sim
 
     mech, reactor = _mech_and_reactor()

@@ -78,8 +78,8 @@ def _synthetic_run(mech, log10_k=TRUE, log10_scale=LOG10_SCALE, noise=0.02, seed
     # Backward Euler, named: every tolerance in this file was measured against data
     # from it (and the transcription's fills march with it). Under SDIRK2 data -- the
     # fitting default since 2026-09-29 -- the held-parameter fit from TRUE + 0.2 ran
-    # Ipopt to its iteration cap at violation 0.34: the square wave's fronts again
-    # (LESSONS 54), not the transcription.
+    # Ipopt to its iteration cap at violation 0.34: the square wave's fronts again,
+    # not the transcription.
     _integ, production = it.compile_integrator(mech, it.BACKWARD_EULER_SOLVER)
     prod = np.asarray(production(jnp.asarray(10.0 ** log10_k), jnp.asarray(y), DT,
                                  jnp.zeros(len(mech.adsorbates)), "CO2"))
@@ -483,7 +483,7 @@ def test_fit_run_dispatches_the_simultaneous_name_and_refuses_its_knobs_under_a_
                     simultaneous_options={"element_s": 0.3, "nlp_backend": "pounce"})
     assert out == "result"
     assert seen["element_s"] == 0.3 and seen["nlp_backend"] == "pounce" and seen["n_multistart"] == 2
-    with pytest.raises(ValueError, match="fragile 47"):
+    with pytest.raises(ValueError, match="hashed knob must be READ"):
         F.fit_run(mech, run, simultaneous_options={"element_s": 0.3})
 
 
@@ -504,7 +504,7 @@ def test_the_equilibrated_transcription_is_the_large_rate_limit_of_its_parent():
     """S5 equilibrated (K5 two decades): the parent at k_-5 = 10^m, k5 = K 10^m,
     both transcribed HERE at fixed constants, converges to the child as 1/k^2
     (measured 1.5e-5, 1.5e-7, 1.5e-9 at m = 4, 6, 8). Never against discopt,
-    which cannot integrate the child (fragile 51)."""
+    which cannot integrate the child."""
     ipopt_or_skip()
     pos = 4
     child = _equilibrated_child(pos)
@@ -551,8 +551,8 @@ def _lumped_pair():
 
 def test_the_lumped_transcription_is_the_fixed_product_limit_of_the_equilibrated_parent():
     """K4 -> 0, k5 -> inf at fixed k5 K4: the equilibrated parent converges to
-    the lumped child, both transcribed here (the vacancy as ln theta_v,
-    fragile 52). Measured 2.6e-5, 1.9e-7, 1.4e-7 at shifts 0, 2, 4."""
+    the lumped child, both transcribed here (the vacancy as ln theta_v).
+    Measured 2.6e-5, 1.9e-7, 1.4e-7 at shifts 0, 2, 4."""
     ipopt_or_skip()
     eq_parent, lumped = _lumped_pair()
     keff = LUMPED_LOG10["k5"] + (LUMPED_LOG10["k4"] - LUMPED_LOG10["k_4"])
