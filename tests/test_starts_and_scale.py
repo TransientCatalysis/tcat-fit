@@ -90,6 +90,14 @@ def test_the_joint_starts_follow_the_same_rule_with_widths_per_unit_family():
         st.joint_half_widths(["mystery"])
 
 
+def test_a_reduced_tst_childs_coordinates_have_widths():
+    """tcat-reduce's landscape names for a reduced TST child (network._landscape_description)."""
+    widths = st.joint_half_widths(["H_TS5", "S_TS5", "logA_TS1", "dH_O2*-CO*", "dS_O*-CO*"])
+    assert list(widths) == [st.START_HALF_WIDTH_KJ_PER_MOL, st.START_HALF_WIDTH_J_PER_MOL_K,
+                            st.START_HALF_WIDTH_DECADES, st.START_HALF_WIDTH_KJ_PER_MOL,
+                            st.START_HALF_WIDTH_J_PER_MOL_K]
+
+
 # ------------------------------------------------------------------ the scale
 
 def _document(**base):
