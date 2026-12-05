@@ -40,15 +40,21 @@ RULE = ("deterministic starts first (the centre is the first); then uniform draw
 
 
 def joint_half_widths(names) -> np.ndarray:
-    """Per-parameter half-width for a joint model, read from each name's family."""
+    """Per-parameter half-width for a joint model, read from each name's family.
+
+    Includes the transition-state coordinates tcat-reduce writes for a reduced
+    TST model (`H_TS<n>` kJ/mol, `S_TS<n>` J/(mol K), `logA_TS<n>` decades):
+    without them every joint refit of a reduced child was refused before it
+    started (0.2.0; found by tcat-campaign-coox notebook 5).
+    """
     out = []
     for name in names:
         name = str(name)
-        if name.startswith(("log10", "K")) or name.startswith("k"):
+        if name.startswith(("log10", "logA_TS", "K")) or name.startswith("k"):
             out.append(START_HALF_WIDTH_DECADES)
-        elif name.startswith(("Ea_", "dH")):
+        elif name.startswith(("Ea_", "dH", "H_TS")):
             out.append(START_HALF_WIDTH_KJ_PER_MOL)
-        elif name.startswith("dS"):
+        elif name.startswith(("dS", "S_TS")):
             out.append(START_HALF_WIDTH_J_PER_MOL_K)
         else:
             raise ValueError(f"no start half-width is declared for joint parameter {name!r}")
