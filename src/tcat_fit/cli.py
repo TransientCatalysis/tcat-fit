@@ -13,6 +13,7 @@ tool knows: its flags, which of them enter the hash, and what to write.
 
 from __future__ import annotations
 import argparse
+import dataclasses
 import functools
 import json
 from pathlib import Path
@@ -177,6 +178,15 @@ def _fit_hashed(args, params: dict) -> dict:
     # computation under one id, so every fit minted before it keeps its id.
     if "jitter_probe" in out and int(out["jitter_probe"] or 0) == 0:
         del out["jitter_probe"]
+    # `bounds` (contract 0.11.0) is hashed in ONE spelling -- sorted names, floats by
+    # repr -- so two orderings or `-120` vs `-120.0` are one computation under one
+    # id. A spelling that does not parse is left as given and refused, naming the
+    # field, in `_passed_bounds`.
+    if "bounds" in out:
+        try:
+            out["bounds"] = _canonical_bounds(out["bounds"])
+        except (TypeError, ValueError):
+            pass
     # `channels` is hashed only when passed, and the default spelling is removed
     # so an explicit channels=co2 and an unstated one are the SAME computation
     # under the same id -- exactly the start=best canonicalisation. It is not
@@ -254,10 +264,11 @@ _PATH_READS = {
     "differential": {"solver", "start_time", "end_time", "jitter_probe", "scale"},
     "differential-simultaneous": {"solver", "element_s", "ncp", "window_s", "nlp_backend",
                                   "jitter_probe", "scale"},
-    "joint": {"solver", "start", "start_time", "end_time", "jitter_probe", "scale"},
+    "joint": {"solver", "start", "start_time", "end_time", "jitter_probe", "scale",
+              "bounds"},
     "axial": {"solver", "channels", "start_time", "end_time"},
     "axial-simultaneous": {"solver", "channels", "element_s", "ncp", "window_s"},
-    "joint-axial": {"solver", "channels", "start", "start_time", "end_time"},
+    "joint-axial": {"solver", "channels", "start", "start_time", "end_time", "bounds"},
 }
 
 
@@ -273,6 +284,89 @@ def _check_reads(ctx: RunContext, path: str, solver: str | None) -> None:
             f"{path} path (solver {solver or 'default'}): refused, because a hashed "
             "parameter nothing reads mints a new id for an unchanged computation. This "
             f"path reads {', '.join(sorted(allowed))}.")
+
+
+def energy_start(model, anchor_report):
+    """Seed a joint TST model from a joint TST fit report by parameter NAME.
+
+    Activation and adsorption (dH, dS) are per-site energies whose meaning does not
+    depend on the reactor model or the temperature, so a catalyst's differential
+    joint fit seeds its bed fit directly. The anchor's ``log10_scale`` is never
+    carried (the bed has no fitted scale), a parameter the anchor lacks keeps the
+    default start, and the result is clipped into THIS model's box -- which is what
+    makes a passed `bounds` move a seed that sits outside it.
+
+    Returns ``(x0, copied, missing)``.
+    """
+    from .joint import _clip_embedding
+    value = dict(zip(anchor_report["parameters"], anchor_report["theta"]))
+    x0 = default_start(model)
+    copied = [n for n in model.names if n in value and n != "log10_scale"]
+    for j, name in enumerate(model.names):
+        if name in copied:
+            x0[j] = float(value[name])
+    x0 = _clip_embedding(model, x0)
+    missing = [n for n in model.names if n not in copied and n != "log10_scale"]
+    return x0, copied, missing
+
+
+def _canonical_bounds(raw) -> str:
+    """`bounds` in one spelling: a JSON object, names sorted, each pair as floats."""
+    value = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(value, dict):
+        raise ValueError("bounds must be a JSON object")
+    return json.dumps({str(k): [float(v[0]), float(v[1])] for k, v in sorted(value.items())},
+                      separators=(",", ":"))
+
+
+def _passed_bounds(ctx, model):
+    """Apply `bounds` to a joint model by parameter NAME, or refuse naming the field.
+
+    A passed box is a physical prior supplied at fit time, so that a bound one
+    study needs (an atomic-O binding range on one metal, say) need not be written
+    into a shared specification. It may only NARROW the specification's box:
+    the specification's bounds carry the parameterisation's own physics (dS# <= 0
+    on adsorption, the reverse-barrier rows), and a fit-time argument that could
+    widen them would let a fit leave the space the specification defines. It is
+    not a hold: an estimability hold is `pins=`, by removal from the optimisation
+    vector, never a narrowed box.
+
+    Returns ``(model, applied)`` where ``applied`` maps each passed name to
+    ``{"specification": [lo, hi], "passed": [lo, hi]}`` for the report.
+    """
+    raw = ctx.parameters.get("bounds")
+    if raw is None:
+        return model, {}
+    try:
+        value = json.loads(_canonical_bounds(raw))
+    except (TypeError, ValueError, KeyError, IndexError) as exc:
+        raise ToolError(
+            "bounds must be a JSON object mapping a parameter name to [lower, upper], "
+            f'e.g. \'{{"dH_O*": [-250, -120]}}\'; got {raw!r} ({exc})') from exc
+    names = list(model.names)
+    lower, upper = model.lower.copy(), model.upper.copy()
+    applied = {}
+    for name, (lo, hi) in value.items():
+        if name not in names:
+            raise ToolError(f"bounds names {name!r}, which is not a parameter of this model; "
+                            f"its parameters are {names}")
+        if name == "log10_scale":
+            raise ToolError("bounds cannot set log10_scale; its box is the `scale` policy's")
+        if not (np.isfinite(lo) and np.isfinite(hi) and lo < hi):
+            raise ToolError(f"bounds for {name!r} must be finite with lower < upper, got "
+                            f"[{lo}, {hi}]")
+        j = names.index(name)
+        spec_lo, spec_hi = float(lower[j]), float(upper[j])
+        if lo < spec_lo or hi > spec_hi:
+            raise ToolError(
+                f"bounds for {name!r} [{lo}, {hi}] reach outside the specification's box "
+                f"[{spec_lo}, {spec_hi}]; a passed bound may only narrow it. Widening is a "
+                "change to the specification, made there.")
+        lower[j], upper[j] = lo, hi
+        applied[name] = {"specification": [spec_lo, spec_hi], "passed": [lo, hi]}
+    ctx.log("bounds passed at fit time: " + ", ".join(
+        f"{n} {a['passed']} (specification {a['specification']})" for n, a in applied.items()))
+    return dataclasses.replace(model, lower=lower, upper=upper), applied
 
 
 def _scale(ctx):
@@ -946,6 +1040,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
 
     solver = str(ctx.parameters.get("solver") or "backward-euler-damped")
     model = build_from_spec(mech, axial_runs)
+    model, bounds_applied = _passed_bounds(ctx, model)
     prepared = []
     for run in axial_runs:
         try:
@@ -959,15 +1054,27 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         if note:
             ctx.log(f"{run.label}:{note}")
 
-    if anchor_report is not None and "runs" not in anchor_report:
-        # A joint anchor or a parent seed: the joint bed fit has no embedding rule
-        # for either (the differential joint path does), so it is refused by name
-        # rather than silently ignored in favour of the default start.
+    energy_anchor = (anchor_report is not None and "runs" not in anchor_report
+                     and anchor_report.get("parameterisation") == model.parameterisation
+                     and model.parameterisation == "tst-detailed-balance"
+                     and "parameters" in anchor_report and "theta" in anchor_report)
+    if anchor_report is not None and "runs" not in anchor_report and not energy_anchor:
+        # A joint anchor in another parameterisation, or a parent seed: the joint
+        # bed fit has no embedding rule for either (the differential joint path
+        # does), so it is refused by name rather than silently ignored.
         raise ToolError(
             "the joint bed fit takes a PER-TEMPERATURE fit artifact as its anchor; it was "
             "given a joint fit report or a parent seed, which it cannot embed. Pass a "
             "per-temperature fit, or no anchor.")
-    if anchor_report is not None:
+    if energy_anchor:
+        # A joint TST fit (differential or bed) in the SAME parameterisation: the
+        # activation and adsorption (dH, dS) are per-site energies whose meaning
+        # does not depend on the reactor model, so they are copied by NAME. The
+        # anchor's log10_scale is not carried: the bed's scale slot is pinned.
+        x0, copied, missing = energy_start(model, anchor_report)
+        ctx.log(f"warm start from a joint TST anchor by name: {len(copied)} energies copied"
+                + (f"; at the default start: {missing}" if missing else ""))
+    elif anchor_report is not None:
         anchor_runs = sorted(anchor_report["runs"],
                              key=lambda r: r["temperature_K"])
         mid = anchor_runs[len(anchor_runs) // 2]
@@ -1076,6 +1183,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         "elapsed_s": round(elapsed, 1),
         "at_bounds": [entry for entry in _at_bounds(result, model)
                       if entry["parameter"] != "log10_scale"],
+        **({"bounds_passed": bounds_applied} if bounds_applied else {}),
         "scale_note": (
             "log10_scale appears in `parameters` for alignment with the "
             "differential joint fit and was PINNED at zero, never fitted: "
@@ -1120,6 +1228,7 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         raise ToolError("element_s / ncp / window_s / nlp_backend are parameters of the "
                         "collocation-simultaneous solver, which the joint path does not run")
     model = build_from_spec(mech, runs, solver=joint_solver)
+    model, bounds_applied = _passed_bounds(ctx, model)
     multistart = int(ctx.parameters["multistart"])
     max_nfev = int(ctx.parameters["max_nfev"])
     # THE SCALE POLICY. `fitted`: the model's scale box is centred on the records'
@@ -1310,6 +1419,7 @@ def _fit_joint(ctx: RunContext, mech, runs, dataset_documents, anchor_report):
         # at the source rather than leaving readers to compare theta to the
         # spec's bounds by hand.
         "at_bounds": _at_bounds(result, model),
+        **({"bounds_passed": bounds_applied} if bounds_applied else {}),
         "caveats": (
             "Local Laplace covariance on a ridged landscape: interval "
             "magnitudes move more between near-equivalent optima than the "
