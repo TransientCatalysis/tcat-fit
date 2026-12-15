@@ -3,9 +3,9 @@
   "format": 2,
   "packages": {
     "tcat_fit": {
-      "version": "0.3.0",
-      "digest": "a9183a1529f5aca3085d827d07b5f9d951731080385410f92e2fbb0f86f2adfb",
-      "files": 17
+      "version": "0.4.0",
+      "digest": "43b96574ecb428237cd35f81702fba7c787f538ef0901f409293245ca42248e6",
+      "files": 18
     }
   }
 }

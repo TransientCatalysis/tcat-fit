@@ -23,6 +23,7 @@ from tcat_tool.sdk.contract import RunContext, Tool, ToolError, entry_point
 from tcat_tool.sdk.ensemble import Ensemble
 from . import axial_fit as axial_fit_mod, fit as fitting, product
 from . import simultaneous as simultaneous_mod
+from . import solver_plugins
 from . import simultaneous_differential as simdiff_mod
 from . import probe as _probe
 from . import starts as _starts
@@ -142,6 +143,14 @@ def _fit_hashed(args, params: dict) -> dict:
     # computation under one id, per path.
     if args.solver is not None:
         out.setdefault("solver", args.solver)
+    # A plugin solver (`plugin:<name>`, contract 0.12.0) is hashed in its pinned
+    # spelling, `plugin:<name>@<version>+<digest8>`: the name alone would give two
+    # installs of different code one artifact id (fragile 2).
+    if solver_plugins.is_plugin(out.get("solver")):
+        try:
+            out["solver"] = solver_plugins.canonical(out["solver"])
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
     # `rtol` is read by one solver only (kvaerno5-diffrax on the bed), so it is
     # hashed only when passed, its default spelling canonicalised away, and refused
     # on every path that does not read it (`_check_reads`).
