@@ -39,8 +39,8 @@ computation). Every path reads `model` (`microkinetic`), `method` (`laplace`), `
 | per-temperature, gradientless (neither) | `sdirk2-damped-20x40`, `sdirk2-gated-20x40`, `backward-euler-damped-20x20`; experimental `kvaerno3-diffrax-rtol1e-3` | `scale`, `start_time`, `end_time`, `jitter_probe` |
 | per-temperature, simultaneous (neither) | experimental `collocation-simultaneous` | `scale`, `element_s`, `ncp`, `window_s`, `nlp_backend`, `jitter_probe` |
 | joint across temperature (`thermodynamics`) | as the gradientless path, marching only | `scale`, `start`, `start_time`, `end_time`, `jitter_probe` (`censoring=ignore` only) |
-| bed, per temperature (`reactor`) | `backward-euler-damped`, `kvaerno5-diffrax`; experimental `collocation-simultaneous` | `channels`, `start_time`, `end_time`; `rtol` under `kvaerno5-diffrax`; `element_s`, `ncp`, `window_s` under collocation |
-| joint bed (`reactor` + `thermodynamics`) | `backward-euler-damped`, `kvaerno5-diffrax` | `channels`, `start`, `start_time`, `end_time`; `rtol` under `kvaerno5-diffrax` |
+| bed, per temperature (`reactor`) | `backward-euler-damped`, `kvaerno5-diffrax`, `plugin:<name>`; experimental `collocation-simultaneous` | `channels`, `start_time`, `end_time`; `rtol` under `kvaerno5-diffrax`; `element_s`, `ncp`, `window_s` under collocation |
+| joint bed (`reactor` + `thermodynamics`) | `backward-euler-damped`, `kvaerno5-diffrax`, `plugin:<name>` | `channels`, `start`, `start_time`, `end_time`; `rtol` under `kvaerno5-diffrax` |
 
 **The bed's closures** come from the specification's `reactor` block. A specification that
 names no `outlet` gets the conservative `convective` closure (the reference's `psu` closure,
@@ -54,6 +54,25 @@ Refused by name: `backward-euler-damped-6x6` (retired; kept in the library so wh
 minted under it stays reproducible), `linear-cn-damped` and `qss-gas-damped` (reserved
 names, no longer implemented). For bed numbers to quote use `kvaerno5-diffrax`: the
 fixed-step bed is first order in `dt`.
+
+**Bed solvers from other packages** (0.4.0, contract 0.12.0). An installed package offers
+a bed solver through the entry-point group `tcat_fit.axial_solvers`:
+
+```toml
+[project.entry-points."tcat_fit.axial_solvers"]
+coox-inventory = "my_adapter.solvers:compile_inventory"
+```
+
+and a fit selects it with `--param solver=plugin:coox-inventory`. The entry point names a
+compiler with the built-in signature, `compiler(mech, bed, grid, operators, *, velocity,
+rate_basis) -> (integrate, outlet)`; `integrate` returns `(gas, theta, worst)` and `outlet`
+carries `outlet.all`. The value is hashed and reported as
+`plugin:<name>@<version>+<digest8>`: the digest is the tool identity's normalised-source
+digest over the plugin's package plus any import packages it lists in a `tcat_libraries`
+attribute on the compiler, so different code is a different artifact. Passing a pinned
+spelling back refuses when the installed code does not match it. Writing into
+`axial_fit.AXIAL_SOLVERS` directly is internal and mints under a bare name; use the entry
+point. `solver_plugins.py` has the full contract.
 
 **Every start is gated** on the integrator's certificate on every path: the winner is the
 minimum over starts whose trajectory solves the model, and a fit with none is refused,

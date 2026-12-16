@@ -197,6 +197,11 @@ def _compile_adaptive(mech, bed, grid, operators, *, velocity=_ax.DEFAULT_VELOCI
         mech, bed, grid, operators, rtol=rtol, velocity=velocity, rate_basis=rate_basis)
 
 
+#: The built-in solvers. Internal: a solver from outside this spoke is offered
+#: through the `tcat_fit.axial_solvers` entry-point group and selected as
+#: `plugin:<name>` (`solver_plugins`), which hashes its source into the artifact
+#: id. Writing into this table instead mints under a bare name that says
+#: nothing about the code behind it.
 AXIAL_SOLVERS = {
     DEFAULT_SOLVER: _ax.compile_axial_integrator,
     ADAPTIVE_SOLVER: _compile_adaptive,
@@ -231,7 +236,10 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
     """
     import jax.numpy as jnp
 
+    import functools
+
     from . import simultaneous as _sim
+    from . import solver_plugins as _plugins
 
     # Resolve the solver FIRST, before anything is compiled: an unknown name
     # or an unsupported reactor configuration should fail naming the contract,
@@ -254,10 +262,18 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
         compiler = _ax.compile_axial_integrator
     elif solver in AXIAL_SOLVERS:
         compiler = AXIAL_SOLVERS[solver]
+    elif _plugins.is_plugin(solver):
+        # An installed package's solver (`solver_plugins`). The pinned spelling
+        # carries its source digest, and that spelling is what the run records.
+        plugin = _plugins.resolve(solver)
+        solver = plugin.identity
+        compiler = functools.partial(_plugins.compile_with, plugin)
     else:
         raise ValueError(
             f"axial solver {solver!r} is not implemented; this spoke implements "
-            f"{sorted(AXIAL_SOLVERS) + [_sim.SOLVER_NAME]}"
+            f"{sorted(AXIAL_SOLVERS) + [_sim.SOLVER_NAME]}, and installed packages may "
+            f"add solvers as {_plugins.PREFIX}<name> (entry-point group "
+            f"{_plugins.ENTRY_POINT_GROUP!r})"
         )
 
     # A specification that names no outlet closure gets the conservative one
