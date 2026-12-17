@@ -19,16 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-NOTE ON WHAT THIS COVERS. The MIT grant above applies to the code in this
-repository, which is Georgia Tech's work. It does NOT extend to:
-
-  - the experimental data this code analyses, which is unreleased PSU material
-    (see the tcat-data-psu-coox spoke), or
-  - the reference analysis in TransientCatalysis/examples, which is private and
-    carries no license at all.
-
-The mechanism implemented here follows that reference. Publishing anything
-derived from it is Kitchin's and PSU's call, not GT's.
