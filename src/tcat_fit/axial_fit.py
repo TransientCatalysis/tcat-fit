@@ -222,11 +222,13 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
 
     `bed_start` (the tool's hashed parameter; None means `clean`) names what the
     bed holds when the integration begins (`tcat_kinetics.axial.BED_STARTS`).
-    `feed` -- the first inlet row at every node over its steady surface, the state
-    a reactor that has run on its feed starts a recording from -- is implemented by
-    the built-in marching bed only: the error-controlled bed, the simultaneous
+    `carrier` -- the run's DECLARED carrier stream (`carrier_mol_frac`, the injector
+    shut) at every node over the equilibrium surface under it, the state a reactor
+    that has run on its carrier starts a recording from -- is implemented by the
+    built-in marching bed only: the error-controlled bed, the simultaneous
     transcription and plugin solvers refuse it rather than start from a clean bed
-    under a name that says otherwise.
+    under a name that says otherwise. It is never read off the reconstructed inlet,
+    whose first row carries trace CO from the tracer shift on measured runs.
 
     `start_time` / `end_time` (s, the record's clock) are the gradientless
     path's scoring window (`data.window`) carried to the bed: only stamps in
@@ -338,6 +340,7 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
         tracer=run.tracer,
         injector_fraction=float(injector_fracs[injector_species]),
         injector_species=injector_species,
+        carrier_mol_frac=carrier_fracs,
     )
     keywords = {"rate_basis": reactor.get("rate_basis", "per-catalyst-mass"),
                 "velocity": reactor.get("velocity", _ax.DEFAULT_VELOCITY)}
