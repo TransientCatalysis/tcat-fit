@@ -145,8 +145,11 @@ class Prepared:
     simultaneous_options: dict = field(default_factory=dict)
     #: (start_time, end_time) in the record's clock, s, or None for the whole
     #: record. Only stamps inside it are scored; `times` then begins
-    #: `data.PULSE_BUFFER_S` before the start, from a clean bed (see `prepare`).
+    #: `data.PULSE_BUFFER_S` before the start, from the bed `bed_start` names.
     score_window: tuple | None = None
+    #: What the bed holds when the integration begins (`tcat_kinetics.axial.
+    #: BED_STARTS`): the hashed `bed_start`, `clean` when the tool is given none.
+    bed_start: str = "clean"
 
 
 #: Axial integrator selection, by the tool's hashed `solver` parameter.
@@ -213,8 +216,17 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
             simultaneous_options: dict | None = None,
             rtol: float | None = None,
             start_time: float | None = None,
-            end_time: float | None = None) -> Prepared:
+            end_time: float | None = None,
+            bed_start: str | None = None) -> Prepared:
     """Compile the integrator for one run and reconstruct its inlet.
+
+    `bed_start` (the tool's hashed parameter; None means `clean`) names what the
+    bed holds when the integration begins (`tcat_kinetics.axial.BED_STARTS`).
+    `feed` -- the first inlet row at every node over its steady surface, the state
+    a reactor that has run on its feed starts a recording from -- is implemented by
+    the built-in marching bed only: the error-controlled bed, the simultaneous
+    transcription and plugin solvers refuse it rather than start from a clean bed
+    under a name that says otherwise.
 
     `start_time` / `end_time` (s, the record's clock) are the gradientless
     path's scoring window (`data.window`) carried to the bed: only stamps in
@@ -250,6 +262,16 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
             f"start_time/end_time are not implemented under {_sim.SOLVER_NAME}: the "
             "transcription windows the record by its own window_s and buffer "
             "(simultaneous.BUFFER_S); use a marching solver for a scored window")
+    bed_start = _ax.DEFAULT_BED_START if bed_start is None else str(bed_start)
+    if bed_start not in _ax.BED_STARTS:
+        raise ValueError(
+            f"bed_start {bed_start!r} is not implemented; this spoke implements "
+            f"{list(_ax.BED_STARTS)} (default {_ax.DEFAULT_BED_START!r})")
+    if bed_start != _ax.DEFAULT_BED_START and solver != DEFAULT_SOLVER:
+        raise ValueError(
+            f"bed_start={bed_start!r} is implemented by the marching bed "
+            f"({DEFAULT_SOLVER!r}) only; under {solver!r} the run would start from a "
+            "clean bed, so it is refused rather than mislabelled")
     if solver in REMOVED_SOLVERS:
         raise ValueError(
             f"axial solver {solver!r} ({REMOVED_SOLVERS[solver]}) is reserved and no longer "
@@ -321,6 +343,8 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
                 "velocity": reactor.get("velocity", _ax.DEFAULT_VELOCITY)}
     if solver == ADAPTIVE_SOLVER:
         keywords["rtol"] = ADAPTIVE_DEFAULT_RTOL if rtol is None else float(rtol)
+    if bed_start != _ax.DEFAULT_BED_START:
+        keywords["bed_start"] = bed_start
     integrate, outlet = compiler(mech, run.bed, grid, operators, **keywords)
 
     stops = [stamps[-1] for name, (stamps, _v) in run.channels.items()]
@@ -360,7 +384,7 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
                     integrate=integrate, theta0=theta0, c0=c0, grid=grid,
                     solver=solver, operators=operators,
                     simultaneous_options=dict(simultaneous_options or {}),
-                    score_window=score_window)
+                    score_window=score_window, bed_start=bed_start)
 
 
 def _observations(prepared: Prepared, channel_names, censoring: str):

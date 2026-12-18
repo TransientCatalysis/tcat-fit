@@ -203,6 +203,10 @@ def _fit_hashed(args, params: dict) -> dict:
     # re-key every previously minted fit artifact.
     if out.get("channels") == "co2":
         del out["channels"]
+    # `bed_start` (contract 0.14.0) follows the same rule: `clean` is what every
+    # bed fit before it computed, so its spelling is removed and those ids stand.
+    if out.get("bed_start") == "clean":
+        del out["bed_start"]
     # `weighting` closes a hash-completeness hole: unweighted and range-weighted fits were indistinguishable by id.
     # There is NO canonicalised default, because today's behavior differs by
     # path (differential unweighted, axial range-weighted) -- absence means
@@ -275,9 +279,10 @@ _PATH_READS = {
                                   "jitter_probe", "scale"},
     "joint": {"solver", "start", "start_time", "end_time", "jitter_probe", "scale",
               "bounds"},
-    "axial": {"solver", "channels", "start_time", "end_time"},
+    "axial": {"solver", "channels", "start_time", "end_time", "bed_start"},
     "axial-simultaneous": {"solver", "channels", "element_s", "ncp", "window_s"},
-    "joint-axial": {"solver", "channels", "start", "start_time", "end_time", "bounds"},
+    "joint-axial": {"solver", "channels", "start", "start_time", "end_time", "bounds",
+                    "bed_start"},
 }
 
 
@@ -911,16 +916,22 @@ def _embedded_seeds(ctx, mech, runs, anchor_report):
 
 
 def _axial_window(ctx) -> dict:
-    """`start_time` / `end_time` as `axial_fit.prepare` keywords (hashed; read here)."""
-    return {name: float(ctx.parameters[name]) for name in ("start_time", "end_time")
-            if ctx.parameters.get(name) is not None}
+    """`start_time` / `end_time` / `bed_start` as `axial_fit.prepare` keywords
+    (hashed; read here)."""
+    out = {name: float(ctx.parameters[name]) for name in ("start_time", "end_time")
+           if ctx.parameters.get(name) is not None}
+    if ctx.parameters.get("bed_start") is not None:
+        out["bed_start"] = str(ctx.parameters["bed_start"])
+    return out
 
 
 def _window_note(prepared) -> str:
     if prepared.score_window is None:
-        return ""
+        return ("" if prepared.bed_start == "clean"
+                else f"; integrated from the {prepared.bed_start} bed")
     t0, t1 = prepared.score_window
-    return (f"; windowed: integrated from {prepared.times[0]:.1f} s (clean bed), "
+    return (f"; windowed: integrated from {prepared.times[0]:.1f} s "
+            f"({prepared.bed_start} bed), "
             f"scored {t0:.1f}-{t1:.1f} s")
 
 
@@ -1004,6 +1015,7 @@ def _fit_axial(ctx: RunContext, mech, reactor, axial_runs, dataset_documents,
     report_path = ctx.workdir / "report.json"
     report = json.loads(report_path.read_text(encoding="utf-8"))
     report["reactor"] = dict(reactor)
+    report["bed_start"] = prepared[0].bed_start
     report["channels_fitted"] = list(FIT_CHANNELS[mode])
     report["elapsed_s"] = round(elapsed, 1)
     report["derivative_audit_verdicts"] = {
@@ -1143,6 +1155,7 @@ def _fit_joint_axial(ctx: RunContext, mech, reactor, axial_runs,
         "spec_id": mech.spec_id,
         "parameterisation": model.parameterisation,
         "reactor": dict(reactor),
+        "bed_start": prepared[0].bed_start,
         "channels_fitted": list(FIT_CHANNELS[mode]),
         "gas_parents": model.gas_parents,
         "gas_data_source": mech.document["thermodynamics"]["gas_data_source"],
