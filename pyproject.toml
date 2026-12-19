@@ -27,7 +27,7 @@ classifiers = [
 dependencies = [
     "tcat-tool-standard>=0.7",      # Tool(known_parameters=...), sdk.short_name
     "tcat-data-standard>=0.12",     # validate_model, make_artifact_id
-    "tcat-kinetics>=0.4",           # classify_fit_inputs, the scale policy, the gated solvers, bed_start
+    "tcat-kinetics>=0.5",           # classify_fit_inputs, the scale policy, the gated solvers, bed_start=carrier
 ]
 
 [project.optional-dependencies]
