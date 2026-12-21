@@ -77,7 +77,9 @@ def _fit_arguments(p: argparse.ArgumentParser) -> None:
                         "backward-euler-damped-20x20; EXPERIMENTAL: "
                         "kvaerno3-diffrax-rtol1e-3 and collocation-simultaneous. "
                         "Bed specifications: backward-euler-damped (default, first order, "
-                        "every start gated on its certificate), kvaerno5-diffrax "
+                        "every start and trial step gated on its certificate), "
+                        "backward-euler-gated-20x20 (the same bed with its surface "
+                        "Newton solve run to convergence, at most 20 + 20), kvaerno5-diffrax "
                         "(error-controlled, tolerance --rtol; the choice for numbers to "
                         "quote; needs the adaptive extra), EXPERIMENTAL: "
                         "collocation-simultaneous (conservative bed only)")

@@ -126,3 +126,16 @@ def test_bed_start_is_read_on_the_bed_paths_and_refused_on_every_other(path):
     with pytest.raises(ToolError, match=f"bed_start is not read on the {path} path"):
         cli._check_reads(SimpleNamespace(parameters={**base, "bed_start": "carrier"}, log=print),
                          path, None)
+
+
+def test_the_gated_bed_solver_is_selectable_by_name_and_implements_the_carrier_start():
+    """`backward-euler-gated-20x20` (contract 0.16.0) is a marching bed: it compiles
+    under its own name, starts from the carrier, and certifies the invented bed's
+    seed as the default does."""
+    mech, reactor = _mech_and_reactor()
+    for start in ("clean", "carrier"):
+        prepared = af.prepare(mech, reactor, _synthetic_run(), dt=0.008, start_time=START,
+                              end_time=END, solver=af.GATED_SOLVER, bed_start=start)
+        assert prepared.solver == af.GATED_SOLVER and prepared.bed_start == start
+        k = af.per_run_constants(mech, prepared.run, SEED)
+        assert af.certificate_at(prepared, k) <= 1e-6
