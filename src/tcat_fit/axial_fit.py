@@ -31,6 +31,7 @@ What is genuinely different from the differential fitters, and why:
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -171,6 +172,15 @@ class Prepared:
 #: diffrax is optional (the `adaptive` extra of tcat-kinetics) and its absence is a
 #: named refusal.
 #:
+#: `backward-euler-gated-20x20` (contract 0.16.0) is the default's scheme with the
+#: node-local surface Newton solve stopped at convergence, at most 20 + 20, instead
+#: of always running 6 + 6 (`tcat_kinetics.axial.SURFACE_STEPS`). The fixed budget
+#: runs out where a surface species is driven towards zero: on the 2026-12-19 Pd
+#: seven-temperature joint bed fit the three hottest runs stopped at certificates
+#: ~1e6 at 0.75 ms, and this step certified all seven at the same points (worst
+#: 8.5e-8) at about 3x the time per run. Not the default: the default is kept bit
+#: for bit because every axial artifact so far is minted under it.
+#:
 #: `collocation-simultaneous` (EXPERIMENTAL; `simultaneous.py`) transcribes the
 #: same equations into one NLP over states and constants, conservative bed only.
 #:
@@ -181,6 +191,7 @@ class Prepared:
 #: is still explained (`solvers.json`).
 ADAPTIVE_SOLVER = "kvaerno5-diffrax"
 DEFAULT_SOLVER = "backward-euler-damped"
+GATED_SOLVER = "backward-euler-gated-20x20"
 #: Default `rtol` of the error-controlled bed when the tool is given none.
 ADAPTIVE_DEFAULT_RTOL = 1e-8
 REMOVED_SOLVERS = {
@@ -207,8 +218,11 @@ def _compile_adaptive(mech, bed, grid, operators, *, velocity=_ax.DEFAULT_VELOCI
 #: nothing about the code behind it.
 AXIAL_SOLVERS = {
     DEFAULT_SOLVER: _ax.compile_axial_integrator,
+    GATED_SOLVER: functools.partial(_ax.compile_axial_integrator, surface_step=GATED_SOLVER),
     ADAPTIVE_SOLVER: _compile_adaptive,
 }
+#: The marching beds: the ones that implement every `bed_start`.
+MARCHING_SOLVERS = (DEFAULT_SOLVER, GATED_SOLVER)
 
 
 def prepare(mech, reactor: dict, run: AxialRun, dt: float,
@@ -225,7 +239,7 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
     `carrier` -- the run's DECLARED carrier stream (`carrier_mol_frac`, the injector
     shut) at every node over the equilibrium surface under it, the state a reactor
     that has run on its carrier starts a recording from -- is implemented by the
-    built-in marching bed only: the error-controlled bed, the simultaneous
+    built-in marching beds only (`MARCHING_SOLVERS`): the error-controlled bed, the simultaneous
     transcription and plugin solvers refuse it rather than start from a clean bed
     under a name that says otherwise. It is never read off the reconstructed inlet,
     whose first row carries trace CO from the tracer shift on measured runs.
@@ -250,8 +264,6 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
     """
     import jax.numpy as jnp
 
-    import functools
-
     from . import simultaneous as _sim
     from . import solver_plugins as _plugins
 
@@ -269,10 +281,10 @@ def prepare(mech, reactor: dict, run: AxialRun, dt: float,
         raise ValueError(
             f"bed_start {bed_start!r} is not implemented; this spoke implements "
             f"{list(_ax.BED_STARTS)} (default {_ax.DEFAULT_BED_START!r})")
-    if bed_start != _ax.DEFAULT_BED_START and solver != DEFAULT_SOLVER:
+    if bed_start != _ax.DEFAULT_BED_START and solver not in MARCHING_SOLVERS:
         raise ValueError(
             f"bed_start={bed_start!r} is implemented by the marching bed "
-            f"({DEFAULT_SOLVER!r}) only; under {solver!r} the run would start from a "
+            f"({' and '.join(map(repr, MARCHING_SOLVERS))}) only; under {solver!r} the run would start from a "
             "clean bed, so it is refused rather than mislabelled")
     if solver in REMOVED_SOLVERS:
         raise ValueError(
@@ -483,6 +495,59 @@ def _outlet_traces(prepared: Prepared, k, names) -> dict:
     return {name: traces[:, gas_index[name]] for name in names}
 
 
+def _traces_and_certificate(prepared: Prepared, k, names):
+    """`_outlet_traces` and `certificate_at` from ONE integration, for the search.
+
+    The step rejection below needs the certificate at every trial point; asking
+    `certificate_at` and `_outlet_traces` separately would integrate twice per
+    evaluation. The traces are the integrator's outlet concentrations over the
+    total concentration, the arithmetic `outlet.all` does inside its own jit;
+    `test_bed_step_rejection.py` holds the two bit-identical, which is what keeps
+    every admissible evaluation, and so every fit that never meets a
+    non-solution, exactly what it was before the rejection existed.
+    """
+    import jax.numpy as jnp
+
+    gated = getattr(prepared.outlet, "with_certificate", None)
+    if gated is None:                         # a hand-built Prepared in a test
+        return _outlet_traces(prepared, k, names), certificate_at(prepared, k)
+    conc, worst = gated(jnp.asarray(k), prepared.inlet, prepared.theta0, prepared.c0)
+    traces = conc / prepared.operators["concentration_total"]
+    gas_index = {name: i for i, name in enumerate(prepared.operators["species"])}
+    return {name: traces[:, gas_index[name]] for name in names}, float(worst)
+
+
+def _rejecting(residual_from_traces, traces_and_certificate, plain_np, rejected, start_point):
+    """The search's residual: a trial point whose trajectory fails the certificate
+    returns a NON-FINITE residual, which scipy's trust region treats as a failed
+    step (it shrinks the radius and retries), so the search stays where the model
+    can be solved.
+
+    The gradientless joint fitter has done this since 2026-09-30
+    (`joint._joint_problem`); the bed fitters gated only each start's ENDPOINT, and
+    on 2026-12-19 the Pd seven-temperature joint bed fit walked from a start whose
+    every run certified at 1e-8 into a region where the three hottest runs' surface
+    solves had not converged (certificates ~1e6), because those trajectories fit
+    about 3% better than any solution there (fragile 35). Every start was then
+    refused at its endpoint after 3 h. The START is never refused -- a seed may
+    itself be a non-solution, and the optimiser must be allowed to leave it; the
+    endpoint gate still decides which starts count. The audits and the rise test
+    keep the plain residual: they probe the model's own curvature at the optimum.
+    """
+    def residual_np(v):
+        v = np.asarray(v, dtype=float)
+        if start_point[0] is not None and np.array_equal(v, start_point[0]):
+            return plain_np(v)
+        traces, worst = traces_and_certificate(v)
+        r = np.asarray(residual_from_traces(traces))
+        if admissible(worst):
+            return r
+        rejected[0] += 1
+        return np.full_like(r, np.nan)
+
+    return residual_np
+
+
 
 
 # --------------------------------------------------------------------------- #
@@ -563,8 +628,7 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         k = 10.0 ** log10_full
         return _outlet_traces(prepared, k, names)
 
-    def residual(log10_free):
-        traces = predict(pack(log10_free))
+    def from_traces(traces):
         parts = []
         for name in names:
             stamps, values, weight, mask, bound = observed[name]
@@ -575,6 +639,9 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
                 plain = jnp.where(jnp.asarray(mask), one_sided, plain)
             parts.append(weight * plain)
         return jnp.concatenate(parts)
+
+    def residual(log10_free):
+        return from_traces(predict(pack(log10_free)))
 
     # NOT jitted as a whole, on purpose: the integration inside is already one
     # compiled call, and fusing the few residual-assembly ops around it moves the
@@ -600,15 +667,25 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         log10_full = extend(pack(free)) if extend else pack(free)
         return certificate_at(prepared, 10.0 ** log10_full)
 
+    def traces_and_certificate(free):
+        packed = pack(jnp.asarray(free))
+        k = 10.0 ** (extend(packed) if extend else packed)
+        return _traces_and_certificate(prepared, k, names)
+
+    rejected_trials, start_point = [0], [None]
+    search_np = _rejecting(from_traces, traces_and_certificate, residual_np,
+                           rejected_trials, start_point)
+
     # THE CERTIFICATE GATES EVERY START, as on the gradientless path: an
     # unconverged trajectory is free to fit the data better than any solution of
     # the model, and the bed's fixed-step scheme has a measured non-solution
     # region an optimiser finds. The winner is the minimum over ADMISSIBLE starts.
     best, failures = None, []
     for i, start in enumerate(starts):
+        start_point[0] = np.asarray(start, dtype=float)
         try:
             sol = optimize.least_squares(
-                residual_np, np.asarray(start, dtype=float),
+                search_np, np.asarray(start, dtype=float),
                 jac=jac_np, bounds=(lower_f, upper_f),
                 x_scale="jac", max_nfev=max_nfev)
         except _fit.SOLVE_FAILURES as exc:
@@ -637,8 +714,9 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
     # and an xtol stop at a shrunken radius is a stall, not a minimum. Kept only
     # when it is admissible AND no worse.
     declines = []
+    start_point[0] = np.asarray(best.x, dtype=float)
     polish = _fit.restart_at_winner(
-        residual_np, best.x, jac_np, (lower_f, upper_f),
+        search_np, best.x, jac_np, (lower_f, upper_f),
         max(max_nfev // 2, 50), log=declines.append)
     if polish is not None and polish.cost <= best.cost:
         if admissible(certify(polish.x)):
@@ -762,7 +840,7 @@ def fit_run_axial(mech, reactor, prepared: Prepared, *, mode="co-and-co2",
         converged=bool(best.status > 0),
         multistart_total=len(starts),
         multistart_refused=tally.refused,
-        starts=tally.as_dict(),
+        starts={**tally.as_dict(), "rejected_trial_steps": int(rejected_trials[0])},
         scale_policy={"policy": "bed", "log10_scale": physical_scale,
                       "note": "computed from the record's bed (catalyst mass, site density) "
                               "and flows; the bed supplies the coupling, so it is not fitted"},
@@ -893,18 +971,39 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
     value_arrays = [{n: jnp.asarray(obs[n][1]) for n in names} for obs in observed]
     times = [jnp.asarray(p.times) for p in prepared_runs]
 
-    def residual(theta_free):
-        theta = unpack(theta_free)
+    def run_constants(theta, i):
+        return 10.0 ** model.log10_constants(
+            theta, prepared_runs[i].run.temperature_K, model.gas_terms[i])
+
+    def from_traces(per_run):
         parts = []
-        for i, prepared in enumerate(prepared_runs):
-            k = 10.0 ** model.log10_constants(
-                theta, prepared.run.temperature_K, model.gas_terms[i])
-            traces = _outlet_traces(prepared, k, names)
+        for i, traces in enumerate(per_run):
             for name in names:
                 modelled = jnp.interp(stamp_arrays[i][name], times[i], traces[name])
                 weight = observed[i][name][2]
                 parts.append(weight * (modelled - value_arrays[i][name]))
         return jnp.concatenate(parts)
+
+    def residual(theta_free):
+        theta = unpack(theta_free)
+        return from_traces([_outlet_traces(prepared, run_constants(theta, i), names)
+                            for i, prepared in enumerate(prepared_runs)])
+
+    def traces_and_certificate(theta_free):
+        """Every run's traces and the worst certificate over them, one integration
+        per run. Stops integrating at the first run that fails: the point is
+        rejected whatever the others say, and its residual is never read."""
+        theta = unpack(jnp.asarray(theta_free))
+        per_run, worst = [], 0.0
+        for i, prepared in enumerate(prepared_runs):
+            traces, c = _traces_and_certificate(prepared, run_constants(theta, i), names)
+            per_run.append(traces)
+            worst = c if not np.isfinite(c) else max(worst, c)
+            if not admissible(worst):
+                break
+        if len(per_run) < len(prepared_runs):     # rejected: shape only matters
+            return None, worst
+        return per_run, worst
 
     residual_np = lambda v: np.asarray(residual(jnp.asarray(v)))   # eager: see fit_run_axial
     jac = jax.jit(jax.jacfwd(residual))
@@ -920,6 +1019,19 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
             worst = max(worst, certificate_at(prepared, k))
         return worst
 
+    rejected_trials, start_point = [0], [None]
+    n_residual = sum(len(obs[n][0]) for obs in observed for n in names)
+
+    def search_np(v):
+        v = np.asarray(v, dtype=float)
+        if start_point[0] is not None and np.array_equal(v, start_point[0]):
+            return residual_np(v)
+        per_run, worst = traces_and_certificate(v)
+        if per_run is not None and admissible(worst):
+            return np.asarray(from_traces(per_run))
+        rejected_trials[0] += 1
+        return np.full(n_residual, np.nan)
+
     lower, upper = model.lower[free], model.upper[free]
     starts = _starts.draw(lower, upper, n_multistart, seed_label,
                           deterministic=[np.asarray(x0, dtype=float)[free]],
@@ -931,8 +1043,9 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
     # the minimum over admissible starts, as on every other path.
     best, start_costs, failures = None, [], []
     for i, start in enumerate(starts):
+        start_point[0] = np.asarray(start, dtype=float)
         try:
-            sol = optimize.least_squares(residual_np, start, jac=jac_np,
+            sol = optimize.least_squares(search_np, start, jac=jac_np,
                                          bounds=(lower, upper),
                                          x_scale="jac", max_nfev=max_nfev)
         except _fit.SOLVE_FAILURES as exc:
@@ -946,7 +1059,8 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
             tally.failed += 1
             continue
         certificate = certify(sol.x)
-        log(f"start {i}: cost {sol.cost:.6g}, nfev {sol.nfev}, certificate {certificate:.3g}")
+        log(f"start {i}: cost {sol.cost:.6g}, nfev {sol.nfev}, certificate {certificate:.3g}, "
+            f"rejected trial steps so far {rejected_trials[0]}")
         if not admissible(certificate):
             failures.append(f"start {i}: inadmissible (certificate {certificate:.3g})")
             tally.refused += 1
@@ -959,7 +1073,8 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
 
     # Restart at the winner (trust-region re-expansion), kept only if admissible.
     n_restarts = 0
-    polish = _fit.restart_at_winner(residual_np, best.x, jac_np,
+    start_point[0] = np.asarray(best.x, dtype=float)
+    polish = _fit.restart_at_winner(search_np, best.x, jac_np,
                                     (lower, upper),
                                     max(max_nfev // 2, 50), log=log)
     if polish is not None and polish.cost <= best.cost:
@@ -1050,7 +1165,8 @@ def fit_joint_axial(model, prepared_runs, x0, *, mode="co-and-co2",
         newton_residual_max=certify(best.x),
         optimality=float(best.optimality),
         n_restarts=n_restarts,
-        starts=tally.as_dict(),
+        starts={**tally.as_dict(), "rejected_trial_steps": int(rejected_trials[0])},
+        rejected_steps=int(rejected_trials[0]),
         descent=_fit.descent_record(best, max_nfev),
     )
 
